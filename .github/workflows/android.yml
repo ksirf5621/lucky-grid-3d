@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
@@ -34,7 +34,7 @@ jobs:
         run: ./gradlew --no-daemon --console=plain test assembleRelease
 
       - name: Stage APK
-        run: cp app/build/outputs/apk/release/app-release.apk ../lucky-grid-3d-android.apk
+        run: cp app/build/outputs/apk/release/app-release.apk lucky-grid-3d-android.apk
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
