@@ -11,3 +11,6 @@
 /android/**/.idea
 /android/*.iml
 /android/app/*.iml
+
+# Build outputs
+/dist

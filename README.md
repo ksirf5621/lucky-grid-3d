@@ -28,6 +28,22 @@ Windows 版 `.exe` 由 GitHub Actions 自动构建（`.github/workflows/windows.
 在 Actions 的 `lucky-grid-3d-windows-x64` 产物中下载 `lucky-grid-3d.exe`；打 `v*` 标签时会自动附加到 Release。
 Windows 下中文界面使用系统自带的微软雅黑（`C:\Windows\Fonts\msyh.ttc` / `msyhbd.ttc`）。
 
+### Linux 单文件 AppImage
+
+Linux 版以 AppImage 分发（`lucky-grid-3d-x86_64.AppImage`，约 5 MB），下载后 `chmod +x` 直接运行，无需安装。
+二进制只动态链接 glibc / libm / libgcc_s，Wayland、X11、Vulkan、OpenGL 都在运行时从系统加载，
+所以 AppImage 里只打包可执行文件、`.desktop` 与图标，不捆绑任何驱动或系统库：
+
+```bash
+chmod +x lucky-grid-3d-x86_64.AppImage
+./lucky-grid-3d-x86_64.AppImage
+# 系统缺少 libfuse2 时可改用：./lucky-grid-3d-x86_64.AppImage --appimage-extract-and-run
+```
+
+本地构建：`packaging/linux/build-appimage.sh`（首次会自动下载 `appimagetool` 到 `target/appimage-tools/`，
+产物输出到 `dist/`）。CI（`.github/workflows/linux.yml`）在 `ubuntu-22.04` 上构建（glibc 2.35，可运行于 Ubuntu 22.04+、Debian 12+ 等），
+产物名 `lucky-grid-3d-linux-x86_64`；打 `v*` 标签时自动附加到 Release。
+
 ## Android 版（原生 Material 3 Expressive / Material You）
 
 `android/` 目录是同一玩法的原生 Android 应用（Kotlin + Jetpack Compose，minSdk 26 / targetSdk 35），
@@ -95,6 +111,7 @@ GitHub Actions（`.github/workflows/android.yml`）会在推送到 `main` 时运
 
 ```
 assets/              内置字体及许可证
+packaging/linux/     AppImage 打包：AppRun、.desktop、图标、build-appimage.sh
 screenshots/         运行截图
 src/main.rs          应用状态、范围/网格布局、抽取逻辑、相机、动画、UI 布局、事件循环、单元测试
 src/gfx.rs           wgpu 初始化、管线、缓冲与渲染流程（含数字图集按范围重建）

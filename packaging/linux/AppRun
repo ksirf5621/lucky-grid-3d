@@ -1,0 +1,4 @@
+#!/bin/sh
+# AppImage entry point: run the binary bundled in usr/bin.
+HERE="$(dirname "$(readlink -f "${0}")")"
+exec "${HERE}/usr/bin/lucky-grid-3d" "$@"

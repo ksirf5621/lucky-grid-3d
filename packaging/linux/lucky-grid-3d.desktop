@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Lucky Grid 3D
+Name[zh_CN]=幸运抽号
+Comment=3D lucky-number draw board
+Comment[zh_CN]=3D 幸运抽号盘：拖动旋转、滚轮缩放、可编辑抽取范围
+Exec=lucky-grid-3d
+Icon=lucky-grid-3d
+Terminal=false
+Categories=Utility;Game;
+Keywords=lucky;draw;random;number;numbers;抽号;抽奖;
+StartupWMClass=lucky-grid-3d
+X-AppImage-Version=0.1.0
