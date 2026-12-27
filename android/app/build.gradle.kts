@@ -1,4 +1,5 @@
 import java.io.File
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -6,12 +7,21 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// Fixed signing key shared by local and CI builds so every APK can upgrade the
-// previous one. CI decodes the key from the ANDROID_KEYSTORE_BASE64 secret into
-// a file and points ANDROID_KEYSTORE_PATH at it; locally the same key is the
-// standard debug keystore (~/.android/debug.keystore).
-val releaseKeystore: File? = (System.getenv("ANDROID_KEYSTORE_PATH")?.let(::File)
-    ?: File(System.getProperty("user.home"), ".android/debug.keystore"))
+// Dedicated release signing key shared by local and CI builds so every APK can
+// upgrade the previous one. Credentials come from env vars
+// (ANDROID_KEYSTORE_PATH / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS /
+// ANDROID_KEY_PASSWORD) or from ~/.android/lucky-grid-3d-release.properties.
+// CI decodes the keystore from the ANDROID_KEYSTORE_BASE64 secret into a file.
+// Keep the keystore and the properties file backed up outside the repo.
+val signingProps = Properties().apply {
+    val file = File(System.getProperty("user.home"), ".android/lucky-grid-3d-release.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+fun signingValue(env: String, key: String): String? =
+    System.getenv(env)?.takeIf { it.isNotBlank() }
+        ?: signingProps.getProperty(key)?.takeIf { it.isNotBlank() }
+val releaseKeystore: File? = (signingValue("ANDROID_KEYSTORE_PATH", "storeFile")?.let(::File)
+    ?: File(System.getProperty("user.home"), ".android/lucky-grid-3d-release.keystore"))
     .takeIf { it.isFile }
 
 android {
@@ -30,9 +40,9 @@ android {
         if (releaseKeystore != null) {
             create("release") {
                 storeFile = releaseKeystore
-                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "android"
-                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "androiddebugkey"
-                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: "android"
+                storePassword = signingValue("ANDROID_KEYSTORE_PASSWORD", "storePassword")
+                keyAlias = signingValue("ANDROID_KEY_ALIAS", "keyAlias")
+                keyPassword = signingValue("ANDROID_KEY_PASSWORD", "keyPassword")
             }
         }
     }

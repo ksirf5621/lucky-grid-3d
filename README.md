@@ -83,10 +83,12 @@ cd android
 GitHub Actions（`.github/workflows/android.yml`）会在推送到 `main` 时运行测试并构建 APK，
 产物名 `lucky-grid-3d-android`；打 `v*` 标签时自动附加到 Release。
 
-**签名**：所有 APK 都用同一把固定密钥签名（可直接覆盖升级旧版本），本地与 CI 共用：
-本地默认使用 `~/.android/debug.keystore`（`androiddebugkey` / 密码 `android`），
-或用环境变量 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 指定其他密钥；
+**签名**：所有 APK 都用同一把专用发布密钥签名（别名 `luckygrid`），本地与 CI 共用，因此新版可以直接覆盖升级旧版：
+本地默认读取 `~/.android/lucky-grid-3d-release.keystore` 与 `~/.android/lucky-grid-3d-release.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`），
+也可用环境变量 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 覆盖；
 CI 在构建前从仓库 Secrets（`ANDROID_KEYSTORE_BASE64` 及上述三个变量）解码出密钥文件再签名。
+密钥与凭据文件不进 git，请自行备份（丢失后将无法覆盖升级已安装的版本）。
+0.1.0 使用调试密钥签名，与 0.2.0 起的发布密钥不同：已安装 0.1.0 的设备需先卸载一次，之后版本可互相覆盖升级。
 
 ## 操作
 
