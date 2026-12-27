@@ -2,16 +2,18 @@ package com.ksirf.luckygrid
 
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.sin
 
 // ---------------------------------------------------------------------------
 // Board layout constants (same proportions as the desktop build)
 // ---------------------------------------------------------------------------
 
 const val MIN_VALUE = 1
-const val MAX_VALUE = 999
+const val MAX_VALUE = 32768
 const val MIN_COUNT = 2
-const val MAX_COUNT = 144 // 12 x 12
+const val MAX_COUNT = 32768 // up to 182 x 181
 
 const val PITCH = 1.035f // block footprint 1.0 + a 0.035 seam
 const val TILE_SIZE = 1.0f
@@ -33,19 +35,67 @@ const val REDUCED_ROLL_FINAL_WINDOW = 0.24f
 const val DEFAULT_YAW = -0.28f
 const val DEFAULT_PITCH = 0.67f
 const val DEFAULT_ZOOM = 1f
-const val YAW_MIN = -0.85f
-const val YAW_MAX = 0.85f
-const val PITCH_MIN = 0.36f
-const val PITCH_MAX = 1.2f
-const val ZOOM_MIN = 0.62f
-const val ZOOM_MAX = 1.35f
+// Yaw is free (full 360°). Pitch swings from a low, grazing angle to almost
+// straight down; below PITCH_MIN the camera would dip under the board.
+const val PITCH_MIN = 0.10f
+const val PITCH_MAX = 1.50f
+// Zoom is relative to the auto-fit distance (1.0 = the whole board fills the
+// stage). Zooming out is soft-limited; zooming in adapts to the grid so a
+// single block of a 182 x 181 board can still be brought up to a readable size.
+const val ZOOM_OUT_MAX = 2.2f
+const val ZOOM_IN_BASE = 1.6f
+const val ZOOM_IN_PER_TILE = 0.08f
+const val ZOOM_IN_ABS_MIN = 0.04f
+// When a board is so large that its blocks are smaller than this at zoom 1,
+// revealing the winner flies the camera down to it (at FLY_TARGET_TILE_PX).
+const val FLY_MIN_TILE_PX = 34f
+const val FLY_TARGET_TILE_PX = 48f
+// Vertical field of view in degrees; shared with the projection and pan math.
+const val FOV_Y = 34f
+// Base look-at point of the camera (the pan offset is added on top).
+const val TARGET_X = 0f
+const val TARGET_Y = 0.16f
+const val TARGET_Z = 0.08f
 // Auto camera distance = CAMERA_K * (grid side + 1.1); 6 x 6 lands at ~15.2.
 const val CAMERA_K = 2.14f
 // Orbit flick projection: how far (seconds of coasting) release velocity
 // carries the camera before the spring settles it.
 const val ORBIT_PROJECT_TAU = 0.22f
+// Boards up to this many blocks use the per-tile painter's renderer (full 3D
+// faces, depth-sorted); larger boards use the batched drawVertices renderer.
+const val SMALL_BOARD_LIMIT = 400
 
-val PRESETS: List<Pair<Int, Int>> = listOf(1 to 9, 1 to 36, 1 to 49, 1 to 100, 1 to 144)
+val PRESETS: List<Pair<Int, Int>> = listOf(
+    1 to 9,
+    1 to 36,
+    1 to 49,
+    1 to 100,
+    1 to 144,
+    1 to 256,
+    1 to 1000,
+    1 to 4096,
+    1 to 16384,
+    1 to 32768,
+    2 to 32768,
+)
+
+/** Zoom limits for a [cols] x [rows] board: (closest, farthest) relative to the auto-fit distance. */
+fun zoomLimitsFor(cols: Int, rows: Int): Pair<Float, Float> {
+    val maxDim = maxOf(cols, rows).coerceAtLeast(1).toFloat()
+    val zoomIn = maxOf(ZOOM_IN_BASE, maxDim * ZOOM_IN_PER_TILE)
+    return maxOf(1f / zoomIn, ZOOM_IN_ABS_MIN) to ZOOM_OUT_MAX
+}
+
+/** Number of decimal digits in [value] (1-5 for values up to 32768). */
+fun digitCount(value: Int): Int {
+    var v = maxOf(value, 1)
+    var n = 1
+    while (v >= 10) {
+        v /= 10
+        n++
+    }
+    return n
+}
 
 /** Inclusive number range that is drawn from, e.g. 1..=36. */
 data class NumberRange(val min: Int, val max: Int) {
@@ -57,7 +107,7 @@ data class NumberRange(val min: Int, val max: Int) {
     fun contains(v: Int): Boolean = v in min..max
 
     companion object {
-        /** Clamp any user input into a valid range: values 1..=999 and 2..=144 numbers. */
+        /** Clamp any user input into a valid range: values 1..=32768 and 2..=32768 numbers. */
         fun normalized(min: Int, max: Int): NumberRange {
             val lo = min.coerceIn(MIN_VALUE, MAX_VALUE - MIN_COUNT + 1)
             var hi = maxOf(max, lo + MIN_COUNT - 1).coerceAtMost(MAX_VALUE)
@@ -110,8 +160,8 @@ fun stepperEnabled(range: NumberRange, action: StepAction): Boolean {
     }
 }
 
-/** Keeps only digits in a range text field (at most three: values are 1..=999). */
-fun sanitizeDigits(text: String, maxLen: Int = 3): String = text.filter { it.isDigit() }.take(maxLen)
+/** Keeps only digits in a range text field (at most five: values are 1..=32768). */
+fun sanitizeDigits(text: String, maxLen: Int = 5): String = text.filter { it.isDigit() }.take(maxLen)
 
 /** Parses the two text fields of the range dialog; empty fields fall back sensibly. */
 fun rangeFromInput(minText: String, maxText: String): NumberRange {
@@ -142,23 +192,44 @@ fun rubberAdd(value: Float, delta: Float, min: Float, max: Float, dim: Float): F
 /**
  * Critically/under-damped spring step (Apple fluid-interface terms): [response]
  * is the time to reach the target, [damping] 1.0 = no overshoot, < 1.0 = bounce.
+ * Writes (x, v) into [out] so per-tile loops do not allocate.
  */
-fun springStep(x: Float, v: Float, target: Float, dt: Float, response: Float, damping: Float): Pair<Float, Float> {
-    if (dt <= 0f) return x to v
+fun springStepInto(
+    x: Float, v: Float, target: Float, dt: Float, response: Float, damping: Float, out: FloatArray,
+) {
+    if (dt <= 0f) {
+        out[0] = x
+        out[1] = v
+        return
+    }
     val omega = (Math.PI * 2.0 / maxOf(response, 0.05f)).toFloat()
     val steps = ceil(dt * 240f).toInt().coerceAtLeast(1)
     val h = dt / steps
     var px = x
     var pv = v
-    repeat(steps) {
+    var k = 0
+    while (k < steps) {
         val acc = omega * omega * (target - px) - 2f * damping * omega * pv
         pv += acc * h
         px += pv * h
+        k++
     }
-    return px to pv
+    out[0] = px
+    out[1] = pv
 }
 
-/** Orbit camera with 1:1 drag, flick momentum, rubber-banded limits and springs. */
+private val springTmp = FloatArray(2)
+
+fun springStep(x: Float, v: Float, target: Float, dt: Float, response: Float, damping: Float): Pair<Float, Float> {
+    springStepInto(x, v, target, dt, response, damping, springTmp)
+    return springTmp[0] to springTmp[1]
+}
+
+/**
+ * Orbit/pan camera: 1:1 drag with free 360° yaw, flick momentum, rubber-banded
+ * pitch, ground-plane pan clamped to the board, and zoom limits that adapt to
+ * the board size.
+ */
 class CameraState {
     var yaw = DEFAULT_YAW
     var yawVel = 0f
@@ -169,30 +240,82 @@ class CameraState {
     var yawRest = DEFAULT_YAW
     var pitchRest = DEFAULT_PITCH
     var zoomGoal = DEFAULT_ZOOM
-    var resetting = false
+    var zoomMin = zoomLimitsFor(6, 6).first
+    var zoomMax = zoomLimitsFor(6, 6).second
+    // pan: offset of the look-at target from the base point, in world XZ
+    var panX = 0f
+    var panZ = 0f
+    var panGoalX = 0f
+    var panGoalZ = 0f
+    var panVelX = 0f
+    var panVelZ = 0f
+    var panBoundsX = 0f
+    var panBoundsZ = 0f
     var dragging = false
+    var panning = false
+
+    /** Look-at point including the current pan offset. */
+    fun targetX(): Float = TARGET_X + panX
+    fun targetZ(): Float = TARGET_Z + panZ
+
+    /** Adapt zoom limits and pan bounds to a new board size. */
+    fun setBoard(cols: Int, rows: Int) {
+        val (zmin, zmax) = zoomLimitsFor(cols, rows)
+        zoomMin = zmin
+        zoomMax = zmax
+        zoomGoal = zoomGoal.coerceIn(zoomMin, zoomMax)
+        val (bw, bd) = boardDims(cols, rows)
+        panBoundsX = bw * 0.5f
+        panBoundsZ = bd * 0.5f
+        panGoalX = panGoalX.coerceIn(-panBoundsX, panBoundsX)
+        panGoalZ = panGoalZ.coerceIn(-panBoundsZ, panBoundsZ)
+        panX = panX.coerceIn(-panBoundsX, panBoundsX)
+        panZ = panZ.coerceIn(-panBoundsZ, panBoundsZ)
+    }
 
     fun reset() {
-        resetting = true
-        yawRest = DEFAULT_YAW
+        // back to the default view the short way round when the camera has been
+        // spun several turns
+        val tau = (Math.PI * 2.0).toFloat()
+        val pi = Math.PI.toFloat()
+        // offset of yaw from the default angle, wrapped to (-pi, pi]; the nearest
+        // turn-equivalent of the default view is yaw minus that offset
+        val off = ((yaw - DEFAULT_YAW + pi) % tau + tau) % tau - pi
+        yawRest = yaw - off
         pitchRest = DEFAULT_PITCH
         yawVel = 0f
         pitchVel = 0f
         zoomGoal = DEFAULT_ZOOM
+        panGoalX = 0f
+        panGoalZ = 0f
+    }
+
+    /** Pull back to the full-board overview (a new draw starts). */
+    fun overview() {
+        if (zoomGoal < 0.95f) zoomGoal = DEFAULT_ZOOM
+        panGoalX = 0f
+        panGoalZ = 0f
+    }
+
+    /** Fly to a block (world XZ) and zoom in to [zoom] (never zooming out). */
+    fun flyTo(x: Float, z: Float, zoom: Float) {
+        panGoalX = (x - TARGET_X).coerceIn(-panBoundsX, panBoundsX)
+        panGoalZ = (z - TARGET_Z).coerceIn(-panBoundsZ, panBoundsZ)
+        val zGoal = zoom.coerceIn(zoomMin, zoomMax)
+        if (zGoal < zoomGoal) zoomGoal = zGoal
     }
 
     fun beginDrag() {
         dragging = true
-        resetting = false
         yawVel = 0f
         pitchVel = 0f
     }
 
-    /** 1:1 orbit tracking while the finger is down, rubber-banded past the limits. */
+    /** 1:1 orbit tracking while the finger is down; yaw is free, pitch is rubber-banded. */
     fun dragBy(dxPx: Float, dyPx: Float) {
         val dyaw = -dxPx * 0.0065f
         val dpitch = -dyPx * 0.005f
-        yaw = rubberAdd(yaw, dyaw, YAW_MIN, YAW_MAX, 0.55f)
+        yaw += dyaw
         pitch = rubberAdd(pitch, dpitch, PITCH_MIN, PITCH_MAX, 0.35f)
         yawRest = yaw
         pitchRest = pitch
@@ -209,25 +332,48 @@ class CameraState {
             val vPitch = (-velYPxPerSec * 0.005f).coerceIn(-6f, 6f)
             yawVel = vYaw
             pitchVel = vPitch
-            yawRest = (yaw + vYaw * ORBIT_PROJECT_TAU).coerceIn(YAW_MIN, YAW_MAX)
+            yawRest = yaw + vYaw * ORBIT_PROJECT_TAU
             pitchRest = (pitch + vPitch * ORBIT_PROJECT_TAU).coerceIn(PITCH_MIN, PITCH_MAX)
         } else {
             yawVel = 0f
             pitchVel = 0f
-            yawRest = yaw.coerceIn(YAW_MIN, YAW_MAX)
+            yawRest = yaw
             pitchRest = pitch.coerceIn(PITCH_MIN, PITCH_MAX)
         }
+    }
+
+    /** Two-finger pan: the board follows the fingers 1:1 in the ground plane. */
+    fun beginPan() {
+        panning = true
+        panVelX = 0f
+        panVelZ = 0f
+    }
+
+    fun panBy(dxPx: Float, dyPx: Float, worldPerPx: Float) {
+        val s = sin(yaw)
+        val c = cos(yaw)
+        // screen-right and away-from-camera directions on the ground plane
+        val wx = c * (-dxPx * worldPerPx) + (-s) * (dyPx * worldPerPx)
+        val wz = (-s) * (-dxPx * worldPerPx) + (-c) * (dyPx * worldPerPx)
+        panX = (panX + wx).coerceIn(-panBoundsX, panBoundsX)
+        panZ = (panZ + wz).coerceIn(-panBoundsZ, panBoundsZ)
+        panGoalX = panX
+        panGoalZ = panZ
+    }
+
+    fun endPan() {
+        panning = false
     }
 
     /** Pinch zoom: [scale] > 1 (fingers apart) zooms in, with soft limits. */
     fun zoomBy(scale: Float) {
         if (scale <= 0f) return
         val delta = zoomGoal * (1f / scale - 1f)
-        zoomGoal = rubberAdd(zoomGoal, delta, ZOOM_MIN, ZOOM_MAX, 0.35f)
+        zoomGoal = rubberAdd(zoomGoal, delta, zoomMin, zoomMax, 0.35f)
     }
 
     fun update(dt: Float, reducedMotion: Boolean) {
-        val clampedGoal = zoomGoal.coerceIn(ZOOM_MIN, ZOOM_MAX)
+        val clampedGoal = zoomGoal.coerceIn(zoomMin, zoomMax)
         zoomGoal += (clampedGoal - zoomGoal) * (1f - exp(-dt * 6f))
         if (abs(zoomGoal - clampedGoal) < 1e-5f) zoomGoal = clampedGoal
         val (nz, nv) = springStep(zoom, zoomVel, zoomGoal, dt, 0.32f, 1.0f)
@@ -237,12 +383,24 @@ class CameraState {
             zoom = zoomGoal
             zoomVel = 0f
         }
-        if (dragging) return
-        if (resetting) {
-            yawRest = DEFAULT_YAW
-            pitchRest = DEFAULT_PITCH
+        if (!panning) {
+            val (px, pvx) = springStep(panX, panVelX, panGoalX, dt, 0.30f, 1.0f)
+            panX = px
+            panVelX = pvx
+            if (abs(panX - panGoalX) < 0.0002f && abs(panVelX) < 0.0002f) {
+                panX = panGoalX
+                panVelX = 0f
+            }
+            val (pz, pvz) = springStep(panZ, panVelZ, panGoalZ, dt, 0.30f, 1.0f)
+            panZ = pz
+            panVelZ = pvz
+            if (abs(panZ - panGoalZ) < 0.0002f && abs(panVelZ) < 0.0002f) {
+                panZ = panGoalZ
+                panVelZ = 0f
+            }
         }
-        val yawGoal = yawRest.coerceIn(YAW_MIN, YAW_MAX)
+        if (dragging || panning) return
+        val yawGoal = yawRest
         val pitchGoal = pitchRest.coerceIn(PITCH_MIN, PITCH_MAX)
         val resp = if (reducedMotion) 0.32f else 0.45f
         val damp = if (reducedMotion) 1.0f else 0.82f
@@ -264,10 +422,15 @@ class CameraState {
 
     fun isSettled(): Boolean =
         !dragging &&
-            abs(yaw - yawRest.coerceIn(YAW_MIN, YAW_MAX)) < 0.0004f &&
+            !panning &&
+            abs(yaw - yawRest) < 0.0004f &&
             abs(pitch - pitchRest.coerceIn(PITCH_MIN, PITCH_MAX)) < 0.0004f &&
             abs(yawVel) < 0.0004f &&
             abs(pitchVel) < 0.0004f &&
             abs(zoom - zoomGoal) < 0.0004f &&
-            abs(zoomVel) < 0.0004f
+            abs(zoomVel) < 0.0004f &&
+            abs(panX - panGoalX) < 0.0004f &&
+            abs(panZ - panGoalZ) < 0.0004f &&
+            abs(panVelX) < 0.0004f &&
+            abs(panVelZ) < 0.0004f
 }

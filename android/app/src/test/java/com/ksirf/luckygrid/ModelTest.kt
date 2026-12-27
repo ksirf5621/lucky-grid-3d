@@ -19,6 +19,11 @@ class ModelTest {
         assertEquals(7 to 7, gridDims(49))
         assertEquals(10 to 10, gridDims(100))
         assertEquals(12 to 12, gridDims(144))
+        assertEquals(32 to 32, gridDims(1000))
+        assertEquals(64 to 64, gridDims(4096))
+        assertEquals(128 to 128, gridDims(16384))
+        assertEquals(182 to 181, gridDims(32767))
+        assertEquals(182 to 181, gridDims(32768))
     }
 
     @Test
@@ -38,11 +43,14 @@ class ModelTest {
     fun rangeNormalizationClampsValuesAndCount() {
         assertEquals(NumberRange(1, 9), NumberRange.normalized(1, 9))
         assertEquals(NumberRange(5, 6), NumberRange.normalized(5, 5))
-        assertEquals(NumberRange(1, 144), NumberRange.normalized(0, 2000))
-        assertEquals(NumberRange(1, 144), NumberRange.normalized(1, 145))
-        assertEquals(NumberRange(998, 999), NumberRange.normalized(999, 999))
+        assertEquals(NumberRange(1, 2000), NumberRange.normalized(0, 2000))
+        assertEquals(NumberRange(1, 145), NumberRange.normalized(1, 145))
+        assertEquals(NumberRange(999, 1000), NumberRange.normalized(999, 999))
         assertEquals(NumberRange(856, 999), NumberRange.normalized(856, 999))
         assertEquals(NumberRange(2, 145), NumberRange.normalized(2, 145))
+        assertEquals(NumberRange(2, 32768), NumberRange.normalized(2, 32768))
+        assertEquals(NumberRange(1, 32768), NumberRange.normalized(1, 40000))
+        assertEquals(NumberRange(32767, 32768), NumberRange.normalized(32768, 32768))
     }
 
     @Test
@@ -53,7 +61,7 @@ class ModelTest {
         assertTrue(stepperEnabled(r, StepAction.MaxDec))
         assertTrue(stepperEnabled(r, StepAction.MaxInc))
 
-        val maxed = NumberRange(1, 144)
+        val maxed = NumberRange(1, 32768)
         assertFalse(stepperEnabled(maxed, StepAction.MaxInc))
         assertTrue(stepperEnabled(maxed, StepAction.MinInc))
 
@@ -66,12 +74,18 @@ class ModelTest {
 
     @Test
     fun inputParsingAndSanitizing() {
-        assertEquals("123", sanitizeDigits("12a34"))
-        assertEquals("999", sanitizeDigits("9999"))
+        assertEquals("1234", sanitizeDigits("12a34"))
+        assertEquals("9999", sanitizeDigits("9999"))
+        assertEquals("32768", sanitizeDigits("327689"))
+        assertEquals("12345", sanitizeDigits("123456"))
         assertEquals(NumberRange(20, 21), rangeFromInput("20", ""))
         assertEquals(NumberRange(1, 36), rangeFromInput("", "36"))
-        assertEquals(NumberRange(1, 144), rangeFromInput("0", "9999"))
+        assertEquals(NumberRange(1, 9999), rangeFromInput("0", "9999"))
+        assertEquals(NumberRange(1, 32768), rangeFromInput("0", "99999"))
         assertEquals(NumberRange(10, 20), rangeFromInput("10", "20"))
+        assertEquals(5, digitCount(32768))
+        assertEquals(1, digitCount(7))
+        assertEquals(4, digitCount(1000))
     }
 
     @Test
@@ -107,19 +121,26 @@ class ModelTest {
         cam.beginDrag()
         cam.dragBy(50f, 0f)
         assertEquals(DEFAULT_YAW - 0.325f, cam.yaw, 1e-4f)
-        // Far beyond the limit: rubber-banded past the soft limit but bounded by `dim`.
-        cam.dragBy(100000f, 0f)
-        assertTrue(cam.yaw < YAW_MIN)
-        assertTrue(cam.yaw > YAW_MIN - 0.55f)
-        cam.endDrag(4000f, 0f, fresh = true, reducedMotion = false)
-        assertEquals(YAW_MIN, cam.yawRest, 1e-4f)
+        // Yaw is free: spinning past a full turn never clamps.
+        cam.dragBy(2000f, 0f)
+        assertEquals(DEFAULT_YAW - 0.325f - 13f, cam.yaw, 1e-3f)
+        // Pitch is rubber-banded past the soft limits but bounded by `dim`.
+        cam.dragBy(0f, -100000f)
+        assertTrue(cam.pitch > PITCH_MAX)
+        assertTrue(cam.pitch < PITCH_MAX + 0.55f)
+        cam.endDrag(0f, 0f, fresh = false, reducedMotion = false)
         repeat(240) { cam.update(1f / 60f, reducedMotion = false) }
         assertTrue(cam.isSettled())
-        assertEquals(YAW_MIN, cam.yaw, 0.002f)
-
+        assertEquals(PITCH_MAX, cam.pitch, 0.002f)
+        // reset returns the short way round to the default yaw (same angle mod 2π).
+        val beforeReset = cam.yaw
         cam.reset()
         repeat(240) { cam.update(1f / 60f, reducedMotion = false) }
-        assertEquals(DEFAULT_YAW, cam.yaw, 0.002f)
+        val pi = Math.PI.toFloat()
+        val tau = pi * 2f
+        val turns = ((cam.yaw - DEFAULT_YAW + pi) % tau + tau) % tau - pi
+        assertEquals(0f, turns, 0.002f)
+        assertTrue("took the short way round", abs(cam.yaw - beforeReset) <= pi + 0.01f)
         assertEquals(DEFAULT_PITCH, cam.pitch, 0.002f)
         assertEquals(DEFAULT_ZOOM, cam.zoom, 0.002f)
     }
@@ -127,11 +148,69 @@ class ModelTest {
     @Test
     fun zoomIsRubberBandedAtTheLimits() {
         val cam = CameraState()
+        val zmin = cam.zoomMin
         repeat(200) { cam.zoomBy(1.2f) }
-        assertTrue(cam.zoomGoal < ZOOM_MIN)
-        assertTrue(cam.zoomGoal > ZOOM_MIN - 0.35f * 0.35f)
+        assertTrue(cam.zoomGoal < zmin)
+        assertTrue(cam.zoomGoal > zmin - 0.35f * 0.35f)
         repeat(120) { cam.update(1f / 60f, reducedMotion = false) }
-        assertTrue(cam.zoom >= ZOOM_MIN - 0.005f)
+        assertTrue(cam.zoom >= zmin - 0.005f)
+    }
+
+    @Test
+    fun cameraAdaptsToLargeBoardsAndFliesToWinner() {
+        val (zmin, zmax) = zoomLimitsFor(182, 181)
+        assertTrue("a 182-wide board can zoom in to a readable single block", zmin < 0.08f)
+        assertEquals(ZOOM_OUT_MAX, zmax, 1e-6f)
+        assertTrue(zoomLimitsFor(6, 6).first > zmin)
+
+        val cam = CameraState()
+        cam.setBoard(182, 181)
+        cam.yaw = 0f
+        cam.beginPan()
+        cam.panBy(-100f, 0f, 0.1f) // drag left: target moves +x by 10 world units
+        assertEquals(10f, cam.panX, 1e-3f)
+        assertEquals(0f, cam.panZ, 1e-3f)
+        cam.panBy(-100000f, 0f, 0.1f)
+        assertEquals(cam.panBoundsX, cam.panX, 1e-3f)
+        cam.endPan()
+
+        cam.reset()
+        repeat(240) { cam.update(1f / 60f, reducedMotion = false) }
+        cam.flyTo(40f, -30f, 0.05f) // below zoomMin: clamped
+        repeat(240) { cam.update(1f / 60f, reducedMotion = false) }
+        assertEquals(40f - TARGET_X, cam.panX, 0.01f)
+        assertEquals(-30f - TARGET_Z, cam.panZ, 0.01f)
+        assertEquals(cam.zoomMin, cam.zoom, 0.002f)
+        // flyTo never zooms out.
+        cam.flyTo(0f, 0f, 1f)
+        assertEquals(cam.zoomMin, cam.zoomGoal, 1e-4f)
+        cam.overview()
+        assertEquals(DEFAULT_ZOOM, cam.zoomGoal, 1e-4f)
+        assertEquals(0f, cam.panGoalX, 1e-4f)
+    }
+
+    @Test
+    fun largeBoardRevealsWinnerWithCameraFlyAndFiveDigitRange() {
+        val st = LuckyState(NumberRange(2, 32768), seed = 21L)
+        assertEquals(32767, st.count)
+        assertEquals(182, st.cols)
+        assertEquals(181, st.rows)
+        assertEquals(0f, st.extra[0], 1e-6f) // large boards skip the per-tile intro
+        st.requestDraw()
+        var steps = 0
+        while (st.rolling && steps < 400) {
+            st.step(1f / 60f)
+            steps++
+        }
+        assertFalse(st.rolling)
+        val winner = st.selected!!
+        assertTrue(winner in 2..32768)
+        val idx = winner - st.range.min
+        assertTrue("camera flies down to the winner", st.camera.zoomGoal < 0.2f)
+        repeat(240) { st.step(1f / 60f) }
+        assertEquals(st.tileX[idx] - TARGET_X, st.camera.panX, 0.05f)
+        assertEquals(st.tileZ[idx] - TARGET_Z, st.camera.panZ, 0.05f)
+        assertEquals(SELECTED_EXTRA, st.extra[idx], 0.01f)
     }
 
     @Test

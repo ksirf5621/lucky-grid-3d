@@ -10,4 +10,4 @@ Terminal=false
 Categories=Utility;Game;
 Keywords=lucky;draw;random;number;numbers;抽号;抽奖;
 StartupWMClass=lucky-grid-3d
-X-AppImage-Version=0.1.0
+X-AppImage-Version=0.2.0

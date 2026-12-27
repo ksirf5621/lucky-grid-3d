@@ -1,7 +1,8 @@
 //! Font loading, glyph rasterisation and a tiny immediate-mode UI layer.
 //!
-//! * `build_number_atlas` bakes the numbers of the current draw range (up to
-//!   144 values) into one R8 texture that the 3D tile shader samples.
+//! * `build_digit_atlas` rasterises the ten digits 0-9 into a small static R8
+//!   texture; the 3D tile shader composes any 1-5 digit number on the fly, so
+//!   the draw range never needs a re-bake.
 //! * `TextSystem` rasterises arbitrary UI strings (Chinese + Latin) into a
 //!   dynamic glyph atlas and emits textured / rounded-rect quads that the UI
 //!   pipeline draws in screen space.
@@ -11,9 +12,14 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use fontdue::{Font, FontSettings};
 
-pub const NUM_ATLAS_SIZE: u32 = 2048;
-pub const NUM_CELL: u32 = 170;
-pub const NUM_COLS: u32 = 12;
+/// Static digit atlas for the 3D tiles: ten digits in a 5 x 2 grid of cells.
+/// Each cell is the digit's advance box, so cells laid side by side form a
+/// correctly spaced number of any length. Keep in sync with `scene.wgsl`.
+pub const DIGIT_ATLAS_W: u32 = 1280; // 5 columns x 256 px
+pub const DIGIT_ATLAS_H: u32 = 704; // 2 rows x 352 px
+pub const DIGIT_CELL_W: u32 = 256;
+pub const DIGIT_CELL_H: u32 = 352;
+pub const DIGIT_COLS: u32 = 5; // 2 rows hold the 10 digits
 
 const UI_ATLAS_SIZE: u32 = 2048;
 
@@ -427,84 +433,42 @@ impl TextSystem {
         self.atlas.upload(queue);
     }
 
-    /// Bake the tile numbers `min..=max` into a square R8 texture, one cell per
-    /// value in row-major order (at most `NUM_COLS * NUM_COLS` = 144 values).
-    /// Returns the pixels and a table of UV rects indexed by `value - min`.
-    pub fn build_number_atlas(&self, min: usize, max: usize) -> (Vec<u8>, Vec<[f32; 4]>) {
+    /// Rasterise the digits 0-9 into the static R8 digit atlas (see
+    /// `DIGIT_ATLAS_W` / `DIGIT_ATLAS_H`). Digit `d` lives in cell
+    /// `(d % DIGIT_COLS, d / DIGIT_COLS)`, centred in its advance box.
+    pub fn build_digit_atlas(&self) -> Vec<u8> {
         let font = &self.fonts.entries[0];
-        let size = NUM_ATLAS_SIZE;
-        let max_cells = (NUM_COLS * NUM_COLS) as usize;
-        let count = (max.saturating_sub(min) + 1).clamp(1, max_cells);
-        let max = min + count - 1;
-        let mut pixels = vec![0u8; (size * size) as usize];
-        let mut cells = vec![[0.0f32; 4]; count];
-
-        // three-digit values need a smaller face to stay inside their cell
-        let font_px = match max.to_string().len() {
-            1 => 126.0f32,
-            2 => 108.0f32,
-            _ => 78.0f32,
-        };
-        let mut glyphs: HashMap<char, (fontdue::Metrics, Vec<u8>)> = HashMap::new();
-        for d in '0'..='9' {
-            glyphs.insert(d, font.rasterize(d, font_px));
-        }
-
-        for (idx, n) in (min..=max).enumerate() {
-            let cell = idx as u32;
-            let cx = (cell % NUM_COLS) * NUM_CELL;
-            let cy = (cell / NUM_COLS) * NUM_CELL;
-
-            let mut pen = 0i32;
-            let mut min_x = i32::MAX;
-            let mut max_x = i32::MIN;
-            let mut min_y = i32::MAX;
-            let mut max_y = i32::MIN;
-            let mut placed: Vec<(i32, &fontdue::Metrics, &Vec<u8>)> = Vec::new();
-            for ch in n.to_string().chars() {
-                let (m, bmp) = &glyphs[&ch];
-                placed.push((pen, m, bmp));
-                min_x = min_x.min(pen + m.xmin);
-                max_x = max_x.max(pen + m.xmin + m.width as i32);
-                min_y = min_y.min(m.ymin);
-                max_y = max_y.max(m.ymin + m.height as i32);
-                pen += m.advance_width.round() as i32;
-            }
-            let bbox_w = max_x - min_x;
-            let bbox_h = max_y - min_y;
-            let target_cx = NUM_CELL as i32 / 2;
-            let target_cy = NUM_CELL as i32 / 2;
-            let origin_x = target_cx - bbox_w / 2 - min_x;
-            let baseline = target_cy + bbox_h / 2;
-
-            for (pen_x, m, bmp) in placed {
-                let gx = cx as i32 + origin_x + pen_x + m.xmin;
-                let gy = cy as i32 + baseline - (m.ymin + m.height as i32);
-                for row in 0..m.height {
-                    let py = gy + row as i32;
-                    if py < 0 || py >= size as i32 {
+        let w = DIGIT_ATLAS_W as usize;
+        let h = DIGIT_ATLAS_H as usize;
+        let mut pixels = vec![0u8; w * h];
+        // Liberation Sans digits advance 0.556 em: at 440 px the advance is
+        // ~245 px, which fits a 256 px cell with a small side margin, and the
+        // ~317 px cap height fits the 352 px cell height.
+        let font_px = 440.0f32;
+        for d in 0u32..10 {
+            let ch = char::from_digit(d, 10).expect("digit");
+            let (m, bmp) = font.rasterize(ch, font_px);
+            let cx = (d % DIGIT_COLS) * DIGIT_CELL_W;
+            let cy = (d / DIGIT_COLS) * DIGIT_CELL_H;
+            let gx = cx as i32 + (DIGIT_CELL_W as i32 - m.width as i32) / 2;
+            let gy = cy as i32 + (DIGIT_CELL_H as i32 - m.height as i32) / 2;
+            for row in 0..m.height {
+                let py = gy + row as i32;
+                if py < 0 || py >= h as i32 {
+                    continue;
+                }
+                for col in 0..m.width {
+                    let px = gx + col as i32;
+                    if px < 0 || px >= w as i32 {
                         continue;
                     }
-                    for col in 0..m.width {
-                        let px = gx + col as i32;
-                        if px < 0 || px >= size as i32 {
-                            continue;
-                        }
-                        let v = bmp[row * m.width + col];
-                        let idx = py as usize * size as usize + px as usize;
-                        pixels[idx] = pixels[idx].max(v);
-                    }
+                    let v = bmp[row * m.width + col];
+                    let idx = py as usize * w + px as usize;
+                    pixels[idx] = pixels[idx].max(v);
                 }
             }
-
-            let u0 = cx as f32 / size as f32;
-            let v0 = cy as f32 / size as f32;
-            let u1 = (cx + NUM_CELL) as f32 / size as f32;
-            let v1 = (cy + NUM_CELL) as f32 / size as f32;
-            cells[idx] = [u0, v0, u1, v1];
         }
-
-        (pixels, cells)
+        pixels
     }
 
     /// (ascent, descent) in pixels of the primary font for `text`.

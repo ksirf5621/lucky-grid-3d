@@ -5,9 +5,11 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.sin
+import kotlin.math.tan
 import kotlin.random.Random
 
 /**
@@ -89,6 +91,25 @@ class LuckyState(
     private var fitTarget = 0f
     val camera = CameraState()
 
+    // Last frame's view metrics (written by the renderer): logical stage height,
+    // aspect fit factor and camera distance. Used by the pan gesture and the
+    // fly-to-winner on reveal.
+    var viewLogicalH = 800f
+    var viewFit = 1f
+    var viewDist = 0f
+    var viewHpx = 1f
+    /** Time the current board was built (large boards fade in as a whole). */
+    var boardBuiltAt = 0f
+        private set
+
+    private val springOut = FloatArray(2)
+
+    /** World units covered by one stage pixel at the camera target distance. */
+    fun worldPerPx(): Float {
+        val dist = viewDist.coerceAtLeast(0.01f)
+        return 2f * dist * tan(FOV_Y * 0.5f * PI.toFloat() / 180f) / viewHpx.coerceAtLeast(1f)
+    }
+
     var time = 0f
         private set
     private var rollStart = 0f
@@ -149,14 +170,24 @@ class LuckyState(
         introDelay = FloatArray(n)
         phase = FloatArray(n)
         colorSeed = FloatArray(n)
+        // The intro wave sweeps the board in ~1.2 s whatever its size. Boards
+        // above the small-renderer limit skip the per-tile grow entirely (the
+        // renderer fades the whole batch in instead): animating 32767 springs
+        // on a phone is wasted work.
+        val large = n > SMALL_BOARD_LIMIT
+        val waveStep = minOf(1.1f / (c + r).coerceAtLeast(2), 0.05f)
         for (i in 0 until n) {
             val (x, z) = tileCenter(i, c, r, n)
             tileX[i] = x
             tileZ[i] = z
-            extra[i] = INTRO_EXTRA
+            extra[i] = if (large) 0f else INTRO_EXTRA
             val col = i % c
             val row = i / c
-            introDelay[i] = time + 0.22f + (col + row) * 0.05f + rng.nextFloat() * 0.08f
+            introDelay[i] = if (large) {
+                Float.NEGATIVE_INFINITY
+            } else {
+                time + 0.22f + (col + row) * waveStep + rng.nextFloat() * waveStep
+            }
             phase[i] = rng.nextFloat() * 6.2831853f
             colorSeed[i] = rng.nextFloat()
         }
@@ -166,6 +197,8 @@ class LuckyState(
         history = history.filter { range.contains(it) }
         fitTarget = maxOf(c, r) + 1.1f
         if (snapFit || fitExtent <= 0f) fitExtent = fitTarget
+        camera.setBoard(c, r)
+        boardBuiltAt = time
         haloAmt = 0f
     }
 
@@ -189,6 +222,9 @@ class LuckyState(
         selected = null
         rollStart = time
         rollAccum = 1f // pick a candidate immediately
+        // show the whole board while the highlight races across it; a settled
+        // camera on a large grid flies down to the winner when the roll lands
+        camera.overview()
         frame++
     }
 
@@ -251,6 +287,17 @@ class LuckyState(
                     history = (listOf(v) + history).take(8)
                     popVel = 4.6f
                     haloPulseUntil = time + 3.5f
+                    // Large boards: at zoom 1 a block is only a few pixels
+                    // wide, so fly the camera to the winner and zoom in until
+                    // its number reads.
+                    val fit = viewFit.coerceAtLeast(0.05f)
+                    val logicalH = viewLogicalH.coerceAtLeast(1f)
+                    val tilePxAtFit = logicalH * TILE_SIZE /
+                        (2f * CAMERA_K * fitExtent * fit * tan(FOV_Y * 0.5f * PI.toFloat() / 180f))
+                    if (tilePxAtFit < FLY_MIN_TILE_PX) {
+                        val wantZoom = tilePxAtFit / FLY_TARGET_TILE_PX
+                        camera.flyTo(tileX[winner], tileZ[winner], wantZoom)
+                    }
                 }
             }
         }
@@ -275,16 +322,27 @@ class LuckyState(
         }
 
         // --- Per-tile springs ---------------------------------------------
+        // A 182 x 181 board has 32767 blocks, so dormant blocks (resting at
+        // height 0, unlit) are skipped entirely: once the intro wave has
+        // passed, only the handful of highlighted blocks cost any work.
         val introDur = 0.45f
+        val selIdx = if (!rolling && selected != null) selected!! - range.min else -1
         for (i in 0 until count) {
-            var target = liftTarget(i)
+            val isSel = i == selIdx
+            val moving = rolling && i == rollCurrent
             val it = (time - introDelay[i]) / introDur
-            if (it < 1f) {
+            val inIntro = it < 1f
+            if (!inIntro && !isSel && !moving &&
+                extra[i] == 0f && extraVel[i] == 0f && glow[i] == 0f && flash[i] == 0f
+            ) {
+                continue
+            }
+            var target = liftTarget(i)
+            if (inIntro) {
                 val s = smooth01(it)
                 target = INTRO_EXTRA + (target - INTRO_EXTRA) * s
                 active = true
             }
-            val moving = rolling && i == rollCurrent
             val response = when {
                 moving && inFinalWindow -> 0.50f
                 moving -> 0.35f
@@ -297,10 +355,16 @@ class LuckyState(
                 else -> 0.70f
             }
             if (abs(extra[i] - target) > 0.0004f || abs(extraVel[i]) > 0.0004f) {
-                val (x, v) = springStep(extra[i], extraVel[i], target, d, response, damping)
+                springStepInto(extra[i], extraVel[i], target, d, response, damping, springOut)
+                val x = springOut[0]
                 extra[i] = if (x < INTRO_EXTRA) INTRO_EXTRA else x
-                extraVel[i] = v
+                extraVel[i] = springOut[1]
                 active = true
+            }
+            // settle exactly at rest so the dormant skip can kick in
+            if (!inIntro && !moving && !isSel && abs(extra[i]) < 0.0006f && abs(extraVel[i]) < 0.002f) {
+                extra[i] = 0f
+                extraVel[i] = 0f
             }
             val gt = glowTarget(i)
             if (abs(glow[i] - gt) > 0.0006f) {
@@ -353,9 +417,17 @@ class LuckyState(
         if (haloAmt > 0.002f && (rolling || time < haloPulseUntil)) active = true
 
         // --- Camera --------------------------------------------------------
-        val (oy, op, oz) = Triple(camera.yaw, camera.pitch, camera.zoom)
+        val oy = camera.yaw
+        val op = camera.pitch
+        val oz = camera.zoom
+        val ox = camera.panX
+        val ozz = camera.panZ
         camera.update(d, reducedMotion)
-        if (camera.yaw != oy || camera.pitch != op || camera.zoom != oz) active = true
+        if (camera.yaw != oy || camera.pitch != op || camera.zoom != oz ||
+            camera.panX != ox || camera.panZ != ozz
+        ) {
+            active = true
+        }
 
         if (active) frame++
     }

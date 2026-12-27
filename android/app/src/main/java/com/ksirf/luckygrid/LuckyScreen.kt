@@ -39,7 +39,6 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -101,7 +100,7 @@ private val MinusIcon: ImageVector by lazy {
  * draw / reset actions and the recent-winners strip. Everything is reachable
  * with one finger; the board itself also responds to drag, pinch and tap.
  */
-@Suppress("DEPRECATION") // composable-content ButtonGroup overload (see the actions row)
+@Suppress("DEPRECATION") // legacy Material3 shapes/width APIs used by the expressive buttons
 @Composable
 fun LuckyScreen(
     state: LuckyState,
@@ -165,7 +164,7 @@ fun LuckyScreen(
                 )
                 if (!compact) {
                     Text(
-                        "拖动旋转 · 双指缩放 · 点按抽取",
+                        "拖动旋转 · 双指缩放平移 · 点按抽取",
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.onSurfaceVariant.copy(alpha = 0.72f),
                         modifier = Modifier.align(Alignment.BottomStart).padding(14.dp),
@@ -178,9 +177,15 @@ fun LuckyScreen(
             Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
 
             // ---- Actions --------------------------------------------------
-            // The composable-content ButtonGroup overload is the one that accepts custom buttons;
-            // the newer overflow-aware overload only takes data-described items.
-            ButtonGroup(modifier = Modifier.fillMaxWidth()) {
+            // A plain Row rather than Material3's ButtonGroup: the alpha
+            // ButtonGroup measure policy throws IllegalArgumentException when a
+            // weighted button's content changes width (start -> rolling label)
+            // on very wide screens.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Button(
                     onClick = {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -191,7 +196,6 @@ fun LuckyScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .animateWidth(drawInteraction)
                         .height(56.dp),
                 ) {
                     if (state.rolling) {
@@ -228,7 +232,6 @@ fun LuckyScreen(
                     interactionSource = resetInteraction,
                     contentPadding = PaddingValues(horizontal = 14.dp),
                     modifier = Modifier
-                        .animateWidth(resetInteraction)
                         .height(56.dp),
                 ) {
                     Icon(
@@ -589,7 +592,7 @@ private fun EditRangeDialog(
                     )
                 }
                 Text(
-                    "将抽取 ${preview.min} – ${preview.max}，共 ${preview.count} 个号码。\n范围 1–999，数量 2–144，超出时会自动调整。",
+                    "将抽取 ${preview.min} – ${preview.max}，共 ${preview.count} 个号码。\n范围 1–32768，数量 2–32768，超出时会自动调整。",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant,
                 )
@@ -651,6 +654,7 @@ private suspend fun PointerInputScope.boardGestures(state: LuckyState) {
                         state.camera.endDrag(0f, 0f, false, state.reducedMotion)
                         dragging = false
                     }
+                    state.camera.beginPan()
                 }
                 val zoom = event.calculateZoom()
                 if (zoom != 1f) {
@@ -659,7 +663,7 @@ private suspend fun PointerInputScope.boardGestures(state: LuckyState) {
                 }
                 val pan = event.calculatePan()
                 if (pan != Offset.Zero) {
-                    state.camera.dragBy(pan.x * 0.6f, pan.y * 0.6f)
+                    state.camera.panBy(pan.x, pan.y, state.worldPerPx())
                     state.frame++
                 }
                 event.changes.forEach { if (it.positionChanged()) it.consume() }
@@ -667,7 +671,9 @@ private suspend fun PointerInputScope.boardGestures(state: LuckyState) {
             }
             val c = pressed.first()
             if (multi) {
-                // One finger lifted from a pinch: re-anchor so the camera does not jump.
+                // One finger lifted from a pinch: end the pan and re-anchor so the
+                // camera does not jump.
+                state.camera.endPan()
                 lastX = c.position.x
                 lastY = c.position.y
                 lastTime = c.uptimeMillis
@@ -697,6 +703,9 @@ private suspend fun PointerInputScope.boardGestures(state: LuckyState) {
             lastX = c.position.x
             lastY = c.position.y
             lastTime = c.uptimeMillis
+        }
+        if (multi) {
+            state.camera.endPan()
         }
         if (dragging) {
             val fresh = (upTime - lastTime) < 90L

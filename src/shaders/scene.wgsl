@@ -79,7 +79,7 @@ struct VertexIn {
 struct InstanceIn {
     @location(3) pos_h: vec4<f32>,   // x, base y, z, base height
     @location(4) dims: vec4<f32>,    // width, depth, extra height, unused
-    @location(5) uv_rect: vec4<f32>, // number atlas cell (u0, v0, u1, v1)
+    @location(5) num: vec4<f32>,     // printed value, digit count, unused, unused
     @location(6) color: vec4<f32>,   // sRGB tint, a = kind (0 tile, 1 board)
     @location(7) extra: vec4<f32>,   // flash, has_number, phase, gold glow
 };
@@ -89,7 +89,7 @@ struct SceneOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) local_uv: vec2<f32>,
-    @location(3) atlas_uv: vec2<f32>,
+    @location(3) @interpolate(flat) num: vec4<f32>,
     @location(4) local_pos: vec3<f32>,
     @location(5) @interpolate(flat) color: vec4<f32>,
     @location(6) @interpolate(flat) extra: vec4<f32>,
@@ -110,7 +110,7 @@ fn vs_scene(v: VertexIn, inst: InstanceIn) -> SceneOut {
     out.world_pos = world;
     out.world_normal = n;
     out.local_uv = v.uv;
-    out.atlas_uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, v.uv);
+    out.num = inst.num;
     out.local_pos = v.pos;
     out.color = inst.color;
     out.extra = inst.extra;
@@ -124,6 +124,9 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
     let time = g.cam_pos.w;
 
     let is_board = in.color.a > 0.5;
+    // width of one tile face in screen pixels (derivative taken in uniform
+    // control flow so it can drive the number LOD below)
+    let face_px = 1.0 / max(fwidth(in.local_uv.x), 1e-6);
     let topness = smoothstep(0.985, 0.999, N.y);
     let flash = in.extra.x;
     let has_num = in.extra.y;
@@ -177,16 +180,45 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
     let fres = pow(1.0 - max(dot(N, V), 0.0), 4.0);
     spec += vec3<f32>(0.20, 0.34, 0.62) * fres * 0.20;
 
-    // ---- embossed number (top faces only)
+    // ---- embossed number (top faces only), composed from the static digit
+    // atlas (5 x 2 cells of 256 x 352 px: digit d sits at (d % 5, d / 5)).
     var base = albedo;
     var emissive = vec3<f32>(0.0);
     let top_mask = topness * has_num;
     if (has_num > 0.5) {
-        let texel = 1.15 / 2048.0;
-        let uv = in.atlas_uv;
-        let a = textureSampleLevel(num_tex, num_samp, uv, 0.0).r;
-        let a_l = textureSampleLevel(num_tex, num_samp, uv - vec2<f32>(texel, texel), 0.0).r;
-        let a_r = textureSampleLevel(num_tex, num_samp, uv + vec2<f32>(texel, texel), 0.0).r;
+        let value = in.num.x;
+        let digits = i32(clamp(in.num.y, 1.0, 5.0));
+        // face-space width of one digit cell: longer numbers use smaller digits
+        var gw = 0.14;
+        if (digits == 1) { gw = 0.36; }
+        else if (digits == 2) { gw = 0.27; }
+        else if (digits == 3) { gw = 0.20; }
+        else if (digits == 4) { gw = 0.165; }
+        let gh = gw * (352.0 / 256.0);
+        let total_w = gw * f32(digits);
+        let fx = (in.local_uv.x - (0.5 - total_w * 0.5)) / gw;
+        let fy = (in.local_uv.y - (0.5 - gh * 0.5)) / gh;
+        // hide the digits once a tile is only a few pixels wide (overview)
+        let num_fade = smoothstep(7.0, 13.0, face_px);
+        var a = 0.0;
+        var a_l = 0.0;
+        var a_r = 0.0;
+        if (num_fade > 0.001 && fx >= 0.0 && fx < f32(digits) && fy >= 0.0 && fy <= 1.0) {
+            let di = i32(floor(fx));
+            let fu = fx - f32(di);
+            let place = pow(10.0, f32(digits - 1 - di));
+            let dv = i32(floor(value / place + 1e-4)) % 10;
+            let cell = vec2<f32>(f32(dv % 5), f32(dv / 5));
+            let uv = (cell + vec2<f32>(fu, fy)) * vec2<f32>(1.0 / 5.0, 1.0 / 2.0);
+            let lod = clamp(log2(256.0 / max(face_px * gw, 1e-3)), 0.0, 10.0);
+            let texel = vec2<f32>(1.15 / 1280.0, 1.15 / 704.0);
+            a = textureSampleLevel(num_tex, num_samp, uv, lod).r;
+            a_l = textureSampleLevel(num_tex, num_samp, uv - texel, lod).r;
+            a_r = textureSampleLevel(num_tex, num_samp, uv + texel, lod).r;
+        }
+        a *= num_fade;
+        a_l *= num_fade;
+        a_r *= num_fade;
         let hl = clamp(a - a_l, 0.0, 1.0);
         let sh = clamp(a - a_r, 0.0, 1.0);
         let drop = clamp(a_l - a, 0.0, 1.0);

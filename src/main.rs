@@ -1,7 +1,7 @@
 //! Lucky Grid 3D — a 3D board of numbered blocks with a random draw.
 //!
-//! * Sharp-edged blocks numbered across an editable range (2..=144 numbers,
-//!   values 1..=999) sit tightly packed on a board. The grid layout and the
+//! * Sharp-edged blocks numbered across an editable range (2..=32768 numbers,
+//!   values 1..=32768) sit tightly packed on a board. The grid layout and the
 //!   camera distance adapt to the range; the board grows or shrinks with it.
 //! * Press Space / Enter, click a block, or click the on-screen button to
 //!   start a draw: the highlight cycles over the blocks, decelerates, then
@@ -10,9 +10,12 @@
 //! * Pressing again mid-roll grabs it and lands the result right away.
 //! * Every control is on screen (draw, range steppers / presets / click-to-type
 //!   fields, camera reset, quit), so the app is fully usable with the mouse.
-//! * Drag to orbit (1:1, with flick momentum and rubber-banded limits),
-//!   scroll to zoom, R resets the view. Set `LUCKY_REDUCED_MOTION=1` for a
-//!   calmer roll without the intro grow, highlight strobe, sway or camera throw.
+//! * Drag to orbit (1:1, free 360° yaw, wide pitch range, with flick momentum
+//!   and a soft floor), right-drag or Shift+drag to pan across the board,
+//!   scroll to zoom (close enough to read the numbers of a 182 x 181 grid),
+//!   R resets the view. Large boards fly the camera to the winner on reveal.
+//!   Set `LUCKY_REDUCED_MOTION=1` for a calmer roll without the intro grow,
+//!   highlight strobe, sway or camera throw.
 
 mod gfx;
 mod mesh;
@@ -38,11 +41,23 @@ use text::{Align, FontStyle, TextSystem};
 // ---------------------------------------------------------------------------
 
 const MIN_VALUE: usize = 1;
-const MAX_VALUE: usize = 999;
+const MAX_VALUE: usize = 32768;
 const MIN_COUNT: usize = 2;
-const MAX_COUNT: usize = 144; // 12 x 12
+const MAX_COUNT: usize = 32768; // up to 182 x 181
 const DEFAULT_RANGE: (usize, usize) = (1, 36);
-const PRESETS: [(usize, usize); 5] = [(1, 9), (1, 36), (1, 49), (1, 100), (1, 144)];
+const PRESETS: [(usize, usize); 11] = [
+    (1, 9),
+    (1, 36),
+    (1, 49),
+    (1, 100),
+    (1, 144),
+    (1, 256),
+    (1, 1000),
+    (1, 4096),
+    (1, 16384),
+    (1, 32768),
+    (2, 32768),
+];
 
 const PITCH: f32 = 1.035; // block footprint 1.0 + a 0.035 seam
 const TILE_SIZE: f32 = 1.0;
@@ -64,12 +79,23 @@ const REDUCED_ROLL_FINAL_WINDOW: f32 = 0.24;
 const DEFAULT_YAW: f32 = -0.28;
 const DEFAULT_PITCH: f32 = 0.67;
 const DEFAULT_ZOOM: f32 = 1.0;
-const YAW_MIN: f32 = -0.85;
-const YAW_MAX: f32 = 0.85;
-const PITCH_MIN: f32 = 0.36;
-const PITCH_MAX: f32 = 1.2;
-const ZOOM_MIN: f32 = 0.62;
-const ZOOM_MAX: f32 = 1.35;
+// Yaw is free (full 360°). Pitch swings from a low, grazing angle to almost
+// straight down; below PITCH_MIN the camera would dip under the board.
+const PITCH_MIN: f32 = 0.10;
+const PITCH_MAX: f32 = 1.50;
+// Zoom is relative to the auto-fit distance (1.0 = the whole board fills the
+// view). Zooming out is soft-limited; zooming in adapts to the grid so a single
+// block of a 182 x 181 board can still be brought up to a readable size.
+const ZOOM_OUT_MAX: f32 = 2.2;
+const ZOOM_IN_BASE: f32 = 1.6;
+const ZOOM_IN_PER_TILE: f32 = 0.08;
+const ZOOM_IN_ABS_MIN: f32 = 0.04;
+// When a board is so large that its blocks are smaller than this at zoom 1,
+// revealing the winner flies the camera down to it (at FLY_TARGET_TILE_PX).
+const FLY_MIN_TILE_PX: f32 = 34.0;
+const FLY_TARGET_TILE_PX: f32 = 48.0;
+// Vertical field of view (radians); shared with the projection and pan math.
+const FOV_Y: f32 = 34.0 * std::f32::consts::PI / 180.0;
 // Auto camera distance = CAMERA_K * (grid side + 1.1); 6 x 6 lands at ~15.2.
 const CAMERA_K: f32 = 2.14;
 // Orbit flick projection: how far (seconds of coasting) release velocity
@@ -269,6 +295,15 @@ struct TileAnim {
     color: [f32; 3], // sRGB base tint
 }
 
+/// Zoom limits for a `cols x rows` board: `(closest, farthest)` relative to the
+/// auto-fit distance. Small boards keep the classic range; large boards allow
+/// zooming in far enough to read a single block's number.
+fn zoom_limits_for(cols: usize, rows: usize) -> (f32, f32) {
+    let max_dim = cols.max(rows).max(1) as f32;
+    let zoom_in = ZOOM_IN_BASE.max(max_dim * ZOOM_IN_PER_TILE);
+    ((1.0 / zoom_in).max(ZOOM_IN_ABS_MIN), ZOOM_OUT_MAX)
+}
+
 struct CameraState {
     // presentation values (what the view actually uses) and their velocities
     yaw: f32,
@@ -281,9 +316,17 @@ struct CameraState {
     yaw_rest: f32,
     pitch_rest: f32,
     zoom_goal: f32,
-    resetting: bool,
+    zoom_min: f32,
+    zoom_max: f32,
+    // pan: offset of the look-at target from the base point, in world XZ
+    pan: Vec2,
+    pan_vel: Vec2,
+    pan_goal: Vec2,
+    pan_bounds: Vec2,
+    // fixed base look-at point (slightly off centre for the classic framing)
     target_point: Vec3,
     dragging: bool,
+    panning: bool,
     drag_moved: f32,
     last_cursor: Vec2,
     last_move_time: f32,
@@ -292,6 +335,7 @@ struct CameraState {
 
 impl CameraState {
     fn new() -> Self {
+        let (zoom_min, zoom_max) = zoom_limits_for(6, 6);
         Self {
             yaw: DEFAULT_YAW,
             yaw_vel: 0.0,
@@ -302,9 +346,15 @@ impl CameraState {
             yaw_rest: DEFAULT_YAW,
             pitch_rest: DEFAULT_PITCH,
             zoom_goal: DEFAULT_ZOOM,
-            resetting: false,
+            zoom_min,
+            zoom_max,
+            pan: Vec2::ZERO,
+            pan_vel: Vec2::ZERO,
+            pan_goal: Vec2::ZERO,
+            pan_bounds: Vec2::ZERO,
             target_point: Vec3::new(0.10, 0.14, 0.42),
             dragging: false,
+            panning: false,
             drag_moved: 0.0,
             last_cursor: Vec2::ZERO,
             last_move_time: 0.0,
@@ -312,18 +362,73 @@ impl CameraState {
         }
     }
 
+    /// Look-at point including the current pan offset.
+    fn target(&self) -> Vec3 {
+        Vec3::new(
+            self.target_point.x + self.pan.x,
+            self.target_point.y,
+            self.target_point.z + self.pan.y,
+        )
+    }
+
+    /// Adapt the zoom limits and pan bounds to a new board size.
+    fn set_board(&mut self, cols: usize, rows: usize) {
+        let (zoom_min, zoom_max) = zoom_limits_for(cols, rows);
+        self.zoom_min = zoom_min;
+        self.zoom_max = zoom_max;
+        self.zoom_goal = self.zoom_goal.clamp(zoom_min, zoom_max);
+        let (bw, bd) = board_dims(cols, rows);
+        self.pan_bounds = Vec2::new(bw * 0.5, bd * 0.5);
+        let clamp = |p: Vec2| {
+            Vec2::new(
+                p.x.clamp(-self.pan_bounds.x, self.pan_bounds.x),
+                p.y.clamp(-self.pan_bounds.y, self.pan_bounds.y),
+            )
+        };
+        self.pan_goal = clamp(self.pan_goal);
+        self.pan = clamp(self.pan);
+    }
+
     fn reset(&mut self) {
-        self.resetting = true;
-        self.yaw_rest = DEFAULT_YAW;
+        // go back to the default view the short way round when the camera has
+        // been spun several turns
+        // offset of yaw from the default angle, wrapped to (-pi, pi]; the nearest
+        // turn-equivalent of the default view is yaw minus that offset
+        let off = (self.yaw - DEFAULT_YAW + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        self.yaw_rest = self.yaw - off;
         self.pitch_rest = DEFAULT_PITCH;
         self.yaw_vel = 0.0;
         self.pitch_vel = 0.0;
         self.zoom_goal = DEFAULT_ZOOM;
+        self.pan_goal = Vec2::ZERO;
+    }
+
+    /// Pull back to the full-board overview (a new draw starts so the rolling
+    /// highlight is visible wherever it lands).
+    fn overview(&mut self) {
+        if self.zoom_goal < 0.95 {
+            self.zoom_goal = DEFAULT_ZOOM;
+        }
+        self.pan_goal = Vec2::ZERO;
+    }
+
+    /// Fly to a block (world XZ) and zoom in to `zoom` (never zooming out).
+    fn fly_to(&mut self, xz: Vec2, zoom: f32) {
+        let p = Vec2::new(xz.x - self.target_point.x, xz.y - self.target_point.z);
+        self.pan_goal = Vec2::new(
+            p.x.clamp(-self.pan_bounds.x, self.pan_bounds.x),
+            p.y.clamp(-self.pan_bounds.y, self.pan_bounds.y),
+        );
+        let zoom = zoom.clamp(self.zoom_min, self.zoom_max);
+        if zoom < self.zoom_goal {
+            self.zoom_goal = zoom;
+        }
     }
 
     fn begin_drag(&mut self, cursor: Vec2, now: f32) {
         self.dragging = true;
-        self.resetting = false;
         self.drag_moved = 0.0;
         self.last_cursor = cursor;
         self.last_move_time = now;
@@ -332,16 +437,16 @@ impl CameraState {
         self.pitch_vel = 0.0;
     }
 
-    /// 1:1 orbit tracking while the pointer is held. Past the limits the camera
-    /// keeps moving with progressive rubber-band resistance instead of stopping
-    /// dead.
+    /// 1:1 orbit tracking while the pointer is held. Yaw is free (full 360°);
+    /// pitch keeps moving with progressive rubber-band resistance past its
+    /// limits instead of stopping dead.
     fn drag_to(&mut self, cursor: Vec2, now: f32) {
         let delta = cursor - self.last_cursor;
         self.drag_moved += delta.length();
         if self.drag_moved >= 3.0 && delta.length_squared() > 0.0 {
             let dyaw = -delta.x * 0.0065;
             let dpitch = -delta.y * 0.005;
-            self.yaw = rubber_add(self.yaw, dyaw, YAW_MIN, YAW_MAX, 0.55);
+            self.yaw += dyaw;
             self.pitch = rubber_add(self.pitch, dpitch, PITCH_MIN, PITCH_MAX, 0.35);
             self.yaw_rest = self.yaw;
             self.pitch_rest = self.pitch;
@@ -366,32 +471,69 @@ impl CameraState {
                 let v = self.drag_vel;
                 self.yaw_vel = v.x;
                 self.pitch_vel = v.y;
-                self.yaw_rest = (self.yaw + v.x * ORBIT_PROJECT_TAU).clamp(YAW_MIN, YAW_MAX);
+                self.yaw_rest = self.yaw + v.x * ORBIT_PROJECT_TAU;
                 self.pitch_rest =
                     (self.pitch + v.y * ORBIT_PROJECT_TAU).clamp(PITCH_MIN, PITCH_MAX);
             } else {
                 self.yaw_vel = 0.0;
                 self.pitch_vel = 0.0;
-                self.yaw_rest = self.yaw.clamp(YAW_MIN, YAW_MAX);
+                self.yaw_rest = self.yaw;
                 self.pitch_rest = self.pitch.clamp(PITCH_MIN, PITCH_MAX);
             }
         }
         was_drag
     }
 
+    /// Begin a pan (right-drag, middle-drag or Shift+drag): the board follows
+    /// the pointer 1:1 in the ground plane, clamped to the board's footprint.
+    fn begin_pan(&mut self, cursor: Vec2, now: f32) {
+        self.panning = true;
+        self.last_cursor = cursor;
+        self.last_move_time = now;
+        self.pan_vel = Vec2::ZERO;
+    }
+
+    fn pan_to(&mut self, cursor: Vec2, now: f32, world_per_px: f32) {
+        let delta = cursor - self.last_cursor;
+        if delta.length_squared() > 0.0 {
+            let (sy, cy) = self.yaw.sin_cos();
+            let right = Vec2::new(cy, -sy); // screen-right on the ground plane
+            let fwd = Vec2::new(-sy, -cy); // away from the camera on the ground
+            let world = right * (-delta.x * world_per_px) + fwd * (delta.y * world_per_px);
+            self.pan = Vec2::new(
+                (self.pan.x + world.x).clamp(-self.pan_bounds.x, self.pan_bounds.x),
+                (self.pan.y + world.y).clamp(-self.pan_bounds.y, self.pan_bounds.y),
+            );
+            self.pan_goal = self.pan;
+        }
+        self.last_cursor = cursor;
+        self.last_move_time = now;
+    }
+
+    fn end_pan(&mut self) -> bool {
+        let was_pan = self.panning;
+        self.panning = false;
+        was_pan
+    }
+
     /// Wheel zoom toward a goal with soft, rubber-banded limits.
     fn zoom_by(&mut self, dy: f32) {
         let delta = self.zoom_goal * (0.9f32.powf(dy) - 1.0);
-        self.zoom_goal = rubber_add(self.zoom_goal, delta, ZOOM_MIN, ZOOM_MAX, 0.35);
+        self.zoom_goal = rubber_add(self.zoom_goal, delta, self.zoom_min, self.zoom_max, 0.35);
     }
 
-    /// Advance the camera by `dt` (drag is applied directly in `drag_to`).
+    /// Advance the camera by `dt` (drag and pan are applied directly in
+    /// `drag_to` / `pan_to`).
     fn update(&mut self, dt: f32, now: f32, reduced_motion: bool) {
         // soft zoom limits ease back once the wheel stops
-        let clamped_goal = self.zoom_goal.clamp(ZOOM_MIN, ZOOM_MAX);
+        let clamped_goal = self.zoom_goal.clamp(self.zoom_min, self.zoom_max);
         self.zoom_goal += (clamped_goal - self.zoom_goal) * (1.0 - (-dt * 6.0).exp());
         spring_step(&mut self.zoom, &mut self.zoom_vel, self.zoom_goal, dt, 0.32, 1.0);
-        if self.dragging {
+        if !self.panning {
+            spring_step(&mut self.pan.x, &mut self.pan_vel.x, self.pan_goal.x, dt, 0.30, 1.0);
+            spring_step(&mut self.pan.y, &mut self.pan_vel.y, self.pan_goal.y, dt, 0.30, 1.0);
+        }
+        if self.dragging || self.panning {
             return;
         }
         let sway_yaw = if reduced_motion {
@@ -404,11 +546,7 @@ impl CameraState {
         } else {
             (now * 0.19).sin() * 0.012
         };
-        if self.resetting {
-            self.yaw_rest = DEFAULT_YAW;
-            self.pitch_rest = DEFAULT_PITCH;
-        }
-        let yaw_goal = self.yaw_rest.clamp(YAW_MIN, YAW_MAX) + sway_yaw;
+        let yaw_goal = self.yaw_rest + sway_yaw;
         let pitch_goal = self.pitch_rest.clamp(PITCH_MIN, PITCH_MAX) + sway_pitch;
         // Bounce (damping 0.82) only shows when the camera was thrown; otherwise
         // the spring arrives without overshoot. Reduced motion: critically damped.
@@ -472,7 +610,15 @@ struct App {
 
     fit_extent: f32, // smoothed auto camera distance for the current grid
     camera: CameraState,
+    // last frame's view metrics, used by the pan gesture and fly-to-winner
+    view_logical_h: f32,
+    view_fit: f32,
+    view_dist: f32,
+    // the instance list only changes while something animates; upload only then
+    scene_dirty: bool,
+    instances_scratch: Vec<SceneInstance>,
 
+    shift_held: bool,
     reduced_motion: bool,
     edit_field: Option<EditField>,
     edit_buffer: String,
@@ -524,6 +670,12 @@ impl App {
             halo_initialized: false,
             fit_extent: 0.0,
             camera: CameraState::new(),
+            view_logical_h: 800.0,
+            view_fit: 1.0,
+            view_dist: 0.0,
+            scene_dirty: true,
+            instances_scratch: Vec::new(),
+            shift_held: false,
             reduced_motion,
             edit_field: None,
             edit_buffer: String::new(),
@@ -574,12 +726,37 @@ impl App {
         ];
         let now = self.time;
         let reduced = self.reduced_motion;
+        // the intro wave sweeps the board in ~1.2 s whatever its size (a fixed
+        // 0.05 s per diagonal step would take 18 s on a 182 x 181 grid)
+        let wave_step = (1.1 / (cols + rows).max(2) as f32).min(0.05);
         self.tiles = (0..count)
             .map(|i| {
                 let col = i % cols;
                 let row = i / cols;
-                let base = palette[rng.gen_range(0..palette.len())];
-                let jitter = rng.gen_range(0.94..1.06);
+                // Small boards get a per-block random tint; huge boards would
+                // read as television static, so they get a soft colour wave
+                // instead (each block still differs a little).
+                let (base, jitter) = if count > 400 {
+                    let t = 0.5
+                        + 0.5
+                            * ((col as f32 * 0.13 + row as f32 * 0.07).sin()
+                                * (col as f32 * 0.05 - row as f32 * 0.11).cos());
+                    let a = palette[0];
+                    let b = palette[3];
+                    (
+                        [
+                            a[0] + (b[0] - a[0]) * t,
+                            a[1] + (b[1] - a[1]) * t,
+                            a[2] + (b[2] - a[2]) * t,
+                        ],
+                        rng.gen_range(0.97..1.03),
+                    )
+                } else {
+                    (
+                        palette[rng.gen_range(0..palette.len())],
+                        rng.gen_range(0.94..1.06),
+                    )
+                };
                 TileAnim {
                     extra: if reduced { 0.0 } else { INTRO_EXTRA },
                     vel: 0.0,
@@ -588,13 +765,17 @@ impl App {
                     intro_delay: if reduced {
                         f32::NEG_INFINITY
                     } else {
-                        now + 0.22 + (col + row) as f32 * 0.05 + rng.gen_range(0.0..0.05)
+                        now + 0.22
+                            + (col + row) as f32 * wave_step
+                            + rng.gen_range(0.0..wave_step.min(0.05))
                     },
                     phase: rng.gen_range(0.0..std::f32::consts::TAU),
                     color: [base[0] * jitter, base[1] * jitter, base[2] * jitter],
                 }
             })
             .collect();
+        self.camera.set_board(cols, rows);
+        self.scene_dirty = true;
     }
 
     /// Apply a new draw range. An in-progress roll is cancelled, the board is
@@ -624,7 +805,8 @@ impl App {
     }
 
     /// Append a typed digit to the active range field. The first digit after
-    /// focusing replaces the shown value; later digits append (up to 3).
+    /// focusing replaces the shown value; later digits append (up to 5, since
+    /// values reach 32768).
     fn edit_push_digit(&mut self, c: char) {
         if !c.is_ascii_digit() {
             return;
@@ -633,7 +815,7 @@ impl App {
             self.edit_buffer.clear();
             self.edit_fresh = false;
         }
-        if self.edit_buffer.len() < 3 {
+        if self.edit_buffer.len() < 5 {
             self.edit_buffer.push(c);
         }
     }
@@ -706,6 +888,10 @@ impl App {
         };
         self.tiles[current].flash = if self.reduced_motion { 0.55 } else { 1.0 };
         self.status_time = self.time;
+        // show the whole board while the highlight races across it; a settled
+        // camera on a large grid flies down to the winner when the roll lands
+        self.camera.overview();
+        self.scene_dirty = true;
     }
 
     fn cursor_logical(&self) -> (f32, f32) {
@@ -807,6 +993,17 @@ impl App {
                 self.pop_scale = 1.0;
                 self.pop_vel = 4.6;
             }
+            // Large boards: at zoom 1 a block is only a few pixels wide, so
+            // fly the camera to the winner and zoom in until its number reads.
+            let fit = self.view_fit.max(0.05);
+            let logical_h = self.view_logical_h.max(1.0);
+            let tile_px_at_fit =
+                logical_h * TILE_SIZE / (2.0 * self.fit_extent * fit * (FOV_Y * 0.5).tan());
+            if tile_px_at_fit < FLY_MIN_TILE_PX {
+                let want_zoom = tile_px_at_fit / FLY_TARGET_TILE_PX;
+                let c = tile_center(target, self.cols, self.rows, self.range.count());
+                self.camera.fly_to(c, want_zoom);
+            }
         }
 
         // ---- where the highlight wants to be right now
@@ -828,51 +1025,82 @@ impl App {
             }
         }
 
-        // ---- block extrusion springs + glow/flash decay
+        // ---- block extrusion springs + glow/flash decay. A 182 x 181 board
+        // has 32767 blocks, so dormant blocks (resting at height 0, unlit) are
+        // skipped entirely: once the intro wave has passed, only the handful
+        // of highlighted blocks cost any CPU.
         let steps = (dt * 240.0).ceil().max(1.0) as usize;
         let h = dt / steps as f32;
+        let mut any_active = false;
         for (i, tile) in self.tiles.iter_mut().enumerate() {
+            let is_selected = self.selected == Some(i);
+            let is_roll = roll_focus == Some(i);
+            let is_focus = is_selected || is_roll;
             if now < tile.intro_delay {
-                tile.extra = INTRO_EXTRA;
-                tile.vel = 0.0;
+                if tile.extra != INTRO_EXTRA || tile.vel != 0.0 {
+                    tile.extra = INTRO_EXTRA;
+                    tile.vel = 0.0;
+                    any_active = true;
+                }
+                continue;
+            }
+            if !is_focus
+                && tile.extra == 0.0
+                && tile.vel == 0.0
+                && tile.glow == 0.0
+                && tile.flash == 0.0
+            {
+                continue;
+            }
+            any_active = true;
+            let target_extra = if is_selected {
+                SELECTED_EXTRA
+            } else if is_roll {
+                match lift_target {
+                    Some((ti, lift)) if ti == i => lift,
+                    _ => ROLL_EXTRA,
+                }
             } else {
-                let is_selected = self.selected == Some(i);
-                let is_roll = roll_focus == Some(i);
-                let target_extra = if is_selected {
-                    SELECTED_EXTRA
-                } else if is_roll {
-                    match lift_target {
-                        Some((ti, lift)) if ti == i => lift,
-                        _ => ROLL_EXTRA,
-                    }
-                } else {
-                    0.0
-                };
-                let (k, c) = if is_selected {
-                    (140.0, 12.0) // soft, slightly bouncy pop-up
-                } else if is_roll {
-                    (320.0, 22.0)
-                } else {
-                    (300.0, 24.0)
-                };
-                for _ in 0..steps {
-                    let acc = -k * (tile.extra - target_extra) - c * tile.vel;
-                    tile.vel += acc * h;
-                    tile.extra += tile.vel * h;
-                    // the block never gets thinner than a sliver while growing in
-                    if tile.extra < INTRO_EXTRA {
-                        tile.extra = INTRO_EXTRA;
-                        if tile.vel < 0.0 {
-                            tile.vel = 0.0;
-                        }
+                0.0
+            };
+            let (k, c) = if is_selected {
+                (140.0, 12.0) // soft, slightly bouncy pop-up
+            } else if is_roll {
+                (320.0, 22.0)
+            } else {
+                (300.0, 24.0)
+            };
+            for _ in 0..steps {
+                let acc = -k * (tile.extra - target_extra) - c * tile.vel;
+                tile.vel += acc * h;
+                tile.extra += tile.vel * h;
+                // the block never gets thinner than a sliver while growing in
+                if tile.extra < INTRO_EXTRA {
+                    tile.extra = INTRO_EXTRA;
+                    if tile.vel < 0.0 {
+                        tile.vel = 0.0;
                     }
                 }
             }
+            // settle exactly at rest so the dormant skip can kick in
+            if !is_focus && tile.extra.abs() < 0.0006 && tile.vel.abs() < 0.003 {
+                tile.extra = 0.0;
+                tile.vel = 0.0;
+            }
 
-            let gold_target = if self.selected == Some(i) { 1.0 } else { 0.0 };
+            let gold_target = if is_selected { 1.0 } else { 0.0 };
             let rate = if gold_target > tile.glow { 7.0 } else { 5.0 };
             tile.glow += (gold_target - tile.glow) * (1.0 - (-dt * rate).exp());
             tile.flash *= (-dt * 8.5).exp();
+            if gold_target == 0.0 && tile.glow < 0.0006 {
+                tile.glow = 0.0;
+            }
+            if tile.flash < 0.0006 {
+                tile.flash = 0.0;
+            }
+        }
+        if any_active {
+            self.scene_dirty = true;
         }
 
         // ---- highlight bloom smoothing
@@ -917,7 +1145,8 @@ impl App {
         self.pop_scale = self.pop_scale.clamp(0.7, 1.3);
 
         // pointer cursor only where it means something
-        let icon = if self.camera.dragging && self.camera.drag_moved >= 6.0 {
+        let icon = if (self.camera.dragging && self.camera.drag_moved >= 6.0) || self.camera.panning
+        {
             CursorIcon::Grabbing
         } else if hovered.is_some() {
             CursorIcon::Pointer
@@ -937,17 +1166,25 @@ impl App {
         self.camera.update(dt, now, self.reduced_motion);
     }
 
-    fn build_frame(&mut self, width: u32, height: u32, cells: &[[f32; 4]], dt: f32) -> FrameData {
+    /// World units covered by one logical pixel at the camera target distance
+    /// (from the last rendered frame) — used to pan the board 1:1.
+    fn pan_world_per_px(&self) -> f32 {
+        let dist = self.view_dist.max(0.01);
+        2.0 * dist * (FOV_Y * 0.5).tan() / self.view_logical_h.max(1.0)
+    }
+
+    fn build_frame(&mut self, width: u32, height: u32, dt: f32) -> FrameData {
         let aspect = width as f32 / height as f32;
         let count = self.range.count();
         let (cols, rows) = (self.cols, self.rows);
         let cam_yaw = self.camera.yaw;
         let cam_pitch = self.camera.pitch;
         let cam_zoom = self.camera.zoom;
-        let target_point = self.camera.target_point;
+        let target_point = self.camera.target();
 
         // keep the whole board in view on narrow / small windows
         let logical_w = width as f32 / self.scale_factor.max(0.5);
+        let logical_h = height as f32 / self.scale_factor.max(0.5);
         let fit_aspect = if aspect < 1.15 {
             (1.15 / aspect).powf(0.9)
         } else {
@@ -968,6 +1205,9 @@ impl App {
         }
         self.fit_extent += (auto_dist - self.fit_extent) * (1.0 - (-dt * 5.5).exp());
         let dist = self.fit_extent * cam_zoom * fit;
+        self.view_logical_h = logical_h;
+        self.view_fit = fit;
+        self.view_dist = dist;
 
         let dir = Vec3::new(
             cam_yaw.sin() * cam_pitch.cos(),
@@ -976,26 +1216,37 @@ impl App {
         );
         let eye = target_point + dir * dist;
         let view = Mat4::look_at_rh(eye, target_point, Vec3::Y);
-        let proj = Mat4::perspective_rh(34f32.to_radians(), aspect, 0.1, 100.0);
+        // Near / far planes follow the camera distance: a 182 x 181 board sits
+        // ~390 units away (further when zoomed out), and a tight near plane
+        // keeps the 32-bit depth buffer precise enough that stacked blocks
+        // never z-fight.
+        let (bw, bd) = board_dims(cols, rows);
+        let board_radius = (bw * bw + bd * bd).sqrt() * 0.5;
+        let near = (dist * 0.05).clamp(0.1, 8.0);
+        let far = dist + board_radius * 2.0 + 20.0;
+        let proj = Mat4::perspective_rh(FOV_Y, aspect, near, far);
         let view_proj = proj * view;
 
         // ---- geometry instances: board first, then the blocks
-        let mut instances: Vec<SceneInstance> = Vec::with_capacity(count + 1);
+        let mut instances = std::mem::take(&mut self.instances_scratch);
+        instances.clear();
+        instances.reserve(count + 1);
         let board = rgb(0x0f1628);
-        let (bw, bd) = board_dims(cols, rows);
         instances.push(SceneInstance {
             pos_h: [0.0, -BOARD_HEIGHT, 0.0, BOARD_HEIGHT],
             dims: [bw, bd, 0.0, 0.0],
-            uv_rect: [0.0; 4],
+            num: [0.0; 4],
             color: [board[0], board[1], board[2], 1.0],
             extra: [0.0; 4],
         });
         for (i, tile) in self.tiles.iter().enumerate() {
             let c = tile_center(i, cols, rows, count);
+            let value = self.range.value(i);
+            let digits = digit_count(value) as f32;
             instances.push(SceneInstance {
                 pos_h: [c.x, 0.0, c.y, TILE_HEIGHT],
                 dims: [TILE_SIZE, TILE_SIZE, tile.extra, 0.0],
-                uv_rect: cells[i],
+                num: [value as f32, digits, 0.0, 0.0],
                 color: [tile.color[0], tile.color[1], tile.color[2], 0.0],
                 extra: [tile.flash, 1.0, tile.phase, tile.glow],
             });
@@ -1021,21 +1272,32 @@ impl App {
         let lc = cyan_lin.lerp(gold_lin, smooth01(self.halo_mix));
         let amt = self.halo_amt.clamp(0.0, 1.0);
         let mut glows: Vec<GlowInstance> = Vec::with_capacity(32);
+        // On a huge board the highlight block is only a few pixels wide at the
+        // overview, so its bloom grows with the grid and stays visible.
+        let beacon = (cols.max(rows) as f32 * 0.03).max(1.0);
         if amt > 0.01 {
             let fx = self.halo_xz.x;
             let fy = self.halo_y;
             let fz = self.halo_xz.y;
             // soft bloom hugging the highlighted block
             glows.push(GlowInstance {
-                center: [fx, fy + 0.04, fz, 1.12 + 0.08 * self.halo_mix],
+                center: [fx, fy + 0.04, fz, (1.12 + 0.08 * self.halo_mix) * beacon],
                 color: [lc.x, lc.y, lc.z, 0.16 * amt],
                 params: [2.6, 0.0, 0.0, 0.0],
             });
             if self.halo_mix > 0.15 {
                 glows.push(GlowInstance {
-                    center: [fx, fy + 0.08, fz, 0.60],
+                    center: [fx, fy + 0.08, fz, 0.60 * beacon],
                     color: [lc.x, lc.y, lc.z, 0.12 * self.halo_mix * amt],
                     params: [3.0, 0.0, 0.0, 0.0],
+                });
+            }
+            if beacon > 1.5 && self.halo_mix > 0.5 {
+                // a tall soft pillar over the winner, readable from the overview
+                glows.push(GlowInstance {
+                    center: [fx, fy + 1.5 * beacon, fz, 1.15 * beacon],
+                    color: [lc.x, lc.y, lc.z, 0.14 * self.halo_mix * amt],
+                    params: [2.0, 0.0, 0.0, 0.0],
                 });
             }
         }
@@ -1063,6 +1325,7 @@ impl App {
             globals,
             instances,
             glows,
+            upload_instances: std::mem::take(&mut self.scene_dirty),
         }
     }
 
@@ -1075,9 +1338,7 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        renderer.set_range_numbers(self.range.min, self.range.max);
         let (w, h) = renderer.size();
-        let cells = renderer.number_cells.clone();
         let ui = UiSnapshot {
             time: self.time,
             phase: self.phase,
@@ -1094,7 +1355,7 @@ impl App {
             press_t: self.press_t,
             pop_scale: self.pop_scale,
         };
-        let frame = self.build_frame(w, h, &cells, dt);
+        let mut frame = self.build_frame(w, h, dt);
 
         let renderer = self.renderer.as_mut().unwrap();
         renderer.text.begin_frame();
@@ -1102,8 +1363,22 @@ impl App {
         if let Err(err) = renderer.render(&frame) {
             log::error!("render error: {err:#}");
         }
+        // recycle the instance buffer for the next frame
+        frame.instances.clear();
+        self.instances_scratch = std::mem::take(&mut frame.instances);
         self.ui_hits = hits;
     }
+}
+
+/// Number of decimal digits in `value` (1-5 for values up to 32768).
+fn digit_count(value: usize) -> usize {
+    let mut v = value.max(1);
+    let mut n = 1;
+    while v >= 10 {
+        v /= 10;
+        n += 1;
+    }
+    n
 }
 
 // ---------------------------------------------------------------------------
@@ -1147,7 +1422,7 @@ fn text_at(
 
 const CTRL_H: f32 = 28.0;
 const STEP_W: f32 = 26.0;
-const STEP_VAL_W: f32 = 48.0;
+const STEP_VAL_W: f32 = 58.0; // wide enough for five digits (32768)
 const STEP_GAP: f32 = 4.0;
 const STEPPER_W: f32 = STEP_W * 2.0 + STEP_VAL_W + STEP_GAP * 2.0;
 
@@ -1609,9 +1884,13 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     );
     x += STEPPER_W;
 
-    // presets: inline after the steppers when there is room, else a second row
+    // presets: inline after the steppers when there is room, else wrap onto
+    // as many rows as needed (11 presets do not fit on one row)
     let chip_px = 12.0;
     let chip_h = 26.0;
+    let chip_gap = 6.0;
+    let row_gap = 6.0;
+    let chips_max_x = cx - 16.0;
     let mut chips: Vec<(UiAction, String, f32)> = Vec::with_capacity(PRESETS.len());
     for (a, b) in PRESETS {
         let label = format!("{}–{}", a, b);
@@ -1619,14 +1898,19 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         chips.push((UiAction::Preset(a, b), label, wch));
     }
     let chips_w: f32 =
-        chips.iter().map(|c| c.2).sum::<f32>() + 6.0 * (chips.len() as f32 - 1.0);
-    let (chips_x, chips_y) = if x + 16.0 + chips_w <= cx - 16.0 {
-        (x + 16.0, bar_y + (CTRL_H - chip_h) * 0.5)
+        chips.iter().map(|c| c.2).sum::<f32>() + chip_gap * (chips.len() as f32 - 1.0);
+    let inline = x + 16.0 + chips_w <= chips_max_x;
+    let mut cxp = if inline { x + 16.0 } else { bar_x };
+    let mut chips_y = if inline {
+        bar_y + (CTRL_H - chip_h) * 0.5
     } else {
-        (bar_x, bar_y + CTRL_H + 8.0)
+        bar_y + CTRL_H + 8.0
     };
-    let mut cxp = chips_x;
     for (action, label, wch) in &chips {
+        if cxp > if inline { x + 16.0 } else { bar_x } && cxp + *wch > chips_max_x {
+            cxp = bar_x;
+            chips_y += chip_h + row_gap;
+        }
         let active = *action == UiAction::Preset(ui.range.min, ui.range.max);
         let hov = if ui.hovered == Some(*action) { ui.hover_t } else { 0.0 };
         let prs = if ui.pressed == Some(*action) { ui.press_t } else { 0.0 };
@@ -1680,7 +1964,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             s,
         );
         hits.push((*action, [cxp, chips_y, *wch, chip_h]));
-        cxp += *wch + 6.0;
+        cxp += *wch + chip_gap;
     }
 
     // ------------------------------------------------------- action buttons
@@ -2002,9 +2286,9 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
 
     // ---------------------------------------------------------- bottom hint
     let hint = if cjk {
-        "拖动旋转 · 滚轮缩放"
+        "左键拖动旋转 · 右键拖动平移 · 滚轮缩放"
     } else {
-        "Drag to orbit · Scroll to zoom"
+        "Drag to orbit · Right-drag to pan · Scroll to zoom"
     };
     text_at(
         text,
@@ -2123,6 +2407,9 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.shift_held = modifiers.state().shift_key();
+            }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
@@ -2157,14 +2444,20 @@ impl ApplicationHandler for App {
                         }
                         None => {
                             self.pressed_action = None;
-                            // Respond on pointer-down while a roll is running:
-                            // pressing the scene grabs the roll and lands it right
-                            // away. In the idle state a tap commits on release, so
-                            // dragging the camera away can cancel it.
-                            self.press_consumed = self.is_rolling();
-                            self.camera.begin_drag(self.cursor_pos, self.time);
-                            if self.press_consumed {
-                                self.request_draw();
+                            if self.shift_held {
+                                // Shift+drag pans the board across the view
+                                self.press_consumed = true;
+                                self.camera.begin_pan(self.cursor_pos, self.time);
+                            } else {
+                                // Respond on pointer-down while a roll is running:
+                                // pressing the scene grabs the roll and lands it right
+                                // away. In the idle state a tap commits on release, so
+                                // dragging the camera away can cancel it.
+                                self.press_consumed = self.is_rolling();
+                                self.camera.begin_drag(self.cursor_pos, self.time);
+                                if self.press_consumed {
+                                    self.request_draw();
+                                }
                             }
                         }
                     }
@@ -2178,6 +2471,8 @@ impl ApplicationHandler for App {
                                 self.activate(a, event_loop);
                             }
                         }
+                    } else if self.camera.end_pan() {
+                        self.press_consumed = false;
                     } else {
                         let was_drag = self.camera.end_drag(self.time, self.reduced_motion);
                         let consumed = self.press_consumed;
@@ -2188,9 +2483,29 @@ impl ApplicationHandler for App {
                     }
                 }
             },
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right | MouseButton::Middle,
+                ..
+            } => {
+                let (lx, ly) = self.cursor_logical();
+                match state {
+                    ElementState::Pressed => {
+                        if self.action_at(lx, ly).is_none() {
+                            self.camera.begin_pan(self.cursor_pos, self.time);
+                        }
+                    }
+                    ElementState::Released => {
+                        self.camera.end_pan();
+                    }
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let p = Vec2::new(position.x as f32, position.y as f32);
-                if self.camera.dragging {
+                if self.camera.panning {
+                    let wpp = self.pan_world_per_px();
+                    self.camera.pan_to(p, self.time, wpp);
+                } else if self.camera.dragging {
                     self.camera.drag_to(p, self.time);
                 }
                 self.cursor_pos = p;
@@ -2259,6 +2574,19 @@ mod tests {
         assert_eq!(grid_dims(49), (7, 7));
         assert_eq!(grid_dims(100), (10, 10));
         assert_eq!(grid_dims(144), (12, 12));
+        assert_eq!(grid_dims(256), (16, 16));
+        assert_eq!(grid_dims(1000), (32, 32));
+        assert_eq!(grid_dims(4096), (64, 64));
+        assert_eq!(grid_dims(16384), (128, 128));
+        assert_eq!(grid_dims(32767), (182, 181));
+        assert_eq!(grid_dims(32768), (182, 181));
+        // the full 2..=32768 board: 182 x 181, the last row holds 7 blocks
+        let (cols, rows) = grid_dims(32767);
+        let last = tile_center(32766, cols, rows, 32767);
+        let first_in_row = tile_center(180 * cols, cols, rows, 32767);
+        assert!((last.x - first_in_row.x - 6.0 * PITCH).abs() < 1e-3);
+        assert_eq!(rows, 181);
+        assert!(auto_camera_distance(182, 181) > 380.0);
 
         // 10 blocks -> 4 x 3, the last row holds 2 centred blocks
         let c8 = tile_center(8, 4, 3, 10);
@@ -2286,11 +2614,15 @@ mod tests {
     fn range_normalizes_and_steps_within_limits() {
         assert_eq!(Range::normalized(1, 36), Range { min: 1, max: 36 });
         assert_eq!(Range::normalized(0, 0), Range { min: 1, max: 2 });
-        let capped = Range::normalized(1, 999);
-        assert_eq!(capped, Range { min: 1, max: 144 });
+        assert_eq!(Range::normalized(1, 999), Range { min: 1, max: 999 });
+        assert_eq!(Range::normalized(2, 32768), Range { min: 2, max: 32768 });
+        assert_eq!(Range::normalized(2, 32768).count(), 32767);
+        let capped = Range::normalized(1, 40000);
+        assert_eq!(capped, Range { min: 1, max: 32768 });
         assert_eq!(capped.count(), MAX_COUNT);
         assert_eq!(Range::normalized(900, 36), Range { min: 900, max: 901 });
-        assert_eq!(Range::normalized(999, 999), Range { min: 998, max: 999 });
+        assert_eq!(Range::normalized(999, 999), Range { min: 999, max: 1000 });
+        assert_eq!(Range::normalized(32768, 32768), Range { min: 32767, max: 32768 });
 
         let r = Range { min: 1, max: 36 };
         assert!(!stepper_enabled(r, UiAction::MinDec));
@@ -2298,10 +2630,27 @@ mod tests {
         let tiny = Range { min: 1, max: 2 };
         assert!(!stepper_enabled(tiny, UiAction::MaxDec));
         assert!(!stepper_enabled(tiny, UiAction::MinInc));
-        let full = Range { min: 1, max: 144 };
+        let full = Range { min: 1, max: 32768 };
         assert!(!stepper_enabled(full, UiAction::MaxInc));
         assert!(!stepper_enabled(full, UiAction::MinDec));
         assert!(stepper_enabled(full, UiAction::MinInc));
+        // 2..=32768 has one block of headroom on the low side only
+        let big = Range { min: 2, max: 32768 };
+        assert!(stepper_enabled(big, UiAction::MinDec));
+        assert!(!stepper_enabled(big, UiAction::MaxInc));
+        assert!(stepper_enabled(big, UiAction::MaxDec));
+    }
+
+    #[test]
+    fn digit_count_handles_up_to_five_digits() {
+        assert_eq!(digit_count(1), 1);
+        assert_eq!(digit_count(9), 1);
+        assert_eq!(digit_count(10), 2);
+        assert_eq!(digit_count(144), 3);
+        assert_eq!(digit_count(1000), 4);
+        assert_eq!(digit_count(9999), 4);
+        assert_eq!(digit_count(10000), 5);
+        assert_eq!(digit_count(32768), 5);
     }
 
     #[test]
@@ -2414,6 +2763,29 @@ mod tests {
         }
         let v = app.history[0];
         assert!((1..=49).contains(&v), "drew {v} outside 1..=49");
+
+        // five-digit values: typing 32768 into the max field (1-49 -> 1-32768)
+        app.begin_edit(EditField::Max);
+        for c in "32768".chars() {
+            app.edit_push_digit(c);
+        }
+        app.edit_push_digit('9'); // ignored: the buffer is capped at 5 digits
+        assert_eq!(app.edit_buffer, "32768");
+        app.commit_edit();
+        assert_eq!(app.range, Range { min: 1, max: 32768 });
+        assert_eq!(app.tiles.len(), 32768);
+        assert_eq!((app.cols, app.rows), (182, 181));
+        // the intro wave still sweeps the whole board in about a second
+        let latest = app.tiles.iter().map(|t| t.intro_delay).fold(f32::MIN, f32::max);
+        assert!(latest < app.time + 1.6, "intro wave too slow: {latest}");
+
+        app.set_range(2, 32768);
+        assert_eq!(app.range, Range { min: 2, max: 32768 });
+        assert_eq!(app.tiles.len(), 32767);
+        assert_eq!((app.cols, app.rows), (182, 181));
+        // the camera zooms in far enough to read a block, and can pan across
+        assert!(app.camera.zoom_min < 0.08);
+        assert!(app.camera.pan_bounds.x > 90.0);
     }
 
     #[test]
@@ -2477,7 +2849,59 @@ mod tests {
             cam.update(1.0 / 60.0, tt, false);
         }
         assert!(cam.yaw > yaw_release, "camera should coast after release");
-        assert!((YAW_MIN..=YAW_MAX + 0.05).contains(&cam.yaw));
+        // yaw is free: it is not clamped to any window
+        assert!((cam.pitch - PITCH_MIN..=PITCH_MAX + 0.05).contains(&cam.pitch));
+
+        // a long orbit drag keeps turning past a full half-turn
+        cam.begin_drag(Vec2::new(0.0, 0.0), 0.0);
+        for k in 1..=40 {
+            cam.drag_to(Vec2::new(k as f32 * 40.0, 0.0), k as f32 * 0.02);
+        }
+        cam.end_drag(0.8, true);
+        assert!(cam.yaw.abs() > std::f32::consts::PI, "yaw should spin freely");
+        assert!((cam.pitch - PITCH_MIN..=PITCH_MAX + 0.05).contains(&cam.pitch));
+    }
+
+    #[test]
+    fn camera_zoom_pan_and_fly_adapt_to_board_size() {
+        let (zmin_small, zmax_small) = zoom_limits_for(6, 6);
+        let (zmin_big, zmax_big) = zoom_limits_for(182, 181);
+        assert!(zmin_big < 0.08, "a 182 x 181 grid must zoom in to read a block");
+        assert!(zmin_small > 0.5, "small boards keep the classic close-up limit");
+        assert_eq!(zmax_small, ZOOM_OUT_MAX);
+        assert_eq!(zmax_big, ZOOM_OUT_MAX);
+
+        let mut cam = CameraState::new();
+        cam.set_board(182, 181);
+        assert_eq!(cam.zoom_min, zmin_big);
+        let (bw, bd) = board_dims(182, 181);
+        assert!((cam.pan_bounds.x - bw * 0.5).abs() < 1e-4);
+        assert!((cam.pan_bounds.y - bd * 0.5).abs() < 1e-4);
+
+        // panning follows the pointer and stays inside the board footprint
+        cam.yaw = 0.0; // looking straight down -Z: screen-right is +X
+        cam.begin_pan(Vec2::new(100.0, 100.0), 0.0);
+        cam.pan_to(Vec2::new(160.0, 100.0), 0.01, 0.1);
+        assert!((cam.pan.x + 6.0).abs() < 1e-4 && cam.pan.y.abs() < 1e-6);
+        assert!(cam.end_pan());
+        for k in 0..100 {
+            cam.begin_pan(Vec2::new(0.0, 0.0), k as f32);
+            cam.pan_to(Vec2::new(-100000.0, -100000.0), k as f32 + 0.01, 1.0);
+            cam.end_pan();
+        }
+        assert!(cam.pan.x <= cam.pan_bounds.x + 1e-4);
+        assert!(cam.pan.y <= cam.pan_bounds.y + 1e-4);
+
+        // fly_to centres the winner and zooms in, never out
+        cam.reset();
+        cam.zoom_goal = ZOOM_OUT_MAX;
+        cam.fly_to(Vec2::new(40.0, -30.0), 0.07);
+        assert!((cam.zoom_goal - 0.07).abs() < 1e-6);
+        assert!((cam.pan_goal.x - (40.0 - cam.target_point.x)).abs() < 1e-3);
+        assert!((cam.pan_goal.y - (-30.0 - cam.target_point.z)).abs() < 1e-3);
+        cam.zoom_goal = 0.05;
+        cam.fly_to(Vec2::new(0.0, 0.0), 0.07);
+        assert!((cam.zoom_goal - 0.05).abs() < 1e-6, "fly_to must not zoom out");
     }
 
     #[test]

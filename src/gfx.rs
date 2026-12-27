@@ -8,7 +8,7 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::mesh::{self, MeshData, Vertex};
-use crate::text::{TextSystem, UiQuad, NUM_ATLAS_SIZE};
+use crate::text::{TextSystem, UiQuad, DIGIT_ATLAS_H, DIGIT_ATLAS_W};
 
 /// Uniform block shared by every 3D pipeline. Keep in sync with `Globals` in
 /// `shaders/scene.wgsl` (all fields are 16-byte aligned).
@@ -29,7 +29,7 @@ pub struct Globals {
 pub struct SceneInstance {
     pub pos_h: [f32; 4],   // x, base y, z, base height
     pub dims: [f32; 4],    // width, depth, extra height, unused
-    pub uv_rect: [f32; 4], // number atlas cell
+    pub num: [f32; 4],     // printed value, digit count, unused, unused
     pub color: [f32; 4],   // sRGB tint, a = kind (0 tile, 1 board)
     pub extra: [f32; 4],   // flash, has_number, phase, gold glow
 }
@@ -65,6 +65,9 @@ pub struct FrameData {
     pub globals: Globals,
     pub instances: Vec<SceneInstance>,
     pub glows: Vec<GlowInstance>,
+    /// False when the instance data is unchanged since the last frame, so the
+    /// (multi-megabyte) instance upload can be skipped while the scene is idle.
+    pub upload_instances: bool,
 }
 
 struct GpuMesh {
@@ -133,10 +136,8 @@ pub struct Renderer {
     ui_quad_buf: wgpu::Buffer,
     ui_capacity: usize,
 
-    // keeps the number atlas texture alive for the bind group
+    // static digit atlas texture (kept alive for the bind group)
     _num_atlas: wgpu::Texture,
-    pub number_cells: Vec<[f32; 4]>,
-    number_range: (usize, usize),
     pub text: TextSystem,
 }
 
@@ -211,51 +212,55 @@ impl Renderer {
         surface.configure(&device, &config);
         let depth_view = create_depth_view(&device, width, height);
 
-        // ---- text system + number atlas
+        // ---- text system + static digit atlas (with a mip chain so numbers
+        // stay smooth at any zoom level, from a 6 x 6 board to 182 x 181)
         let text = TextSystem::new(&device, &queue);
-        let initial_range = (1usize, 36usize);
-        let (num_pixels, num_cells) = text.build_number_atlas(initial_range.0, initial_range.1);
+        let digit_pixels = text.build_digit_atlas();
+        let digit_mips = build_mip_chain(&digit_pixels, DIGIT_ATLAS_W, DIGIT_ATLAS_H);
         let num_atlas = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("number atlas"),
+            label: Some("digit atlas"),
             size: wgpu::Extent3d {
-                width: NUM_ATLAS_SIZE,
-                height: NUM_ATLAS_SIZE,
+                width: DIGIT_ATLAS_W,
+                height: DIGIT_ATLAS_H,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: digit_mips.len() as u32,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &num_atlas,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &num_pixels,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(NUM_ATLAS_SIZE),
-                rows_per_image: Some(NUM_ATLAS_SIZE),
-            },
-            wgpu::Extent3d {
-                width: NUM_ATLAS_SIZE,
-                height: NUM_ATLAS_SIZE,
-                depth_or_array_layers: 1,
-            },
-        );
+        for (level, (lw, lh, data)) in digit_mips.iter().enumerate() {
+            queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: &num_atlas,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(*lw),
+                    rows_per_image: Some(*lh),
+                },
+                wgpu::Extent3d {
+                    width: *lw,
+                    height: *lh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let num_view = num_atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let num_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("number atlas sampler"),
+            label: Some("digit atlas sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
@@ -560,43 +565,12 @@ impl Renderer {
             ui_quad_buf,
             ui_capacity,
             _num_atlas: num_atlas,
-            number_cells: num_cells,
-            number_range: initial_range,
             text,
         })
     }
 
     pub fn size(&self) -> (u32, u32) {
         self.size
-    }
-
-    /// Re-bake the number atlas for a new draw range `min..=max` and upload it.
-    pub fn set_range_numbers(&mut self, min: usize, max: usize) {
-        if self.number_range == (min, max) {
-            return;
-        }
-        let (pixels, cells) = self.text.build_number_atlas(min, max);
-        self.queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &self._num_atlas,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &pixels,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(NUM_ATLAS_SIZE),
-                rows_per_image: Some(NUM_ATLAS_SIZE),
-            },
-            wgpu::Extent3d {
-                width: NUM_ATLAS_SIZE,
-                height: NUM_ATLAS_SIZE,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.number_cells = cells;
-        self.number_range = (min, max);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -622,6 +596,7 @@ impl Renderer {
         self.queue
             .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&frame.globals));
 
+        let mut reallocated = false;
         if frame.instances.len() > self.instance_capacity {
             self.instance_capacity = frame.instances.len().next_power_of_two();
             self.instance_buf = create_dynamic_buffer(
@@ -630,8 +605,9 @@ impl Renderer {
                 self.instance_capacity * std::mem::size_of::<SceneInstance>(),
                 wgpu::BufferUsages::VERTEX,
             );
+            reallocated = true;
         }
-        if !frame.instances.is_empty() {
+        if !frame.instances.is_empty() && (frame.upload_instances || reallocated) {
             self.queue.write_buffer(
                 &self.instance_buf,
                 0,
@@ -780,6 +756,36 @@ fn create_dynamic_buffer(
         usage: usage | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+/// Box-filtered mip chain for an R8 texture, level 0 first.
+fn build_mip_chain(src: &[u8], w: u32, h: u32) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut levels: Vec<(u32, u32, Vec<u8>)> = vec![(w, h, src.to_vec())];
+    loop {
+        let (pw, ph, prev) = levels.last().expect("level 0");
+        if *pw <= 1 && *ph <= 1 {
+            break;
+        }
+        let (pw, ph) = (*pw, *ph);
+        let nw = (pw / 2).max(1);
+        let nh = (ph / 2).max(1);
+        let mut next = vec![0u8; (nw * nh) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut sum = 0u32;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let sx = (x * 2 + dx).min(pw - 1);
+                        let sy = (y * 2 + dy).min(ph - 1);
+                        sum += prev[(sy * pw + sx) as usize] as u32;
+                    }
+                }
+                next[(y * nw + x) as usize] = (sum / 4) as u8;
+            }
+        }
+        levels.push((nw, nh, next));
+    }
+    levels
 }
 
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
