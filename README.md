@@ -83,6 +83,11 @@ cd android
 GitHub Actions（`.github/workflows/android.yml`）会在推送到 `main` 时运行测试并构建 APK，
 产物名 `lucky-grid-3d-android`；打 `v*` 标签时自动附加到 Release。
 
+**签名**：所有 APK 都用同一把固定密钥签名（可直接覆盖升级旧版本），本地与 CI 共用：
+本地默认使用 `~/.android/debug.keystore`（`androiddebugkey` / 密码 `android`），
+或用环境变量 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 指定其他密钥；
+CI 在构建前从仓库 Secrets（`ANDROID_KEYSTORE_BASE64` 及上述三个变量）解码出密钥文件再签名。
+
 ## 操作
 
 **所有功能都可以只用鼠标完成**（键盘快捷键只是额外补充）：
