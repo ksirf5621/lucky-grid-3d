@@ -33,15 +33,18 @@ jobs:
       - name: Test and build
         run: ./gradlew --no-daemon --console=plain test assembleRelease
 
+      - name: Stage APK
+        run: cp app/build/outputs/apk/release/app-release.apk ../lucky-grid-3d-android.apk
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: lucky-grid-3d-android
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: android/lucky-grid-3d-android.apk
           if-no-files-found: error
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: android/app/build/outputs/apk/release/app-release.apk
+          files: android/lucky-grid-3d-android.apk

@@ -5,6 +5,7 @@
 /android/.gradle
 /android/build
 /android/app/build
+/android/lucky-grid-3d-android.apk
 /android/.kotlin
 /android/.kotlin/**
 /android/**/.idea
