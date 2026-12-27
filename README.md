@@ -28,6 +28,40 @@ Windows 版 `.exe` 由 GitHub Actions 自动构建（`.github/workflows/windows.
 在 Actions 的 `lucky-grid-3d-windows-x64` 产物中下载 `lucky-grid-3d.exe`；打 `v*` 标签时会自动附加到 Release。
 Windows 下中文界面使用系统自带的微软雅黑（`C:\Windows\Fonts\msyh.ttc` / `msyhbd.ttc`）。
 
+## Android 版（原生 Material 3 Expressive / Material You）
+
+`android/` 目录是同一玩法的原生 Android 应用（Kotlin + Jetpack Compose，minSdk 26 / targetSdk 35），
+界面使用 **Material 3 Expressive** 组件与动效（`MaterialExpressiveTheme` + `MotionScheme.expressive()`），
+并在 Android 12+ 通过 **Material You 动态取色**跟随壁纸主题；低版本回退到同角色的深色配色。
+
+| 空闲 | 抽取中（第三色高亮） |
+| --- | --- |
+| ![android idle](screenshots/android-idle.png) | ![android rolling](screenshots/android-rolling.png) |
+
+| 抽中结果（主色高亮 + 原地增高 + 底板光晕） | 范围 1–144（12×12） |
+| --- | --- |
+| ![android selected](screenshots/android-selected.png) | ![android range 144](screenshots/android-range144.png) |
+
+**界面与动效**
+
+- `MaterialExpressiveTheme`：自定义圆角形状 + 弹性运动方案；`ButtonGroup` 里的「开始抽取 / 复位」在按下时会按 Expressive 按钮组的方式伸缩，`ToggleButton` 预设（`1–9` … `1–144`）按下时形状在圆角与胶囊之间形变，`LoadingIndicator` 用作抽取中的不确定进度指示，标题右侧的数量徽章使用 `MaterialShapes.Cookie12Sided` 花边形。
+- 3D 棋盘在 Compose `Canvas` 上做软件透视投影（与桌面版相同的相机、方块比例、弹簧与橡皮筋模型），方块配色全部取自当前 Material 配色角色：普通方块 = `surfaceContainerHighest` 与主/次/第三色微混，抽中 = `primary` + `onPrimary`，滚动候选 = `tertiary` + `onTertiary`；高亮方块底部在底板上投出一圈加色光晕，顶部带柔光，数字按透视贴合在顶面上。
+- 全部操作单指可达：点按棋盘或按钮开始抽取（抽取中再点一次立即揭晓）；单指拖动环绕（松手带甩动惯性、越界橡皮筋回弹）；双指捏合缩放；`−` / `+` 步进器；点按数字框弹出输入对话框（1–999、2–144 个号码，超出自动调整）；「复位」弹簧复位视角；底部显示最近 8 次抽中记录。
+- 抽取范围与历史记录保存在 `SharedPreferences`；系统开启“移除动画”时自动切换为减弱动态模式（短抽取、无闪烁、无光晕呼吸）。
+- 抽中结果通过触觉反馈（`HapticFeedbackType.Confirm`）提示。
+
+**构建**
+
+```bash
+cd android
+./gradlew assembleRelease        # 需要 JDK 17 与 Android SDK 35
+# 产物：android/app/build/outputs/apk/release/app-release.apk
+./gradlew test                   # 17 个 JVM 单元测试
+```
+
+GitHub Actions（`.github/workflows/android.yml`）会在推送到 `main` 时运行测试并构建 APK，
+产物名 `lucky-grid-3d-android`；打 `v*` 标签时自动附加到 Release。
+
 ## 操作
 
 **所有功能都可以只用鼠标完成**（键盘快捷键只是额外补充）：
@@ -68,6 +102,15 @@ src/mesh.rs          程序化网格：直角方块（slab）
 src/text.rs          字体加载、字形图集、数字图集（按范围生成）、UI 图元构建
 src/shaders/scene.wgsl  背景、方块着色与数字浮雕、增高挤出、辉光
 src/shaders/ui.wgsl     2D 界面（字形、圆角矩形、描边、阴影）
+android/             Android 版（Kotlin + Jetpack Compose，Material 3 Expressive）
+  app/src/main/java/com/ksirf/luckygrid/
+    Model.kt          布局常量、范围归一化、网格/方块位置、弹簧、橡皮筋、相机
+    LuckyState.kt     抽取状态机、方块动画通道、光晕、相机适配（Compose 快照状态）
+    BoardCanvas.kt    软件 3D 棋盘渲染（透视投影、深度排序、顶面数字、加色光晕）
+    Theme.kt          Material 3 Expressive 主题 + Material You 动态取色 + 棋盘配色
+    LuckyScreen.kt    Compose 界面（按钮组、切换按钮、步进器、编辑对话框、手势）
+    MainActivity.kt   边到边显示、状态持久化、减弱动态检测
+  app/src/test/java/com/ksirf/luckygrid/ModelTest.kt   17 个 JVM 单元测试
 ```
 
 ## 测试
