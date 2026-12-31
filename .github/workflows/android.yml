@@ -11,6 +11,14 @@ permissions:
 
 jobs:
   android:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64
+            name: lucky-grid-3d-android-arm64
+          - abi: x64
+            name: lucky-grid-3d-android-x64
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -45,23 +53,24 @@ jobs:
 
       - name: Test and build
         env:
+          LUCKY_ABI: ${{ matrix.abi }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew --no-daemon --console=plain test assembleRelease
 
       - name: Stage APK
-        run: cp app/build/outputs/apk/release/app-release.apk lucky-grid-3d-android.apk
+        run: cp app/build/outputs/apk/release/app-release.apk "${{ matrix.name }}.apk"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lucky-grid-3d-android
-          path: android/lucky-grid-3d-android.apk
+          name: ${{ matrix.name }}
+          path: android/${{ matrix.name }}.apk
           if-no-files-found: error
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: android/lucky-grid-3d-android.apk
+          files: android/${{ matrix.name }}.apk

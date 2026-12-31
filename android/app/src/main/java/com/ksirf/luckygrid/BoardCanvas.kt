@@ -85,16 +85,23 @@ private class BoardRenderer {
     private var order = IntArray(0)
     private var depth = FloatArray(0)
 
-    // ---- digit atlas + cached tinted number bitmaps ------------------------
+    // ---- digit atlas (numbers are composed straight from it) ---------------
     private val digitAtlas: Bitmap = buildDigitAtlas()
     private val digitSrc = Array(10) { d ->
         val cx = (d % DIGIT_COLS) * DIGIT_CELL_W
         val cy = (d / DIGIT_COLS) * DIGIT_CELL_H
         Rect(cx, cy, cx + DIGIT_CELL_W, cy + DIGIT_CELL_H)
     }
-    private val numberCache = HashMap<Long, Bitmap>()
-    private val numberBuildPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val numberPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    // Two reusable paints: one per ink colour, tinted with a colour filter over
+    // the white digit atlas. Composing a number is a handful of drawBitmap
+    // calls on the existing atlas bitmap, so no bitmap is ever allocated or
+    // cached per value (that allocation burst is what stuttered when the camera
+    // flew in to a winner on a large board).
+    private val inkEveryday = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val inkDrawn = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val inkSelected = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val inkRolling = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private var inkSig = 0
     private val numberDst = RectF()
     private val faceMatrix = Matrix()
 
@@ -102,6 +109,8 @@ private class BoardRenderer {
     private var batchCount = -1
     private var batchColorSeed: FloatArray? = null
     private var batchPaletteSig = 0
+    private var batchDrawnVersion = -1
+    private var batchSelSig = Int.MIN_VALUE
     private var batchVerts = FloatArray(0) // projected, 4 corners * (x, y) per tile
     // drawVertices' JNI computes the texs pointer as texs + vertsOffset even when
     // texs is null, so a zero-filled texs array of the same shape as verts is
@@ -138,53 +147,48 @@ private class BoardRenderer {
         return bmp
     }
 
-    /** A cached, pre-tinted bitmap holding [value] laid out at 2.2 px per face unit. */
-    private fun tintedNumber(value: Int, inkArgb: Int): Bitmap {
-        val key = (value.toLong() shl 32) or (inkArgb.toLong() and 0xffffffffL)
-        numberCache[key]?.let { return it }
-        if (numberCache.size > 800) numberCache.clear()
-        val digits = digitCount(value)
-        val gw = DIGIT_FACE_W[digits - 1]
-        val totalW = gw * TEXT_SPACE * digits
-        val h = gw * DIGIT_ASPECT * TEXT_SPACE
-        val k = 2.2f
-        val bmp = Bitmap.createBitmap(
-            ceil(totalW * k).toInt().coerceAtLeast(1),
-            ceil(h * k).toInt().coerceAtLeast(1),
-            Bitmap.Config.ARGB_8888,
-        )
-        val c = Canvas(bmp)
-        numberBuildPaint.colorFilter = PorterDuffColorFilter(inkArgb, PorterDuff.Mode.SRC_IN)
-        val cellW = gw * TEXT_SPACE * k
-        val cellH = h * k
-        var place = 1
-        repeat(digits - 1) { place *= 10 }
-        for (dIdx in 0 until digits) {
-            val dv = (value / place) % 10
-            numberDst.set(dIdx * cellW, 0f, (dIdx + 1) * cellW, cellH)
-            c.drawBitmap(digitAtlas, digitSrc[dv], numberDst, numberBuildPaint)
-            place /= 10
-        }
-        numberBuildPaint.colorFilter = null
-        numberCache[key] = bmp
-        return bmp
+    /** Re-tints the four number paints when the Material palette changes. */
+    private fun syncInk(pal: BoardPalette) {
+        val sig = pal.number.toArgb() * 31 + pal.numberDrawn.toArgb()
+        if (sig == inkSig) return
+        inkSig = sig
+        val filter = { argb: Int -> PorterDuffColorFilter(argb, PorterDuff.Mode.SRC_IN) }
+        inkEveryday.colorFilter = filter(pal.number.toArgb())
+        inkDrawn.colorFilter = filter(pal.numberDrawn.toArgb())
+        inkSelected.colorFilter = filter(pal.onSelected.toArgb())
+        inkRolling.colorFilter = filter(pal.onRolling.toArgb())
     }
 
     /**
      * Draws [value] on the tile top described by [faceMatrix] (which maps the
      * centred face space [-50, 50] x [-50, 50] onto the projected top face).
+     * Composed directly from the shared digit atlas with a colour-filtered
+     * paint: no per-value bitmap is allocated.
      */
-    private fun drawNumber(native: Canvas, value: Int, ink: Color, alpha: Float, faceMatrix: Matrix) {
+    private fun drawNumber(native: Canvas, value: Int, ink: Float, alpha: Float, faceMatrix: Matrix) {
         val digits = digitCount(value)
         val gw = DIGIT_FACE_W[digits - 1]
         val totalW = gw * TEXT_SPACE * digits
         val h = gw * DIGIT_ASPECT * TEXT_SPACE
-        val bmp = tintedNumber(value, ink.toArgb())
-        numberPaint.alpha = (alpha.coerceIn(0f, 1f) * 255f).toInt()
+        val paint = when {
+            ink >= 2.5f -> inkSelected
+            ink >= 1.5f -> inkRolling
+            ink >= 0.5f -> inkDrawn
+            else -> inkEveryday
+        }
+        paint.alpha = (alpha.coerceIn(0f, 1f) * 255f).toInt()
         val save = native.save()
         native.concat(faceMatrix)
-        numberDst.set(-totalW * 0.5f, -h * 0.5f, totalW * 0.5f, h * 0.5f)
-        native.drawBitmap(bmp, null, numberDst, numberPaint)
+        val left = -totalW * 0.5f
+        val top = -h * 0.5f
+        var place = 1
+        repeat(digits - 1) { place *= 10 }
+        for (dIdx in 0 until digits) {
+            val dv = (value / place) % 10
+            numberDst.set(left + dIdx * gw * TEXT_SPACE, top, left + (dIdx + 1) * gw * TEXT_SPACE, top + h)
+            native.drawBitmap(digitAtlas, digitSrc[dv], numberDst, paint)
+            place /= 10
+        }
         native.restoreToCount(save)
     }
 
@@ -267,14 +271,26 @@ private class BoardRenderer {
         if (batchColors.size < n * 4) batchColors = IntArray(n * 4)
         if (batchIndices.size < n * 6) batchIndices = ShortArray(n * 6)
         val topArgb = IntArray(pal.tileTops.size) { pal.tileTops[it].toArgb() }
+        val dimArgb = intArrayOf(
+            pal.drawnTile.toArgb(),
+        )
+        val selIdx = if (!st.rolling && st.selected != null) st.selected!! - st.range.min else -1
         for (i in 0 until n) {
             val variant = (st.colorSeed[i] * 5f).toInt().coerceIn(0, topArgb.size - 1)
-            val col = topArgb[variant]
+            val col = if (st.drawnFlags[i]) dimArgb[0] else topArgb[variant]
             val c = i * 4
             batchColors[c] = col
             batchColors[c + 1] = col
             batchColors[c + 2] = col
             batchColors[c + 3] = col
+            // a settled (or rolling) highlight is repainted as a dynamic tile on
+            // top of the batch, so hide its batch quad to avoid double-draw
+            if (i == selIdx || (st.rolling && i == st.rollCurrent)) {
+                batchColors[c] = 0
+                batchColors[c + 1] = 0
+                batchColors[c + 2] = 0
+                batchColors[c + 3] = 0
+            }
             val idx = i * 6
             val base = (i % BATCH_CHUNK) * 4
             batchIndices[idx] = base.toShort()
@@ -287,15 +303,18 @@ private class BoardRenderer {
         batchCount = n
         batchColorSeed = st.colorSeed
         batchPaletteSig = paletteSig(pal)
+        batchDrawnVersion = st.drawnVersion
         batchNeedsProject = true
     }
 
     private fun projectBatch(st: LuckyState, bh: Float) {
         val n = st.count
         val half = TILE_SIZE * 0.5f
-        val y = bh + TILE_HEIGHT
         val v = batchVerts
+        val drawn = st.drawn
         for (i in 0 until n) {
+            // drawn tiles sink; the animation value lets a tile rise/sink smoothly
+            val y = bh + TILE_HEIGHT - DRAWN_SINK * drawn[i]
             val cx = st.tileX[i]
             val cz = st.tileZ[i]
             val o = i * 8
@@ -313,13 +332,31 @@ private class BoardRenderer {
     @Suppress("DEPRECATION")
     private fun drawBatch(native: Canvas, st: LuckyState, pal: BoardPalette, bh: Float) {
         val n = st.count
-        if (batchColorSeed !== st.colorSeed || batchCount != n || batchPaletteSig != paletteSig(pal)) {
+        val selIdxB = if (!st.rolling && st.selected != null) st.selected!! - st.range.min else -1
+        val rollIdxB = if (st.rolling) st.rollCurrent else -1
+        if (batchColorSeed !== st.colorSeed || batchCount != n ||
+            batchPaletteSig != paletteSig(pal) ||
+            batchDrawnVersion != st.drawnVersion ||
+            batchSelSig != selIdxB * 4099 + (rollIdxB + 1)
+        ) {
+            batchSelSig = selIdxB * 4099 + (rollIdxB + 1)
             buildBatchStatic(st, pal)
         }
         var same = !batchNeedsProject
         if (same) {
             for (k in 0 until 16) {
                 if (batchVp[k] != vp[k]) {
+                    same = false
+                    break
+                }
+            }
+        }
+        if (same) {
+            // sunk tiles move while their sink animation runs: keep the batch
+            // vertex heights in step with it
+            for (i in 0 until n) {
+                val dv = st.drawn[i]
+                if (dv > 0.0005f && dv < 0.9995f) {
                     same = false
                     break
                 }
@@ -355,9 +392,9 @@ private class BoardRenderer {
     private fun drawRestingNumbers(native: Canvas, st: LuckyState, pal: BoardPalette, bh: Float, haloIdx: Int) {
         val n = st.count
         val half = TILE_SIZE * 0.5f
-        val y = bh + TILE_HEIGHT
         for (i in 0 until n) {
             if (st.extra[i] != 0f || st.flash[i] > 0.001f || st.glow[i] > 0.001f || i == haloIdx) continue
+            val y = bh + TILE_HEIGHT - DRAWN_SINK * st.drawn[i]
             val cx = st.tileX[i]
             val cz = st.tileZ[i]
             project(cx, y, cz, q, 0)
@@ -374,7 +411,7 @@ private class BoardRenderer {
             if (facePx < NUMBER_MIN_FACE_PX) continue
             val fade = ((facePx - NUMBER_MIN_FACE_PX) / (NUMBER_FULL_FACE_PX - NUMBER_MIN_FACE_PX)).coerceIn(0f, 1f)
             setFaceMatrix(q[2], q[3], ux, uy, vx, vy)
-            drawNumber(native, st.range.value(i), pal.number, fade, faceMatrix)
+            drawNumber(native, st.range.value(i), if (st.drawn[i] > 0.5f) 1f else 0f, fade, faceMatrix)
         }
     }
 
@@ -395,26 +432,34 @@ private class BoardRenderer {
         val z0 = czw - half
         val z1 = czw + half
         val y0 = bh
-        val y1 = bh + TILE_HEIGHT + st.extra[i] + st.flash[i] * 0.05f
-
-        val glowS = smooth01(st.glow[i])
-        val fl = st.flash[i]
         val isRoll = st.rolling && i == st.rollCurrent
         val isSel = (!st.rolling && st.selected != null && st.selected == st.range.value(i)) ||
             (isRoll && st.lockingIn)
         val isRolling = isRoll && !st.lockingIn
+        // already drawn this round: the block sinks lower and dims; the current
+        // highlight keeps full height and brightness until it is released
+        val drawn = if (!isSel && !isRoll) st.drawn[i] else 0f
+        val y1 = bh + TILE_HEIGHT + st.extra[i] + st.flash[i] * 0.05f - DRAWN_SINK * drawn
+
+        val glowS = smooth01(st.glow[i])
+        val fl = st.flash[i]
         val variant = (st.colorSeed[i] * 5f).toInt().coerceIn(0, pal.tileTops.size - 1)
         var top = pal.tileTops[variant]
         var side = pal.tileSides[variant]
-        var ink = pal.number
+        var inkIdx = 0 // 0 everyday, 1 drawn, 2 rolling, 3 selected
         if (isSel) {
             top = lerp(top, pal.selectedTop, glowS)
             side = lerp(side, pal.selectedSide, glowS)
-            ink = lerp(ink, pal.onSelected, glowS)
+            inkIdx = 3
         } else if (isRolling) {
             top = lerp(top, pal.rollingTop, glowS)
             side = lerp(side, pal.rollingSide, glowS)
-            ink = lerp(ink, pal.onRolling, glowS)
+            inkIdx = 2
+        }
+        if (drawn > 0.001f) {
+            top = lerp(top, pal.drawnTile, drawn)
+            side = lerp(side, pal.drawnTileSide, drawn)
+            inkIdx = 1
         }
         if (fl > 0.001f) {
             top = lerp(top, pal.number, fl * 0.20f)
@@ -469,7 +514,7 @@ private class BoardRenderer {
             val facePx = hypot(ux, uy)
             if (facePx >= 9f) {
                 setFaceMatrix(tlx, tly, ux, uy, vx, vy)
-                drawNumber(native, st.range.value(i), ink, inkAlpha, faceMatrix)
+                drawNumber(native, st.range.value(i), inkIdx.toFloat(), inkAlpha, faceMatrix)
             }
         }
     }
@@ -485,6 +530,7 @@ private class BoardRenderer {
         // Snapshot read: every animation step bumps frame, which invalidates this draw.
         val tick = st.frame
         if (tick < 0) return
+        syncInk(pal)
 
         // ---- Stage backdrop ----------------------------------------------
         scope.drawRect(brush = Brush.verticalGradient(listOf(pal.bgTop, pal.bgBottom)))
@@ -621,7 +667,8 @@ private class BoardRenderer {
 
         var dyn = 0
         for (i in 0 until n) {
-            if (st.extra[i] != 0f || st.flash[i] > 0.001f || st.glow[i] > 0.001f || i == haloIdx) {
+            val animatingDrawn = (st.drawn[i] > 0.001f && st.drawn[i] < 0.999f)
+            if (st.extra[i] != 0f || st.flash[i] > 0.001f || st.glow[i] > 0.001f || i == haloIdx || animatingDrawn) {
                 ensureDynamic(dyn + 1)
                 dynamicTiles[dyn++] = i
             }

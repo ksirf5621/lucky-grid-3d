@@ -366,4 +366,60 @@ class ModelTest {
         assertTrue("reduced roll settles in under a second", steps in 45..62)
         assertEquals(0.5f, st.haloPulse(), 1e-6f) // no breathing pulse in reduced motion
     }
+
+    @Test
+    fun roundNeverDrawsTheSameNumberTwiceAndRestarts() {
+        val st = LuckyState(NumberRange(1, 6), reducedMotion = true, seed = 21L)
+        val seen = mutableSetOf<Int>()
+        repeat(6) {
+            st.requestDraw()
+            var guard = 0
+            while (st.rolling && guard++ < 400) st.step(1f / 60f)
+            val w = st.selected!!
+            assertTrue("number $w came up twice", seen.add(w))
+            // let the sunk tile animate
+            repeat(30) { st.step(1f / 60f) }
+        }
+        assertEquals(0, st.remaining)
+        assertTrue(st.roundComplete)
+        // the finished round waits a beat, then resets on its own
+        repeat(120) { st.step(1f / 60f) }
+        assertTrue(!st.roundComplete)
+        assertEquals(6, st.remaining)
+        assertTrue(st.drawnFlags.none { it })
+    }
+
+    @Test
+    fun drawnTilesSinkAndDimWhileTheWinnerStaysFullSize() {
+        val st = LuckyState(NumberRange(1, 3), reducedMotion = true, seed = 4L)
+        st.requestDraw()
+        var guard = 0
+        while (st.rolling && guard++ < 400) st.step(1f / 60f)
+        val w = st.selected!!
+        repeat(60) { st.step(1f / 60f) }
+        // the winner is full height; every other already-drawn tile has sunk
+        val ws = w - st.range.min
+        assertEquals(0f, st.drawn[ws], 0.01f)
+        // draw the second number too: the first winner now sinks
+        st.requestDraw()
+        guard = 0
+        while (st.rolling && guard++ < 400) st.step(1f / 60f)
+        repeat(60) { st.step(1f / 60f) }
+        assertEquals(1f, st.drawn[ws], 0.02f)
+        assertEquals(0f, st.drawn[st.selected!! - st.range.min], 0.01f)
+    }
+
+    @Test
+    fun requestingDrawAfterRoundEndsStartsANewRoundFirst() {
+        val st = LuckyState(NumberRange(1, 3), reducedMotion = true, seed = 9L)
+        repeat(3) {
+            st.requestDraw()
+            var guard = 0
+            while (st.rolling && guard++ < 400) st.step(1f / 60f)
+        }
+        assertEquals(0, st.remaining)
+        st.requestDraw()
+        assertTrue(st.rolling)
+        assertEquals(3, st.remaining)
+    }
 }

@@ -71,6 +71,22 @@ class LuckyState(
         private set
     var colorSeed = FloatArray(0)
         private set
+    /** 1 while a tile's number has been drawn in the current round (sunk, dimmed), 0 otherwise. */
+    var drawn = FloatArray(0)
+        private set
+    /** Per-tile boolean mirror of the round state: true once the number was drawn. */
+    var drawnFlags = BooleanArray(0)
+        private set
+    /** How many numbers are still available in the current round. */
+    var remaining = 0
+        private set
+    /** When the last number of a round was drawn; a new round starts after a short beat. */
+    var roundDoneAt = -1f
+        private set
+    val roundComplete: Boolean get() = roundDoneAt >= 0f
+    /** Bumped whenever drawn flags change, so the renderer can refresh cached batch colours. */
+    var drawnVersion = 0
+        private set
 
     // Halo over the highlighted block
     var haloX = 0f
@@ -155,6 +171,16 @@ class LuckyState(
         history = saved.filter { range.contains(it) }.distinct().take(8)
     }
 
+    /** Starts a fresh round: every number is available again and the sunk tiles spring back. */
+    fun newRound() {
+        if (!drawnFlags.any { it } && roundDoneAt < 0f) return
+        drawnFlags.fill(false)
+        remaining = count
+        roundDoneAt = -1f
+        drawnVersion++
+        frame++
+    }
+
     private fun rebuildTiles(snapFit: Boolean) {
         val n = range.count
         val (c, r) = gridDims(n)
@@ -170,6 +196,11 @@ class LuckyState(
         introDelay = FloatArray(n)
         phase = FloatArray(n)
         colorSeed = FloatArray(n)
+        drawn = FloatArray(n)
+        drawnFlags = BooleanArray(n)
+        remaining = n
+        roundDoneAt = -1f
+        drawnVersion++
         // The intro wave sweeps the board in ~1.2 s whatever its size. Boards
         // above the small-renderer limit skip the per-tile grow entirely (the
         // renderer fades the whole batch in instead): animating 32767 springs
@@ -218,6 +249,9 @@ class LuckyState(
             return
         }
         if (count < 2) return
+        // A round never draws a number twice. Once every number was drawn the
+        // round restarts first, so there is always a free tile to land on.
+        if (remaining == 0) newRound()
         rolling = true
         selected = null
         rollStart = time
@@ -233,8 +267,26 @@ class LuckyState(
             rollCurrent = 0
             return
         }
-        var next = rng.nextInt(count)
-        if (next == rollCurrent) next = (next + 1 + rng.nextInt(count - 1)) % count
+        // Rolling candidates only visit numbers still in the round's pool (and
+        // never the previous highlight), so a roll can only land on a free tile.
+        var free = 0
+        for (i in 0 until count) if (!drawnFlags[i] && i != rollCurrent) free++
+        var next = -1
+        if (free > 0) {
+            var pick = rng.nextInt(free)
+            for (i in 0 until count) {
+                if (drawnFlags[i] || i == rollCurrent) continue
+                if (pick == 0) {
+                    next = i
+                    break
+                }
+                pick--
+            }
+        }
+        if (next < 0) {
+            next = rng.nextInt(count)
+            if (next == rollCurrent) next = (next + 1) % count
+        }
         if (rollCurrent >= 0) flash[rollCurrent] = 1f
         rollCurrent = next
         flash[next] = 1f
@@ -287,6 +339,13 @@ class LuckyState(
                     history = (listOf(v) + history).take(8)
                     popVel = 4.6f
                     haloPulseUntil = time + 3.5f
+                    if (!drawnFlags[winner]) {
+                        drawnFlags[winner] = true
+                        remaining = (remaining - 1).coerceAtLeast(0)
+                        if (remaining == 0) roundDoneAt = time
+                        drawnVersion++
+                    }
+                    frame++
                     // Large boards: at zoom 1 a block is only a few pixels
                     // wide, so fly the camera to the winner and zoom in until
                     // its number reads.
@@ -378,6 +437,32 @@ class LuckyState(
                 active = true
             }
         }
+
+        // --- Round: a completed round restarts on its own after a short beat --
+        if (roundDoneAt >= 0f && time >= roundDoneAt + 1.6f) {
+            roundDoneAt = -1f
+            drawnFlags.fill(false)
+            remaining = count
+            drawnVersion++
+            active = true
+        }
+        val selIdxNow = if (!rolling && selected != null) selected!! - range.min else -1
+        val beatActive = roundDoneAt >= 0f
+        for (i in 0 until count) {
+            val isSelected = i == selIdxNow
+            val isRolling = rolling && i == rollCurrent
+            val target = if (drawnFlags[i] && !isSelected && !isRolling) 1f else 0f
+            if (abs(drawn[i] - target) > 0.0006f) {
+                // ease with a slight overshoot when a new round releases the block
+                val rate = if (target > drawn[i]) 9f else 12f
+                val next = drawn[i] + (target - drawn[i]) * (1f - exp(-d * rate))
+                drawn[i] = if (abs(next - target) < 0.0008f) target else next.coerceIn(0f, 1.02f)
+                active = true
+            } else if (drawn[i] != target) {
+                drawn[i] = target
+            }
+        }
+        if (beatActive) active = true
 
         // --- Halo ----------------------------------------------------------
         var hx = haloX

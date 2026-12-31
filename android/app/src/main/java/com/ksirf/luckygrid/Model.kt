@@ -25,6 +25,9 @@ const val BOARD_HEIGHT = 0.34f
 const val SELECTED_EXTRA = 0.52f // extra height of the winning block
 const val ROLL_EXTRA = 0.10f // extra height of the rolling candidate
 const val INTRO_EXTRA = -TILE_HEIGHT + 0.015f // intro grows blocks out of the board
+// Already-drawn numbers (this round): the block sinks lower than a normal one
+// and is dimmed; the free numbers stand proud and bright.
+const val DRAWN_SINK = 0.25f
 
 const val ROLL_DURATION = 2.2f
 const val ROLL_FINAL_WINDOW = 0.32f

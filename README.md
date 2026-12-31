@@ -5,6 +5,13 @@
 棋盘布局、底板尺寸与相机距离都会随号码数量自动调整。
 每次抽取随机选出一个号码——被抽中的方块会**原地向上生长变高并亮起金色**，抽取过程中只需高亮某个方块（青色）即可。
 
+**0.3.0 新增**：
+- **触控适配**（Windows / Linux，特指 Windows 触控一体机与希沃白板）：winit 在 Windows 上把触摸（`WM_TOUCH` / `WM_POINTER`）以 `WindowEvent::Touch` 送给应用，之前只处理鼠标事件，所以触控完全没反应。现在新增触摸状态机：点按按钮 / 棋盘、单指 1:1 拖动环绕（越过 slop 后从按下点起算，无跳变）、双指捏合缩放 + 平移 + 旋转，并忽略触屏合成的鼠标事件，触控时自动放大控件与命中区域（含 7px 外扩）。
+- **不重复抽取**：一轮中已抽过的数字不会再次被抽到；已抽过的方块**整体变暗并缩小、下沉**，正常方块更亮更高；抽完最后一个号码后停顿 1.6 秒自动开始新一轮，也可随时点击新增的「新一轮 / New round」按钮。
+- **UI 统一重做**：去掉蓝色调霓虹配色，改为中性炭黑表面 + 单一暖琥珀强调色（主按钮、当前结果、最近抽中）；桌面端方板也改为中性灰。
+- **全平台 x64 / ARM64**：Windows（`x86_64-pc-windows-msvc` 与 `aarch64-pc-windows-msvc`）、Linux（`x86_64` 与 `aarch64` AppImage）、Android（`arm64-v8a` 与 `x86_64` APK）都由 CI 矩阵分别构建。
+- **Android 流畅度**：去掉了按号码缓存的染色位图（相机飞向大棋盘赢家时会瞬间创建/绘制上百张位图造成卡顿），改为直接用 5×2 数字字集贴图 + 4 支按颜色过滤的画笔逐位拼出数字，零位图分配；批量渲染仍保留 `drawVertices` 路径。
+
 **0.2.0 新增**：范围上限扩大到 32768（数字改为 10 个字形的静态数字字集，在着色器里拼出 1–5 位号码，缩小时按屏幕像素大小自动淡出）；
 相机更自由（360° 自由环绕、更大的俯仰范围、随棋盘大小自适应的缩放、平移、动态近远裁剪面）；
 大棋盘（>400 块）改用平滑颜色波浪与按需上传的实例缓冲；抽中时若方块在屏幕上太小，相机会自动飞近赢家；Android 版同步到 32768。
@@ -29,7 +36,14 @@ cargo run --release
 Linux 下如缺少编译依赖，通常需要 `libwayland-dev`、`libxkbcommon-dev`、`libx11-dev` 等（由 `winit` 使用）。
 
 Windows 版 `.exe` 由 GitHub Actions 自动构建（`.github/workflows/windows.yml`）：推送到 `main` 后，
-在 Actions 的 `lucky-grid-3d-windows-x64` 产物中下载 `lucky-grid-3d.exe`；打 `v*` 标签时会自动附加到 Release。
+在 Actions 的 `lucky-grid-3d-windows-x64` / `lucky-grid-3d-windows-arm64` 产物中下载 `lucky-grid-3d-windows-x64.exe` / `lucky-grid-3d-windows-arm64.exe`；打 `v*` 标签时会自动附加到 Release。
+（x64 在 `windows-latest` 上构建并跑测试，ARM64 在 `windows-11-arm` 上构建。）
+
+**触控（Windows 白板 / 触屏）**：应用处理 `WindowEvent::Touch`，在一体机和希沃白板上的手指触控与鼠标并列可用：
+- 点按（位移小于 `TOUCH_SLOP = 10px`）按钮或棋盘等同左键单击；按住步进器会连续调整；
+- 单指拖动 1:1 环绕（`drag_from_anchor`，越过 slop 才启动，从按下点起算无跳变，松手带甩动惯性）；
+- 双指：捏合缩放、质心平移、绕两指连线旋转（`CameraState::gesture_to`），手指增减不跳变；
+- 触屏合成的鼠标事件在触摸期间及松手后被忽略；一旦检测到触摸，界面控件放大并扩大命中区。
 Windows 下中文界面使用系统自带的微软雅黑（`C:\Windows\Fonts\msyh.ttc` / `msyhbd.ttc`）。
 
 ### Linux 单文件 AppImage
@@ -44,9 +58,9 @@ chmod +x lucky-grid-3d-x86_64.AppImage
 # 系统缺少 libfuse2 时可改用：./lucky-grid-3d-x86_64.AppImage --appimage-extract-and-run
 ```
 
-本地构建：`packaging/linux/build-appimage.sh`（首次会自动下载 `appimagetool` 到 `target/appimage-tools/`，
+本地构建：`packaging/linux/build-appimage.sh`（可设 `TARGET=aarch64-unknown-linux-gnu ARCH=aarch64` 交叉/原生构建 arm64）（首次会自动下载 `appimagetool` 到 `target/appimage-tools/`，
 产物输出到 `dist/`）。CI（`.github/workflows/linux.yml`）在 `ubuntu-22.04` 上构建（glibc 2.35，可运行于 Ubuntu 22.04+、Debian 12+ 等），
-产物名 `lucky-grid-3d-linux-x86_64`；打 `v*` 标签时自动附加到 Release。
+产物名 `lucky-grid-3d-linux-x86_64` / `lucky-grid-3d-linux-aarch64`（ARM64 在 `ubuntu-22.04-arm` 上原生构建）；打 `v*` 标签时自动附加到 Release。
 
 ## Android 版（原生 Material 3 Expressive / Material You）
 
@@ -75,13 +89,16 @@ chmod +x lucky-grid-3d-x86_64.AppImage
 
 ```bash
 cd android
-./gradlew assembleRelease        # 需要 JDK 17 与 Android SDK 35
+./gradlew assembleRelease               # 默认 arm64-v8a；需要 JDK 17 与 Android SDK 35
+LUCKY_ABI=x64 ./gradlew assembleRelease # 或 -Pabi=x64：x86_64 版本
 # 产物：android/app/build/outputs/apk/release/app-release.apk
-./gradlew test                   # 19 个 JVM 单元测试
+./gradlew test                          # 22 个 JVM 单元测试
 ```
 
-GitHub Actions（`.github/workflows/android.yml`）会在推送到 `main` 时运行测试并构建 APK，
-产物名 `lucky-grid-3d-android`；打 `v*` 标签时自动附加到 Release。
+GitHub Actions（`.github/workflows/android.yml`）会在推送到 `main` 时运行测试并构建两个 ABI 的 APK，
+产物名 `lucky-grid-3d-android-arm64` 与 `lucky-grid-3d-android-x64`；打 `v*` 标签时自动附加到 Release。
+
+**Android 渲染性能**：此前每个号码首次出现时都会分配一张 ARGB_8888 位图并缓存（相机飞向大棋盘赢家时一瞬间批量创建并绘制上百张位图 → 掉帧）。现在数字直接由共享的 5×2 数字字集位图用 4 支按颜色过滤的画笔逐位绘制（`drawBitmap(atlas, srcRect, dstRect, paint)`），零位图分配、无缓存膨胀；批量 `drawVertices` 路径保留，已抽方块的颜色/高度变化只触发少量静态重建。
 
 **签名**：所有 APK 都用同一把专用发布密钥签名（别名 `luckygrid`），本地与 CI 共用，因此新版可以直接覆盖升级旧版：
 本地默认读取 `~/.android/lucky-grid-3d-release.keystore` 与 `~/.android/lucky-grid-3d-release.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`），
@@ -101,11 +118,15 @@ CI 在构建前从仓库 Secrets（`ANDROID_KEYSTORE_BASE64` 及上述三个变�
 | 顶部「抽取范围」的 `−` / `+` | 调整最小 / 最大号码（按住可连续调整） |
 | 点击范围数字框直接输入 | 输入新的最小 / 最大值，`回车` 或点击别处生效，`Esc` 取消，`Tab` 切换 |
 | 预设按钮 `1–9` `1–36` `1–49` `1–100` `1–144` `1–256` `1–1000` `1–4096` `1–16384` `1–32768` `2–32768` | 一键切换常用范围（窗口窄时自动换行） |
+| 底部「新一轮」按钮 / 点按新一轮（抽完最后一个号码后自动开始） | 清空本轮已抽记录，所有方块恢复原状（剩余号码不足一个循环时可用） |
 | 底部「复位视角」按钮 / `R` | 视角以弹簧动画复位到默认总览（绕了多圈时走最短方向） |
 | 底部「退出」按钮 / `Esc` / `Q` | 退出 |
 | 按住左键拖动 | 1:1 自由环绕（偏航 360° 无限制，俯仰 0.10–1.50 rad，越界橡皮筋回弹），快速甩动后带惯性滑行 |
 | 按住右键 / 中键拖动（或 `Shift` + 左键拖动） | 在地平面上 1:1 平移视角（限制在棋盘范围内，松手弹簧归位） |
 | 滚轮 | 缩放（弹簧平滑；放大上限随棋盘大小自适应，最大可把 182×181 棋盘的单个方块放大到可读，缩小时柔和回弹） |
+| 触控：点按 | 等同左键单击（抽取 / 按钮 / 输入框） |
+| 触控：单指拖动 | 1:1 环绕（越过 10px slop 起算，松手带惯性） |
+| 触控：双指 | 捏合缩放 + 平移 + 旋转 |
 
 环境变量 `LUCKY_REDUCED_MOTION=1` 开启减弱动态模式：方块直接就位（无开场生长）、抽取缩短为约 0.9 秒且高亮切换平缓不闪烁、无待机晃动与镜头惯性、结果不做弹跳放大。
 
@@ -117,9 +138,10 @@ CI 在构建前从仓库 Secrets（`ANDROID_KEYSTORE_BASE64` 及上述三个变�
 - **数字**：`fontdue` 光栅化 10 个数字，打包成一张静态数字字集（5×2 格、1280×704 R8，含 CPU 盒式滤波生成的 mip 链）；每个实例只携带 `num = [值, 位数, 0, 0]`，着色器按位数取 0.36 / 0.27 / 0.20 / 0.165 / 0.14 的字宽比例在顶面拼出 1–5 位号码，用多方向采样做出浮雕效果，并按 `fwidth` 估计的屏幕像素大小淡出（太小就隐藏，避免摩尔纹），远处自动使用低 mip。
 - **相机**：偏航 360° 自由环绕（无限制），俯仰 0.10–1.50 rad；缩放上限随棋盘大小自适应（`max(1.6, 边长 × 0.08)` 倍，下限 0.04），所以 182×181 的棋盘也能放大到单块可读；右键 / 中键 / `Shift`+左键拖动平移（限制在棋盘范围内）；近远裁剪面随缩放动态调整；复位走最短方向。大棋盘揭晓时，若方块在总览缩放下小于 34px，相机自动飞近到约 48px 的目标缩放。
 - **大棋盘**：方块数超过 400 时，开场不再逐块生长，改用约 1.3 秒的平滑颜色波浪；总览时赢家光晕随棋盘尺寸放大（`beacon`）并在高处方块上方形成一道金色信标，复位视角后仍能看到赢家位置。实例缓冲只在场景变化或重新分配时上传。
+- **不重复抽取**：`drawn: Vec<bool>` 记录本轮已抽中的方块；`request_draw` 只在未抽中的池子里随机（池空/仅剩上次赢家时先开新一轮），滚动候选也只从池中选；落定后 `round_done_at` 记时，1.6 秒后自动 `new_round()`。已抽方块 `drawn` 通道弹簧到 1：着色器里变暗（亮度 ×0.42、去饱和、无高光）、缩小 30%、下沉 0.17；落定赢家与滚动候选在 `is_drawn_tile` 中保持满高亮直到下一次抽取。
 - **随机抽取**：`rand::thread_rng()` 选取目标（不会与上一次结果立即重复）；滚动阶段快速切换候选（青色高亮 + 增高），减速后落到最终号码（金色高亮 + 增高 + 金色光晕）。滚动可随时打断：再次按下即从当前画面状态直接进入最后一段并落定。不依赖聚光灯 / 光束，只靠方块自发光与柔和光晕高亮。
 - **流体交互**（参考 Apple *Designing Fluid Interfaces*）：所有按钮在按下瞬间即有反馈（下沉变亮），悬停时提亮并切换指针光标；范围输入框聚焦后显示闪烁光标；相机拖动 1:1 跟随，松手时把指针速度交给弹簧并向前投射落点，越界用橡皮筋阻尼；缩放、复位与结果数字弹跳均为弹簧驱动。
-- **界面**（`src/shaders/ui.wgsl`，SDF 圆角矩形 / 描边 / 柔和阴影）：标题与副标题（显示当前范围与数量）、顶部范围编辑条（步进器 + 预设）、右上角结果卡片（大号号码 + 状态）、底部主按钮（抽取中变为“正在抽取… 点击立即揭晓”）、复位视角 / 退出按钮、左下角最近抽中记录、右下角操作提示。窄窗口时预设自动换到第二行。按字号分级设置字距（大号数字收紧、小号全大写标签放开），次级文字都带蓝色调并保证 4.5:1 以上对比度。
+- **界面**（单一暖琥珀强调色 `ACCENT` + 中性炭黑 `SURFACE` + 中性墨色 `INK/INK_SOFT/INK_MUTED`；`src/shaders/ui.wgsl`，SDF 圆角矩形 / 描边 / 柔和阴影）：标题与副标题（显示当前范围与数量）、顶部范围编辑条（步进器 + 预设）、右上角结果卡片（大号号码 + 状态）、底部主按钮（抽取中变为“正在抽取… 点击立即揭晓”）、复位视角 / 退出按钮、左下角最近抽中记录、右下角操作提示。窄窗口时预设自动换到第二行。按字号分级设置字距（大号数字收紧、小号全大写标签放开），次级文字都带蓝色调并保证 4.5:1 以上对比度。
 - **中英文**：内置 `LiberationSans-Bold.ttf` 渲染数字与英文；若系统装有 Noto Sans CJK（如 `/usr/share/fonts/noto-cjk/NotoSansCJK-*.ttc`）则自动加载中文界面，否则回退为英文界面。
 
 ## 项目结构

@@ -99,6 +99,9 @@ data class BoardPalette(
     val tileTops: List<Color>,
     val tileSides: List<Color>,
     val number: Color,
+    val numberDrawn: Color,
+    val drawnTile: Color,
+    val drawnTileSide: Color,
     val selectedTop: Color,
     val selectedSide: Color,
     val onSelected: Color,
@@ -135,6 +138,10 @@ data class BoardPalette(
             lerp(top, s.surfaceContainerLowest, 0.42f)
         },
         number = s.onSurface,
+        // already-drawn numbers: a muted neutral so the free numbers pop
+        numberDrawn = lerp(s.onSurfaceVariant, s.surfaceContainerHighest, 0.35f),
+        drawnTile = lerp(s.surfaceContainerHighest, s.surfaceContainerLowest, 0.55f),
+        drawnTileSide = lerp(s.surfaceContainerLow, s.surfaceContainerLowest, 0.52f),
         selectedTop = s.primary,
         selectedSide = lerp(s.primary, s.surfaceContainerLowest, 0.32f),
         onSelected = s.onPrimary,

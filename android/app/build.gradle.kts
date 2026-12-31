@@ -24,6 +24,12 @@ val releaseKeystore: File? = (signingValue("ANDROID_KEYSTORE_PATH", "storeFile")
     ?: File(System.getProperty("user.home"), ".android/lucky-grid-3d-release.keystore"))
     .takeIf { it.isFile }
 
+// Which ABI this build targets: "arm64" (default) or "x64" (x86_64 emulators).
+// The Gradle property `-Pabi=x64` or the env var LUCKY_ABI selects it.
+val abi: String = (project.findProperty("abi") as String?)
+    ?: System.getenv("LUCKY_ABI")
+    ?: "arm64"
+
 android {
     namespace = "com.ksirf.luckygrid"
     compileSdk = 35
@@ -32,8 +38,14 @@ android {
         applicationId = "com.ksirf.luckygrid"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
+        ndk {
+            abiFilters += when (abi) {
+                "x64" -> listOf("x86_64")
+                else -> listOf("arm64-v8a")
+            }
+        }
     }
 
     signingConfigs {
@@ -69,6 +81,7 @@ android {
     }
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        jniLibs.useLegacyPackaging = false
     }
 }
 

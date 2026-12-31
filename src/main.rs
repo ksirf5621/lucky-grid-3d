@@ -9,11 +9,18 @@
 //!   (the winner glows gold, rolling candidates cyan) instead of floating.
 //! * Pressing again mid-roll grabs it and lands the result right away.
 //! * Every control is on screen (draw, range steppers / presets / click-to-type
-//!   fields, camera reset, quit), so the app is fully usable with the mouse.
-//! * Drag to orbit (1:1, free 360° yaw, wide pitch range, with flick momentum
-//!   and a soft floor), right-drag or Shift+drag to pan across the board,
-//!   scroll to zoom (close enough to read the numbers of a 182 x 181 grid),
-//!   R resets the view. Large boards fly the camera to the winner on reveal.
+//!   fields, new round, camera reset, quit), so the app is fully usable with
+//!   the mouse — and with a finger or pen on a touchscreen (Windows tablet /
+//!   interactive whiteboard, Linux touch): tap to draw or press a control,
+//!   one-finger drag to orbit, two fingers to pinch-zoom, pan and twist,
+//!   with larger hit targets once touch is detected.
+//! * A round never draws the same number twice: drawn blocks sink and dim so
+//!   the free numbers stand out; when every number has been drawn the round
+//!   restarts after a short beat (or at once with the 新一轮 / New round button).
+//! * Mouse: drag to orbit (1:1, free 360° yaw, wide pitch range, with flick
+//!   momentum and a soft floor), right-drag or Shift+drag to pan across the
+//!   board, scroll to zoom (close enough to read the numbers of a 182 x 181
+//!   grid), R resets the view. Large boards fly the camera to the winner.
 //!   Set `LUCKY_REDUCED_MOTION=1` for a calmer roll without the intro grow,
 //!   highlight strobe, sway or camera throw.
 
@@ -28,7 +35,7 @@ use glam::{Mat4, Vec2, Vec3};
 use rand::Rng;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
@@ -69,6 +76,15 @@ const BOARD_HEIGHT: f32 = 0.34;
 const SELECTED_EXTRA: f32 = 0.52; // extra height of the winning block
 const ROLL_EXTRA: f32 = 0.10; // extra height of the rolling candidate
 const INTRO_EXTRA: f32 = -TILE_HEIGHT + 0.015; // intro grows blocks out of the board
+// Numbers already drawn in the current round sink (in the shader: sink 0.25
+// and 30% smaller footprint, from dims.w) and are dimmed, so they sit clearly
+// lower than the normal blocks and the remaining pool reads at a glance.
+
+// Touch: a drag only starts after the finger has moved this many logical px,
+// so a tap (or the small wobble of a finger) still counts as a tap.
+const TOUCH_SLOP: f32 = 10.0;
+// Two-finger gestures are anchored at the centroid of the fingers.
+const MAX_TOUCHES: usize = 10;
 
 const ROLL_DURATION: f32 = 2.2;
 const ROLL_FINAL_WINDOW: f32 = 0.32;
@@ -211,6 +227,15 @@ fn auto_camera_distance(cols: usize, rows: usize) -> f32 {
     CAMERA_K * (cols.max(rows) as f32 + 1.1)
 }
 
+/// Whether block `i` is shown in its dimmed, sunk "already drawn" state: it
+/// was drawn this round, and it is not the current highlight (the highlighted
+/// block keeps its full height and brightness until it is released).
+fn is_drawn_tile(drawn: &[bool], selected: Option<usize>, phase: Phase, i: usize) -> bool {
+    let drawn = drawn.get(i).copied().unwrap_or(false) && selected != Some(i);
+    let rolling = matches!(phase, Phase::Rolling { current, .. } if current == i);
+    drawn && !rolling
+}
+
 fn hash01(x: f32) -> f32 {
     let s = (x * 127.1 + 311.7).sin() * 43758.5453;
     s - s.floor()
@@ -254,6 +279,7 @@ enum EditField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UiAction {
     Draw,
+    NewRound,
     ResetCamera,
     Quit,
     MinDec,
@@ -293,6 +319,8 @@ struct TileAnim {
     intro_delay: f32,
     phase: f32,
     color: [f32; 3], // sRGB base tint
+    drawn: f32,      // 0..1: 1 = already drawn this round (pinched + dimmed)
+    drawn_vel: f32,
 }
 
 /// Zoom limits for a `cols x rows` board: `(closest, farthest)` relative to the
@@ -425,6 +453,73 @@ impl CameraState {
         if zoom < self.zoom_goal {
             self.zoom_goal = zoom;
         }
+    }
+
+    /// 1:1 orbit drag from an absolute pointer position: the camera turns by
+    /// the offset of `cursor` from `anchor` (where the finger went down), so
+    /// the touch slop threshold does not add a jump when the drag starts.
+    fn drag_from_anchor(&mut self, anchor: Vec2, cursor: Vec2, now: f32) {
+        let total = cursor - anchor;
+        let dyaw = -total.x * 0.0065;
+        let dpitch = -total.y * 0.005;
+        self.yaw = self.yaw_rest + dyaw;
+        self.pitch = rubber_add(self.pitch_rest, dpitch, PITCH_MIN, PITCH_MAX, 0.35);
+        let dt_evt = now - self.last_move_time;
+        if dt_evt > 1.0 / 240.0 {
+            // only estimate a throw velocity once the finger has actually been
+            // moving between events (the first slop-crossing event has dt 0)
+            let inst = Vec2::new(dyaw, dpitch) / dt_evt.clamp(1.0 / 240.0, 0.1);
+            self.drag_vel = (self.drag_vel * 0.5 + inst * 0.5).clamp_length_max(6.0);
+        }
+        self.drag_moved = total.length();
+        self.last_move_time = now;
+        self.last_cursor = cursor;
+    }
+
+    /// Two-finger gesture: the board follows the fingers' centroid 1:1, their
+    /// spread drives the zoom (fingers apart = zoom in, with the wheel's soft
+    /// limits) and the mean twist orbits the camera. Applied relative to the
+    /// pose captured in `TouchGestureOrigin`, so fingers that come and go
+    /// (2 -> 3 -> 2) never make the view jump.
+    fn gesture_to(
+        &mut self,
+        o: &TouchGestureOrigin,
+        centroid: Vec2,
+        spread: f32,
+        angle: f32,
+        world_per_px: f32,
+    ) {
+        // twist: the line between the fingers turns the camera the same way
+        let mut delta_angle = angle - o.angle;
+        while delta_angle > std::f32::consts::PI {
+            delta_angle -= std::f32::consts::TAU;
+        }
+        while delta_angle < -std::f32::consts::PI {
+            delta_angle += std::f32::consts::TAU;
+        }
+        self.yaw = o.yaw + delta_angle;
+        self.yaw_rest = self.yaw;
+        self.pitch = o.pitch;
+        self.pitch_rest = o.pitch;
+        self.yaw_vel = 0.0;
+        self.pitch_vel = 0.0;
+        if o.spread > 1.0 && spread > 1.0 {
+            let ratio = spread / o.spread;
+            let want = (o.zoom / ratio).clamp(self.zoom_min, self.zoom_max);
+            self.zoom_goal = rubber_add(o.zoom, want - o.zoom, self.zoom_min, self.zoom_max, 0.35);
+        }
+        self.panning = true;
+        let delta = centroid - o.centroid;
+        let (s, c) = self.yaw.sin_cos();
+        let right = Vec2::new(c, -s);
+        let fwd = Vec2::new(-s, -c);
+        let world = right * (-delta.x * world_per_px) + fwd * (delta.y * world_per_px);
+        self.pan = Vec2::new(
+            (o.pan.x + world.x).clamp(-self.pan_bounds.x, self.pan_bounds.x),
+            (o.pan.y + world.y).clamp(-self.pan_bounds.y, self.pan_bounds.y),
+        );
+        self.pan_goal = self.pan;
+        self.pan_vel = Vec2::ZERO;
     }
 
     fn begin_drag(&mut self, cursor: Vec2, now: f32) {
@@ -567,6 +662,122 @@ impl CameraState {
     }
 }
 
+/// One active finger on the surface, in physical pixels.
+#[derive(Clone, Copy, Debug)]
+struct TouchPoint {
+    id: u64,
+    pos: Vec2,
+}
+
+/// Touch surface state: which finger was the latest to touch down / move (the
+/// one a one-finger gesture follows), the active fingers and the pose the
+/// current two-finger gesture started from.
+struct TouchState {
+    primary: Option<u64>,
+    touches: Vec<TouchPoint>,
+    /// Logical yaw/pitch/zoom/pan and the fingers' centroid when the
+    /// two-finger gesture started.
+    gesture_origin: Option<TouchGestureOrigin>,
+    /// Logical position where the primary finger went down.
+    start: Vec2,
+    /// True once the primary finger has moved past the slop threshold.
+    dragging: bool,
+    /// True when a second finger has joined (the tap is cancelled).
+    multi: bool,
+    /// True when the primary press was handled (UI press or grabbed roll) and
+    /// must not become a board tap on release.
+    consumed: bool,
+    /// UI control the primary finger went down on.
+    press_action: Option<UiAction>,
+    /// When the previous touch event arrived (seconds, app clock).
+    last_event: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TouchGestureOrigin {
+    centroid: Vec2,
+    spread: f32,
+    /// Angle of the line between the first two fingers at gesture start.
+    angle: f32,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan: Vec2,
+}
+
+impl TouchState {
+    fn new() -> Self {
+        Self {
+            primary: None,
+            touches: Vec::with_capacity(MAX_TOUCHES),
+            gesture_origin: None,
+            start: Vec2::ZERO,
+            dragging: false,
+            multi: false,
+            consumed: false,
+            press_action: None,
+            last_event: -10.0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.touches.clear();
+        self.primary = None;
+        self.gesture_origin = None;
+        self.start = Vec2::ZERO;
+        self.dragging = false;
+        self.multi = false;
+        self.consumed = false;
+        self.press_action = None;
+    }
+
+    fn active(&self) -> bool {
+        !self.touches.is_empty()
+    }
+
+    fn centroid(&self) -> Vec2 {
+        let n = self.touches.len().max(1) as f32;
+        self.touches.iter().map(|t| t.pos).fold(Vec2::ZERO, |a, p| a + p) / n
+    }
+
+    /// Mean distance of the fingers from their centroid.
+    fn spread(&self) -> f32 {
+        let c = self.centroid();
+        let n = self.touches.len().max(1) as f32;
+        self.touches.iter().map(|t| (t.pos - c).length()).sum::<f32>() / n
+    }
+
+    /// Angle of the line through the first two fingers (for the twist orbit).
+    fn angle(&self) -> f32 {
+        if self.touches.len() < 2 {
+            return 0.0;
+        }
+        let a = self.touches[0].pos;
+        let b = self.touches[1].pos;
+        (b.y - a.y).atan2(b.x - a.x)
+    }
+}
+
+/// Hit test a control rect. In touch mode every control is padded outwards by
+/// a few logical pixels so a finger does not have to land dead centre.
+fn hit_test(r: &[f32; 4], lx: f32, ly: f32, touch: bool) -> bool {
+    let pad = if touch { 7.0 } else { 0.0 };
+    lx >= r[0] - pad && lx <= r[0] + r[2] + pad && ly >= r[1] - pad && ly <= r[1] + r[3] + pad
+}
+
+/// One colour system for the desktop UI. A single warm accent marks the
+/// primary action and the current result; everything else is a neutral ink on
+/// a charcoal surface (no secondary hue).
+const ACCENT: [f32; 3] = [0.957, 0.706, 0.372]; // warm amber (sRGB)
+const INK: [f32; 4] = [0.945, 0.940, 0.925, 1.0];
+const INK_SOFT: [f32; 4] = [0.760, 0.755, 0.735, 1.0];
+const INK_MUTED: [f32; 4] = [0.575, 0.570, 0.550, 1.0];
+const SURFACE: [f32; 3] = [0.118, 0.115, 0.112];
+
+fn accent_a(a: f32) -> [f32; 4] {
+    [ACCENT[0], ACCENT[1], ACCENT[2], a]
+}
+
 struct UiSnapshot {
     time: f32,
     phase: Phase,
@@ -582,6 +793,14 @@ struct UiSnapshot {
     hover_t: f32,
     press_t: f32,
     pop_scale: f32,
+    // derived palette for the stepper helpers
+    ink: [f32; 4],
+    accent: [f32; 3],
+    // round state
+    remaining: usize,
+    round_total: usize,
+    round_complete: bool,
+    touch_mode: bool,
 }
 
 struct App {
@@ -620,6 +839,21 @@ struct App {
 
     shift_held: bool,
     reduced_motion: bool,
+    // touch input (see TouchState): active fingers, gestures, tap model
+    touch: TouchState,
+    // true once a finger switched the controls to touch-sized hit areas
+    touch_mode: bool,
+    // Windows/Linux touchscreens also synthesise mouse events from a finger;
+    // a mouse release that was preceded by a touch-owned press is swallowed
+    // instead of counting as a board click, and cursor moves right after a
+    // touch are ignored so hover does not flicker.
+    swallow_mouse_release: bool,
+    last_touch_time: f32,
+    // numbers already drawn in the current round (index into tiles)
+    drawn: Vec<bool>,
+    // when the last number of a round was drawn; the round restarts after a
+    // short beat so the board has time to show the full result
+    round_done_at: Option<f32>,
     edit_field: Option<EditField>,
     edit_buffer: String,
     edit_fresh: bool,
@@ -677,6 +911,12 @@ impl App {
             instances_scratch: Vec::new(),
             shift_held: false,
             reduced_motion,
+            touch: TouchState::new(),
+            touch_mode: false,
+            swallow_mouse_release: false,
+            last_touch_time: -10.0,
+            drawn: Vec::new(),
+            round_done_at: None,
             edit_field: None,
             edit_buffer: String::new(),
             edit_fresh: false,
@@ -718,11 +958,11 @@ impl App {
         let mut rng = rand::thread_rng();
         // A small palette of cool slate blues so the board does not look flat.
         let palette = [
-            rgb(0x23324f),
-            rgb(0x283a5e),
-            rgb(0x21304a),
-            rgb(0x2b3658),
-            rgb(0x22364f),
+            rgb(0x45464c),
+            rgb(0x4b4c52),
+            rgb(0x414248),
+            rgb(0x505157),
+            rgb(0x46474d),
         ];
         let now = self.time;
         let reduced = self.reduced_motion;
@@ -762,6 +1002,8 @@ impl App {
                     vel: 0.0,
                     glow: 0.0,
                     flash: 0.0,
+                    drawn: 0.0,
+                    drawn_vel: 0.0,
                     intro_delay: if reduced {
                         f32::NEG_INFINITY
                     } else {
@@ -774,7 +1016,28 @@ impl App {
                 }
             })
             .collect();
+        self.drawn = vec![false; count];
+        self.round_done_at = None;
         self.camera.set_board(cols, rows);
+        self.scene_dirty = true;
+    }
+
+    /// Number of numbers still available in the current round.
+    fn remaining(&self) -> usize {
+        self.drawn.iter().filter(|d| !**d).count()
+    }
+
+    /// Start a fresh round: every number is available again and the pinched,
+    /// dimmed blocks spring back up. History is kept (it is a log), the
+    /// current selection is cleared by the caller as needed.
+    fn new_round(&mut self) {
+        if self.drawn.iter().all(|d| !*d) && self.round_done_at.is_none() {
+            return;
+        }
+        for d in self.drawn.iter_mut() {
+            *d = false;
+        }
+        self.round_done_at = None;
         self.scene_dirty = true;
     }
 
@@ -866,17 +1129,37 @@ impl App {
             return;
         }
         let count = self.range.count();
+        // A round never draws the same number twice. When every number has
+        // been drawn, the round restarts first so there is always a free tile.
+        if self.remaining() == 0 {
+            self.round_done_at = None;
+            self.new_round();
+        }
         let mut rng = rand::thread_rng();
-        let mut target = rng.gen_range(0..count);
+        let mut pool: Vec<usize> = (0..count).filter(|&i| !self.drawn[i]).collect();
+        if pool.is_empty() {
+            pool = (0..count).collect();
+        }
         // avoid an immediate repeat of the previous result when possible
         if let Some(&last) = self.history.first() {
-            if self.range.contains(last) && last - self.range.min == target {
-                target = (target + rng.gen_range(1..count)) % count;
+            if self.range.contains(last) {
+                let prev = last - self.range.min;
+                if pool.len() > 1 && pool.contains(&prev) {
+                    pool.retain(|&i| i != prev);
+                }
             }
         }
-        let mut current = rng.gen_range(0..count);
+        let target = pool[rng.gen_range(0..pool.len())];
+        // rolling candidates stay inside the pool too (never tease a number
+        // that cannot win)
+        let mut current = pool[rng.gen_range(0..pool.len())];
         if current == target {
-            current = (current + 1) % count;
+            let others: Vec<usize> = pool.iter().copied().filter(|&i| i != target).collect();
+            current = if others.is_empty() {
+                (target + 1) % count
+            } else {
+                others[rng.gen_range(0..others.len())]
+            };
         }
 
         self.selected = None; // the previous winner cools down and sinks back
@@ -903,13 +1186,19 @@ impl App {
         self.ui_hits
             .iter()
             .rev()
-            .find(|(_, r)| lx >= r[0] && lx <= r[0] + r[2] && ly >= r[1] && ly <= r[1] + r[3])
+            .find(|(_, r)| hit_test(r, lx, ly, self.touch_mode))
             .map(|(a, _)| *a)
     }
 
     fn activate(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
         match action {
             UiAction::Draw => self.request_draw(),
+            UiAction::NewRound => {
+                self.phase = Phase::Idle;
+                self.selected = None;
+                self.history.clear();
+                self.new_round();
+            }
             UiAction::ResetCamera => self.camera.reset(),
             UiAction::Quit => event_loop.exit(),
             UiAction::MinDec | UiAction::MinInc | UiAction::MaxDec | UiAction::MaxInc => {
@@ -922,6 +1211,216 @@ impl App {
                 self.set_range(min, max);
             }
         }
+    }
+
+    fn touch_logical(&self, p: Vec2) -> Vec2 {
+        let sf = self.scale_factor.max(0.5);
+        p / sf
+    }
+
+    /// Touch down: a finger replaces the mouse. The first finger down on a
+    /// control presses it, on the board starts a (possibly tap) orbit; a
+    /// second finger turns the gesture into pinch / pan / twist.
+    fn touch_started(&mut self, id: u64, pos: Vec2) {
+        self.touch_mode = true;
+        self.swallow_mouse_release = false;
+        self.last_touch_time = self.time;
+        if self.touch.touches.len() >= MAX_TOUCHES {
+            return;
+        }
+        self.touch.touches.push(TouchPoint { id, pos });
+        let count = self.touch.touches.len();
+        if count == 1 {
+            if self.camera.dragging || self.camera.panning {
+                self.camera.dragging = false;
+                self.camera.panning = false;
+            }
+            self.pressed_action = None;
+            self.touch.primary = Some(id);
+            self.touch.start = pos;
+            self.touch.dragging = false;
+            self.touch.multi = false;
+            self.touch.consumed = false;
+            self.cursor_pos = pos;
+            let (lx, ly) = self.cursor_logical();
+            let action = self.action_at(lx, ly);
+            if self.edit_field.is_some() {
+                let keep_editing = matches!(
+                    (self.edit_field, action),
+                    (Some(EditField::Min), Some(UiAction::FocusMin))
+                        | (Some(EditField::Max), Some(UiAction::FocusMax))
+                );
+                if !keep_editing {
+                    self.commit_edit();
+                    if action.is_none() {
+                        self.touch.consumed = true;
+                        return;
+                    }
+                }
+            }
+            match action {
+                Some(a) => {
+                    // A button lights up while the finger rests on it and
+                    // commits on lift (steppers also auto-repeat while held).
+                    self.pressed_action = Some(a);
+                    self.touch.press_action = Some(a);
+                    self.touch.consumed = true;
+                    if a.is_stepper() {
+                        self.apply_step(a);
+                        self.repeat_at = self.time + 0.4;
+                    }
+                }
+                None => {
+                    self.pressed_action = None;
+                    self.camera.begin_drag(self.touch_logical(pos), self.time);
+                    // While a roll is running, touching the board grabs it
+                    // right away (same as a mouse press).
+                    if self.is_rolling() {
+                        self.touch.consumed = true;
+                        self.request_draw();
+                    }
+                }
+            }
+        } else {
+            // second (or later) finger: cancel any board tap, release a UI
+            // press (it does not count while multi-touching), and start the
+            // two-finger gesture from the current camera pose.
+            self.touch.multi = true;
+            self.touch.press_action = None;
+            self.pressed_action = None;
+            self.touch.consumed = true;
+            self.camera.dragging = false;
+            self.camera.panning = true;
+            let centroid = self.touch.centroid();
+            self.touch.gesture_origin = Some(TouchGestureOrigin {
+                centroid,
+                spread: self.touch.spread().max(1.0),
+                angle: self.touch.angle(),
+                yaw: self.camera.yaw,
+                pitch: self.camera.pitch,
+                zoom: self.camera.zoom_goal,
+                pan: self.camera.pan,
+            });
+        }
+    }
+
+    fn touch_moved(&mut self, id: u64, pos: Vec2) {
+        self.last_touch_time = self.time;
+        if let Some(t) = self.touch.touches.iter_mut().find(|t| t.id == id) {
+            t.pos = pos;
+        } else {
+            return;
+        }
+        let count = self.touch.touches.len();
+        if count >= 2 {
+            let Some(o) = self.touch.gesture_origin else {
+                return;
+            };
+            let centroid = self.touch.centroid();
+            let spread = self.touch.spread();
+            let angle = self.touch.angle();
+            let wpp = self.pan_world_per_px();
+            self.camera.gesture_to(&o, centroid, spread, angle, wpp);
+            self.touch.last_event = self.time;
+            return;
+        }
+        if self.touch.primary != Some(id) {
+            return;
+        }
+        let (lx, ly) = self.cursor_logical();
+        if let Some(action) = self.touch.press_action {
+            // finger slid off the control: cancel like a mouse leaving a button
+            if self.action_at(lx, ly) != Some(action) {
+                self.touch.press_action = None;
+                self.pressed_action = None;
+            }
+            self.cursor_pos = pos;
+            self.touch.last_event = self.time;
+            return;
+        }
+        let anchor = self.touch_logical(self.touch.start);
+        let p = self.touch_logical(pos);
+        if !self.touch.dragging {
+            if (p - anchor).length() >= TOUCH_SLOP {
+                self.touch.dragging = true;
+                self.camera.begin_drag(anchor, self.time);
+                self.camera.drag_from_anchor(anchor, p, self.time);
+            }
+        } else {
+            self.camera.drag_from_anchor(anchor, p, self.time);
+        }
+        self.cursor_pos = pos;
+        self.touch.last_event = self.time;
+    }
+
+    fn touch_ended(&mut self, id: u64, event_loop: &ActiveEventLoop) {
+        self.last_touch_time = self.time;
+        let Some(idx) = self.touch.touches.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let was_primary = self.touch.primary == Some(id);
+        let had_multi = self.touch.multi;
+        let dragging = self.touch.dragging;
+        let consumed = self.touch.consumed;
+        let press_action = self.touch.press_action;
+        self.touch.touches.remove(idx);
+
+        if self.touch.touches.is_empty() {
+            // last finger lifted
+            if press_action.is_some() {
+                // UI activation happens on lift, over the same control
+                let a = press_action.unwrap();
+                self.pressed_action = None;
+                if !a.is_stepper() {
+                    let p = self.touch_logical(self.cursor_pos);
+                    if self.action_at(p.x, p.y) == Some(a) {
+                        self.activate(a, event_loop);
+                    }
+                }
+            } else if self.touch.gesture_origin.is_some() || had_multi {
+                self.camera.panning = false;
+            } else if dragging {
+                self.camera.end_drag(self.time, self.reduced_motion);
+            } else if !consumed {
+                // tap on the board: start / grab a draw
+                self.request_draw();
+            }
+            self.camera.panning = false;
+            self.touch.clear();
+            return;
+        }
+
+        if press_action.is_some() {
+            self.touch.press_action = None;
+            self.pressed_action = None;
+        }
+        self.touch.gesture_origin = None;
+        self.camera.panning = false;
+        if was_primary {
+            // the primary finger lifted from a multi-touch gesture: re-anchor
+            // on the remaining finger so a one-finger drag does not jump
+            let rest = self.touch.touches[0];
+            self.touch.primary = Some(rest.id);
+            self.touch.start = rest.pos;
+            self.touch.dragging = false;
+            self.touch.consumed = true;
+            self.touch.multi = false;
+            self.camera.begin_drag(self.touch_logical(rest.pos), self.time);
+        }
+        self.touch.last_event = self.time;
+    }
+
+    fn touch_cancelled(&mut self) {
+        self.last_touch_time = self.time;
+        // a lost touch (palm rejection, focus change) ends the gesture calmly
+        if self.touch.dragging {
+            self.camera.dragging = false;
+            self.camera.yaw_vel = 0.0;
+            self.camera.pitch_vel = 0.0;
+        }
+        self.camera.panning = false;
+        self.pressed_action = None;
+        self.touch.clear();
     }
 
     fn update(&mut self, dt: f32) {
@@ -956,12 +1455,12 @@ impl App {
                 let n = self.tiles.len();
                 let mut next = rng.gen_range(0..n);
                 for _ in 0..8 {
-                    if next != *current && next != *target {
+                    if next != *current && next != *target && !self.drawn[next] {
                         break;
                     }
                     next = rng.gen_range(0..n);
                 }
-                if next == *current {
+                if next == *current || self.drawn[next] {
                     next = (next + 1) % n;
                 }
                 let old = *current;
@@ -988,6 +1487,13 @@ impl App {
             self.history.insert(0, self.range.value(target));
             self.history.truncate(8);
             self.status_time = now;
+            if target < self.drawn.len() {
+                self.drawn[target] = true;
+            }
+            if self.remaining() == 0 {
+                self.round_done_at = Some(now);
+            }
+            self.scene_dirty = true;
             // kick the result pop: a spring carries it up and settles it back
             if !self.reduced_motion {
                 self.pop_scale = 1.0;
@@ -1036,6 +1542,28 @@ impl App {
             let is_selected = self.selected == Some(i);
             let is_roll = roll_focus == Some(i);
             let is_focus = is_selected || is_roll;
+            let is_drawn = self.drawn.get(i).copied().unwrap_or(false);
+            // already-drawn numbers: spring the pinch down while keeping lift
+            // separate (a winner stays tall and gold until the next draw)
+            let drawn_target = if is_drawn { 1.0 } else { 0.0 };
+            if (tile.drawn - drawn_target).abs() > 0.0006 || tile.drawn_vel.abs() > 0.002 {
+                any_active = true;
+                let (k, c) = if drawn_target > tile.drawn {
+                    (170.0, 20.0) // pinch in with a soft landing
+                } else {
+                    (230.0, 17.0) // fresh round: spring back up, slightly bouncy
+                };
+                for _ in 0..steps {
+                    let acc = -k * (tile.drawn - drawn_target) - c * tile.drawn_vel;
+                    tile.drawn_vel += acc * h;
+                    tile.drawn += tile.drawn_vel * h;
+                }
+                if (tile.drawn - drawn_target).abs() < 0.0008 && tile.drawn_vel.abs() < 0.004 {
+                    tile.drawn = drawn_target;
+                    tile.drawn_vel = 0.0;
+                }
+                tile.drawn = tile.drawn.clamp(0.0, 1.4);
+            }
             if now < tile.intro_delay {
                 if tile.extra != INTRO_EXTRA || tile.vel != 0.0 {
                     tile.extra = INTRO_EXTRA;
@@ -1127,9 +1655,22 @@ impl App {
         self.halo_amt += (target_amt - self.halo_amt) * (1.0 - (-dt * 8.0).exp());
         self.halo_mix += (target_mix - self.halo_mix) * (1.0 - (-dt * 6.0).exp());
 
+        // A completed round restarts on its own after a short beat so the
+        // result stays readable before the board resets for the next round.
+        if let Some(done) = self.round_done_at {
+            if now >= done + 1.6 {
+                self.round_done_at = None;
+                self.new_round();
+            }
+        }
+
         // ---- pointer feedback, stepper auto-repeat, result pop spring
         let (lx, ly) = self.cursor_logical();
-        let hovered = self.action_at(lx, ly);
+        let hovered = if self.touch.active() || now - self.last_touch_time < 0.25 {
+            None
+        } else {
+            self.action_at(lx, ly)
+        };
         self.hovered = hovered;
         let htarget = if hovered.is_some() { 1.0 } else { 0.0 };
         self.hover_t += (htarget - self.hover_t) * (1.0 - (-dt * 20.0).exp());
@@ -1231,7 +1772,7 @@ impl App {
         let mut instances = std::mem::take(&mut self.instances_scratch);
         instances.clear();
         instances.reserve(count + 1);
-        let board = rgb(0x0f1628);
+        let board = rgb(0x1b1b1e);
         instances.push(SceneInstance {
             pos_h: [0.0, -BOARD_HEIGHT, 0.0, BOARD_HEIGHT],
             dims: [bw, bd, 0.0, 0.0],
@@ -1243,9 +1784,16 @@ impl App {
             let c = tile_center(i, cols, rows, count);
             let value = self.range.value(i);
             let digits = digit_count(value) as f32;
+            // the current highlight keeps its full size and brightness even
+            // though it is already marked drawn; it sinks once released
+            let drawn = if is_drawn_tile(&self.drawn, self.selected, self.phase, i) {
+                tile.drawn.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             instances.push(SceneInstance {
                 pos_h: [c.x, 0.0, c.y, TILE_HEIGHT],
-                dims: [TILE_SIZE, TILE_SIZE, tile.extra, 0.0],
+                dims: [TILE_SIZE, TILE_SIZE, tile.extra, drawn],
                 num: [value as f32, digits, 0.0, 0.0],
                 color: [tile.color[0], tile.color[1], tile.color[2], 0.0],
                 extra: [tile.flash, 1.0, tile.phase, tile.glow],
@@ -1354,6 +1902,12 @@ impl App {
             hover_t: self.hover_t,
             press_t: self.press_t,
             pop_scale: self.pop_scale,
+            ink: INK,
+            accent: ACCENT,
+            remaining: self.remaining(),
+            round_total: self.range.count(),
+            round_complete: self.round_done_at.is_some(),
+            touch_mode: self.touch_mode,
         };
         let mut frame = self.build_frame(w, h, dt);
 
@@ -1444,7 +1998,7 @@ fn draw_stepper(
     inc_enabled: bool,
 ) {
     let cy = y + CTRL_H * 0.5;
-    let white = [0.96, 0.97, 1.0, 1.0];
+    let white = ui.ink;
 
     let draw_step = |text: &mut TextSystem, bx: f32, hover: f32, press: f32, enabled: bool, plus: bool| {
         let lift = if enabled { hover * 0.6 + press } else { 0.0 };
@@ -1456,7 +2010,7 @@ fn draw_stepper(
             (STEP_W - inset * 2.0) * s,
             (CTRL_H - inset * 2.0) * s,
             8.0 * s,
-            [1.0, 1.0, 1.0, (0.07 + 0.08 * lift) * a],
+            [1.0, 1.0, 1.0, (0.055 + 0.09 * lift) * a],
         );
         text.rounded_outline(
             bx * s,
@@ -1465,10 +2019,15 @@ fn draw_stepper(
             CTRL_H * s,
             8.0 * s,
             1.2 * s,
-            [0.72, 0.82, 1.0, (0.24 + 0.30 * lift) * a],
+            [
+                if lift > 0.01 { ui.accent[0] } else { 1.0 },
+                if lift > 0.01 { ui.accent[1] } else { 1.0 },
+                if lift > 0.01 { ui.accent[2] } else { 1.0 },
+                (0.20 + 0.45 * lift) * a,
+            ],
         );
         let cxm = bx + STEP_W * 0.5;
-        let col = [0.90, 0.94, 1.0, 0.95 * a];
+        let col = [ui.ink[0], ui.ink[1], ui.ink[2], 0.92 * a];
         text.rounded_rect((cxm - 5.0) * s, (cy - 1.0) * s, 10.0 * s, 2.0 * s, 1.0 * s, col);
         if plus {
             text.rounded_rect((cxm - 1.0) * s, (cy - 5.0) * s, 2.0 * s, 10.0 * s, 1.0 * s, col);
@@ -1488,7 +2047,7 @@ fn draw_stepper(
     let focused = ui.edit_field == Some(field);
     let vh = if ui.hovered == Some(focus) { ui.hover_t } else { 0.0 };
     let vp = if ui.pressed == Some(focus) { ui.press_t } else { 0.0 };
-    text.rounded_rect(vx * s, y * s, STEP_VAL_W * s, CTRL_H * s, 8.0 * s, [0.02, 0.03, 0.07, 0.62]);
+    text.rounded_rect(vx * s, y * s, STEP_VAL_W * s, CTRL_H * s, 8.0 * s, [0.02, 0.02, 0.025, 0.70]);
     if focused {
         text.rounded_outline(
             vx * s,
@@ -1497,9 +2056,10 @@ fn draw_stepper(
             CTRL_H * s,
             8.0 * s,
             1.6 * s,
-            [0.62, 0.78, 1.0, 0.95],
+            [ui.accent[0], ui.accent[1], ui.accent[2], 0.95],
         );
     } else {
+        let mix = 0.18 + 0.40 * vh + 0.20 * vp;
         text.rounded_outline(
             vx * s,
             y * s,
@@ -1507,7 +2067,12 @@ fn draw_stepper(
             CTRL_H * s,
             8.0 * s,
             1.2 * s,
-            [0.72, 0.82, 1.0, 0.20 + 0.35 * vh + 0.20 * vp],
+            [
+                1.0 + (ui.accent[0] - 1.0) * mix,
+                1.0 + (ui.accent[1] - 1.0) * mix,
+                1.0 + (ui.accent[2] - 1.0) * mix,
+                0.20 + 0.35 * vh + 0.20 * vp,
+            ],
         );
     }
     hits.push((focus, [vx, y, STEP_VAL_W, CTRL_H]));
@@ -1536,7 +2101,7 @@ fn draw_stepper(
                 caret_w * s,
                 16.0 * s,
                 0.75 * s,
-                [0.70, 0.84, 1.0, 1.0],
+                [ui.accent[0], ui.accent[1], ui.accent[2], 1.0],
             );
         }
     } else {
@@ -1570,6 +2135,9 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     let lw = w / s;
     let lh = h / s;
     let cjk = text.has_cjk();
+    // touch screens get roomier controls and bigger type
+    let touch = ui.touch_mode;
+    let zoom = if touch { 1.18 } else { 1.0 };
     let margin = if lw < 1100.0 { 28.0 } else { 44.0 };
     let mut hits: Vec<(UiAction, [f32; 4])> = Vec::with_capacity(28);
 
@@ -1584,32 +2152,20 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     };
     let rolling = rolling_num.is_some();
 
-    // Every secondary tone is tinted from the blue surface hue rather than
-    // neutral gray, and stays above 4.5:1 on the dark panels.
-    let white = [0.96, 0.97, 1.0, 1.0];
-    let soft = [0.70, 0.77, 0.90, 1.0];
-    let muted = [0.56, 0.63, 0.78, 1.0];
-    let cyan = [0.45, 0.84, 1.0, 1.0];
-    let cyan_bright = [0.60, 0.90, 1.0, 1.0];
-    let gold = [1.0, 0.74, 0.32, 1.0];
-    let gold_bright = [1.0, 0.84, 0.48, 1.0];
-    let idle_accent = [0.55, 0.68, 0.95, 1.0];
-    let accent = if rolling {
-        cyan
-    } else if settled_num.is_some() {
-        gold
-    } else {
-        idle_accent
-    };
+    // One accent, one ink. No secondary hue anywhere in the interface.
+    let white = INK;
+    let soft = INK_SOFT;
+    let muted = INK_MUTED;
+    let accent = accent_a(1.0);
+    let accent_bright = [ACCENT[0] * 1.04, ACCENT[1] * 1.06, ACCENT[2] * 1.08, 1.0];
 
     // ---------------------------------------------------------------- title
-    // Size-specific tracking: the 46px title tightens slightly (-0.022em).
     let title = if cjk { "幸运抽号" } else { "Lucky Draw" };
     text.text_shadowed(
         title,
         margin * s,
         (margin - 6.0) * s,
-        46.0 * s,
+        (46.0 * zoom) * s,
         FontStyle::Bold,
         white,
         Align::Left,
@@ -1632,8 +2188,8 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     text.text(
         &subtitle,
         margin * s,
-        (margin + 54.0) * s,
-        15.0 * s,
+        (margin + 54.0 * zoom) * s,
+        (15.0 * zoom) * s,
         FontStyle::Regular,
         soft,
         Align::Left,
@@ -1653,7 +2209,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         (card_h + blur * 2.0) * s,
         (26.0 + blur * 0.4) * s,
         blur * s,
-        [0.0, 0.0, 0.0, 0.42],
+        [0.0, 0.0, 0.0, 0.50],
     );
     text.rounded_rect(
         cx * s,
@@ -1661,7 +2217,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         card_w * s,
         card_h * s,
         26.0 * s,
-        [0.055, 0.080, 0.150, 0.84],
+        [SURFACE[0], SURFACE[1], SURFACE[2], 0.92],
     );
     if rolling || settled_num.is_some() {
         text.rounded_rect(
@@ -1670,7 +2226,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             card_w * s,
             card_h * s,
             26.0 * s,
-            [accent[0], accent[1], accent[2], 0.045],
+            accent_a(0.05),
         );
     }
     text.rounded_outline(
@@ -1680,17 +2236,17 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         card_h * s,
         26.0 * s,
         1.5 * s,
-        [accent[0], accent[1], accent[2], 0.36],
+        if rolling || settled_num.is_some() { accent_a(0.50) } else { [1.0, 1.0, 1.0, 0.10] },
     );
 
-    // status dot (cyan while rolling, gold when settled) + label pair
+    // status dot + label pair
     text.rounded_rect(
         (cx + 24.0) * s,
         (cy + 26.0) * s,
         8.0 * s,
         8.0 * s,
         4.0 * s,
-        accent,
+        if rolling || settled_num.is_some() { accent } else { muted },
     );
     let card_label = if cjk { "本次抽中" } else { "CURRENT PICK" };
     text_at(
@@ -1725,22 +2281,17 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         _ => 74.0,
     };
     let (big_text, big_color, big_px) = if let Some(n) = rolling_num {
-        let pulse = 0.86 + 0.14 * (ui.time * 22.0).sin();
+        // the rolling number is a bright warm ink, not a hue change
+        let pulse = 0.88 + 0.12 * (ui.time * 22.0).sin();
         (
             n.to_string(),
-            [
-                cyan_bright[0] * pulse,
-                cyan_bright[1] * pulse,
-                cyan_bright[2] * pulse,
-                1.0,
-            ],
+            [0.98 * pulse, 0.93 * pulse, 0.84 * pulse, 1.0],
             base_px,
         )
     } else if let Some(n) = settled_num {
-        // spring-driven pop: rises past 1.0 and settles back with a soft bounce
-        (n.to_string(), gold_bright, base_px * ui.pop_scale)
+        (n.to_string(), accent_bright, base_px * ui.pop_scale)
     } else {
-        ("?".to_string(), [0.46, 0.54, 0.72, 0.95], 84.0)
+        ("?".to_string(), [0.42, 0.41, 0.40, 0.95], 84.0)
     };
     let big_top = text.centered_top(&big_text, big_px * s, FontStyle::Bold, center_y * s);
     text.text_tracked(
@@ -1780,7 +2331,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             } else {
                 "Drawing...".to_string()
             },
-            [0.74, 0.92, 1.0, 1.0],
+            [0.98, 0.93, 0.84, 1.0],
         )
     } else if let Some(n) = settled_num {
         (
@@ -1789,7 +2340,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             } else {
                 format!("Lucky number {} selected!", n)
             },
-            [1.0, 0.89, 0.68, 1.0],
+            accent_bright,
         )
     } else {
         (
@@ -1798,7 +2349,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             } else {
                 "Ready? Click Start below".to_string()
             },
-            [0.70, 0.77, 0.90, 1.0],
+            soft,
         )
     };
     text_at(
@@ -1815,7 +2366,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
 
     // ---------------------------------------------------------- range editor
     let bar_x = margin;
-    let bar_y = margin + 90.0;
+    let bar_y = margin + 90.0 * zoom;
     let bar_cy = bar_y + CTRL_H * 0.5;
     let r_label = if cjk { "抽取范围" } else { "RANGE" };
     let r_label_px = 12.0;
@@ -1827,7 +2378,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         bar_cy,
         r_label_px,
         FontStyle::Bold,
-        [0.60, 0.68, 0.84, 1.0],
+        muted,
         Align::Left,
         0.05,
         s,
@@ -1884,8 +2435,34 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     );
     x += STEPPER_W;
 
+    // round status: how many numbers are still in the pool
+    let round_label = if ui.round_complete {
+        if cjk {
+            "本轮已抽完，即将开始新一轮".to_string()
+        } else {
+            "Round complete - starting a new round".to_string()
+        }
+    } else if cjk {
+        format!("本轮剩余 {} / {}", ui.remaining, ui.round_total)
+    } else {
+        format!("{} of {} left this round", ui.remaining, ui.round_total)
+    };
+    x += 16.0;
+    text_at(
+        text,
+        &round_label,
+        x,
+        bar_cy,
+        12.5,
+        FontStyle::Bold,
+        if ui.round_complete { accent_a(1.0) } else { soft },
+        Align::Left,
+        s,
+    );
+    x += text.measure(&round_label, 12.5 * s, FontStyle::Bold) / s;
+
     // presets: inline after the steppers when there is room, else wrap onto
-    // as many rows as needed (11 presets do not fit on one row)
+    // as many rows as needed
     let chip_px = 12.0;
     let chip_h = 26.0;
     let chip_gap = 6.0;
@@ -1917,18 +2494,18 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         let lift = hov * 0.6 + prs;
         let (fill, line, col) = if active {
             (
-                [0.55, 0.68, 0.95, 0.22 + 0.08 * lift],
-                [0.62, 0.76, 1.0, 0.80],
-                [0.95, 0.97, 1.0, 1.0],
+                accent_a(0.20 + 0.10 * lift),
+                accent_a(0.85),
+                [0.98, 0.96, 0.92, 1.0],
             )
         } else {
             (
-                [1.0, 1.0, 1.0, 0.055 + 0.06 * lift],
-                [0.72, 0.82, 1.0, 0.22 + 0.30 * lift],
+                [1.0, 1.0, 1.0, 0.045 + 0.06 * lift],
+                [1.0, 1.0, 1.0, 0.14 + 0.28 * lift],
                 [
-                    0.82 + 0.10 * lift,
-                    0.87 + 0.08 * lift,
-                    0.96 + 0.03 * lift,
+                    0.78 + 0.14 * lift,
+                    0.77 + 0.14 * lift,
+                    0.75 + 0.14 * lift,
                     1.0,
                 ],
             )
@@ -1970,15 +2547,20 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     // ------------------------------------------------------- action buttons
     let key_label = if cjk { "空格" } else { "SPACE" };
     let main_ready = if cjk { "开始抽取" } else { "START DRAW" };
+    let main_again = if cjk { "再抽一次" } else { "DRAW AGAIN" };
+    let main_label = if ui.selected_value.is_some() && !ui.round_complete {
+        main_again
+    } else {
+        main_ready
+    };
     let roll_main = if cjk { "正在抽取" } else { "DRAWING" };
     let roll_dots = 1 + ((ui.time - ui.status_time) * 3.0).clamp(0.0, 9.0).floor() as usize % 3;
     let main_rolling = format!("{}{}", roll_main, ".".repeat(roll_dots));
-    // width is measured with a fixed three-dot placeholder so the button never
-    // jitters as the animated dot count changes
     let main_rolling_w = format!("{}...", roll_main);
     let sub_commit = if cjk { "点击立即揭晓" } else { "click to reveal" };
     let reset_label = if cjk { "复位视角" } else { "Reset view" };
     let quit_label = if cjk { "退出" } else { "Quit" };
+    let new_round_label = if cjk { "新一轮" } else { "New round" };
 
     let key_px = 12.5;
     let main_px = 15.0;
@@ -1986,25 +2568,30 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     let sec_px = 13.5;
     let key_w = text.measure_tracked(key_label, key_px * s, FontStyle::Bold, 0.06) / s + 24.0;
     let w_main_ready = text.measure(main_ready, main_px * s, FontStyle::Bold) / s;
+    let w_main_again = text.measure(main_again, main_px * s, FontStyle::Bold) / s;
+    let w_main_show = w_main_ready.max(w_main_again);
     let w_main_roll = text.measure(&main_rolling_w, main_px * s, FontStyle::Bold) / s;
     let w_sub_commit = text.measure(sub_commit, sub_px * s, FontStyle::Regular) / s;
 
     let btn_h = 46.0;
     let draw_w = if rolling {
         18.0 + 9.0 + 10.0 + w_main_roll + 10.0 + w_sub_commit + 20.0
+    } else if ui.round_complete {
+        w_main_ready + 44.0
     } else {
-        10.0 + key_w + 12.0 + w_main_ready + 22.0
+        10.0 + key_w + 12.0 + w_main_show + 22.0
     };
     let sec_h = 36.0;
     let reset_w = text.measure(reset_label, sec_px * s, FontStyle::Bold) / s + 30.0;
     let quit_w = text.measure(quit_label, sec_px * s, FontStyle::Bold) / s + 30.0;
+    let new_w = text.measure(new_round_label, sec_px * s, FontStyle::Bold) / s + 30.0;
     let gap_btn = 10.0;
-    let total_w = draw_w + gap_btn + reset_w + gap_btn + quit_w;
+    let total_w = draw_w + gap_btn + new_w + gap_btn + reset_w + gap_btn + quit_w;
     let btn_x0 = (lw - total_w) * 0.5;
     let btn_y = lh - margin - btn_h;
     let btn_cy = btn_y + btn_h * 0.5;
 
-    // primary draw / reveal button
+    // primary draw / reveal button: the accent is the only saturated surface
     let hov = if ui.hovered == Some(UiAction::Draw) { ui.hover_t } else { 0.0 };
     let prs = if ui.pressed == Some(UiAction::Draw) { ui.press_t } else { 0.0 };
     let lift = hov * 0.6 + prs;
@@ -2022,7 +2609,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         (btn_h + pblur * 2.0) * s,
         (btn_h * 0.5 + pblur * 0.4) * s,
         pblur * s,
-        [0.0, 0.0, 0.0, 0.38],
+        [0.0, 0.0, 0.0, 0.42],
     );
     text.rounded_rect(
         bx * s,
@@ -2031,31 +2618,15 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         bh * s,
         br * s,
         [
-            0.075 + 0.035 * lift,
-            0.105 + 0.040 * lift,
-            0.185 + 0.055 * lift,
-            0.92,
+            ACCENT[0] * (0.92 + 0.08 * lift),
+            ACCENT[1] * (0.90 + 0.10 * lift),
+            ACCENT[2] * (0.90 + 0.10 * lift),
+            0.98,
         ],
-    );
-    text.rounded_rect(
-        bx * s,
-        by * s,
-        bw * s,
-        bh * s,
-        br * s,
-        [accent[0], accent[1], accent[2], 0.10 + 0.06 * lift],
-    );
-    text.rounded_outline(
-        bx * s,
-        by * s,
-        bw * s,
-        bh * s,
-        br * s,
-        1.5 * s,
-        [accent[0], accent[1], accent[2], 0.66 + 0.22 * hov + 0.12 * prs],
     );
     hits.push((UiAction::Draw, [btn_x0, btn_y, draw_w, btn_h]));
 
+    let on_accent = [0.11, 0.085, 0.045, 1.0];
     if rolling {
         let dot_pulse = 0.55 + 0.45 * (ui.time * 9.0).sin().abs();
         text.rounded_rect(
@@ -2064,7 +2635,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             9.0 * s,
             9.0 * s,
             4.5 * s,
-            [accent[0], accent[1], accent[2], dot_pulse],
+            [on_accent[0], on_accent[1], on_accent[2], dot_pulse],
         );
         let main_x = btn_x0 + 18.0 + 9.0 + 10.0;
         text_at(
@@ -2074,7 +2645,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             btn_cy,
             main_px,
             FontStyle::Bold,
-            [0.86, 0.96, 1.0, 1.0],
+            on_accent,
             Align::Left,
             s,
         );
@@ -2085,8 +2656,22 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             btn_cy,
             sub_px,
             FontStyle::Regular,
-            [0.70 + 0.20 * hov, 0.79 + 0.16 * hov, 0.92 + 0.06 * hov, 1.0],
+            [on_accent[0] + 0.10 * (1.0 - hov), on_accent[1] + 0.10 * (1.0 - hov), on_accent[2] + 0.10 * (1.0 - hov), 1.0],
             Align::Left,
+            s,
+        );
+    } else if ui.round_complete {
+        // round complete: the primary action restarts the pool
+        let label = if cjk { "新一轮" } else { "NEW ROUND" };
+        text_at(
+            text,
+            label,
+            btn_x0 + draw_w * 0.5,
+            btn_cy,
+            main_px,
+            FontStyle::Bold,
+            on_accent,
+            Align::Center,
             s,
         );
     } else {
@@ -2099,7 +2684,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             key_w * s,
             key_h * s,
             8.0 * s,
-            [1.0, 1.0, 1.0, 0.09 + 0.04 * lift],
+            [on_accent[0], on_accent[1], on_accent[2], 0.16 + 0.10 * lift],
         );
         text.rounded_outline(
             key_x * s,
@@ -2108,7 +2693,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             key_h * s,
             8.0 * s,
             1.2 * s,
-            [0.72, 0.82, 1.0, 0.32 + 0.15 * lift],
+            [on_accent[0], on_accent[1], on_accent[2], 0.42 + 0.20 * lift],
         );
         text_at_tr(
             text,
@@ -2117,7 +2702,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             btn_cy,
             key_px,
             FontStyle::Bold,
-            [0.90, 0.94, 1.0, 1.0],
+            on_accent,
             Align::Center,
             0.06,
             s,
@@ -2125,50 +2710,52 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         let main_x = key_x + key_w + 12.0;
         text_at(
             text,
-            main_ready,
+            main_label,
             main_x,
             btn_cy,
             main_px,
             FontStyle::Bold,
-            [0.95, 0.97, 1.0, 1.0],
+            on_accent,
             Align::Left,
             s,
         );
     }
 
-    // secondary buttons: reset view + quit
+    // secondary buttons: new round + reset view + quit
     let draw_secondary = |text: &mut TextSystem,
                           hits: &mut Vec<(UiAction, [f32; 4])>,
                           action: UiAction,
                           label: &str,
-                          bx: f32,
+                          bx0: f32,
                           bw: f32,
-                          danger: bool| {
+                          danger: bool,
+                          enabled: bool| {
         let hov = if ui.hovered == Some(action) { ui.hover_t } else { 0.0 };
         let prs = if ui.pressed == Some(action) { ui.press_t } else { 0.0 };
-        let lift = hov * 0.6 + prs;
+        let lift = if enabled { hov * 0.6 + prs } else { 0.0 };
         let y = btn_y + (btn_h - sec_h) * 0.5;
         let inset = prs * 1.2;
+        let dim = if enabled { 1.0 } else { 0.38 };
         text.rounded_rect(
-            (bx + inset) * s,
+            (bx0 + inset) * s,
             (y + inset) * s,
             (bw - inset * 2.0) * s,
             (sec_h - inset * 2.0) * s,
             ((sec_h - inset * 2.0) * 0.5) * s,
             [
-                0.06 + 0.035 * lift,
-                0.085 + 0.040 * lift,
-                0.155 + 0.050 * lift,
-                0.86,
+                SURFACE[0] + 0.06 * lift,
+                SURFACE[1] + 0.06 * lift,
+                SURFACE[2] + 0.06 * lift,
+                0.88 * dim,
             ],
         );
         let line = if danger && hov > 0.01 {
-            [1.0, 0.60, 0.58, 0.30 + 0.35 * hov + 0.15 * prs]
+            [0.90, 0.42, 0.38, (0.35 + 0.35 * hov + 0.15 * prs) * dim]
         } else {
-            [0.72, 0.82, 1.0, 0.24 + 0.26 * lift]
+            [1.0, 1.0, 1.0, (0.16 + 0.28 * lift) * dim]
         };
         text.rounded_outline(
-            bx * s,
+            bx0 * s,
             y * s,
             bw * s,
             sec_h * s,
@@ -2177,25 +2764,38 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             line,
         );
         let col = if danger && hov > 0.01 {
-            [1.0, 0.84 + 0.06 * hov, 0.82 + 0.06 * hov, 1.0]
+            [0.98, 0.72, 0.70, dim]
         } else {
-            [0.86 + 0.08 * lift, 0.90 + 0.06 * lift, 0.98, 1.0]
+            [0.82 + 0.14 * lift, 0.81 + 0.14 * lift, 0.80 + 0.14 * lift, dim]
         };
         text_at(
             text,
             label,
-            bx + bw * 0.5,
-            btn_y + btn_h * 0.5,
+            bx0 + bw * 0.5,
+            btn_cy,
             sec_px,
             FontStyle::Bold,
             col,
             Align::Center,
             s,
         );
-        hits.push((action, [bx, y, bw, sec_h]));
+        if enabled {
+            hits.push((action, [bx0, y, bw, sec_h]));
+        }
     };
-    let reset_x = btn_x0 + draw_w + gap_btn;
+    let new_x = btn_x0 + draw_w + gap_btn;
+    let reset_x = new_x + new_w + gap_btn;
     let quit_x = reset_x + reset_w + gap_btn;
+    draw_secondary(
+        text,
+        &mut hits,
+        UiAction::NewRound,
+        new_round_label,
+        new_x,
+        new_w,
+        false,
+        !ui.round_complete && ui.remaining < ui.round_total,
+    );
     draw_secondary(
         text,
         &mut hits,
@@ -2204,6 +2804,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         reset_x,
         reset_w,
         false,
+        true,
     );
     draw_secondary(
         text,
@@ -2212,6 +2813,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         quit_label,
         quit_x,
         quit_w,
+        true,
         true,
     );
 
@@ -2227,7 +2829,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         btn_cy,
         hist_px,
         FontStyle::Bold,
-        [0.60, 0.68, 0.84, 1.0],
+        muted,
         Align::Left,
         0.05,
         s,
@@ -2243,7 +2845,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             btn_cy,
             13.0,
             FontStyle::Regular,
-            [0.58, 0.65, 0.80, 1.0],
+            muted,
             Align::Left,
             s,
         );
@@ -2260,12 +2862,12 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             let x = chips_x + k as f32 * (chip_w + gap);
             let y = btn_cy - ch * 0.5;
             let (fill, line, col) = if k == 0 {
-                ([1.0, 0.72, 0.30, 0.16], [1.0, 0.74, 0.32, 0.72], gold_bright)
+                (accent_a(0.18), accent_a(0.78), accent_bright)
             } else {
                 (
-                    [1.0, 1.0, 1.0, 0.055],
-                    [0.65, 0.75, 1.0, 0.20],
-                    [0.84, 0.90, 0.99, 0.96],
+                    [1.0, 1.0, 1.0, 0.05],
+                    [1.0, 1.0, 1.0, 0.14],
+                    [0.80, 0.79, 0.78, 0.96],
                 )
             };
             text.rounded_rect(x * s, y * s, cw * s, ch * s, (ch * 0.5) * s, fill);
@@ -2285,7 +2887,13 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     }
 
     // ---------------------------------------------------------- bottom hint
-    let hint = if cjk {
+    let hint = if touch {
+        if cjk {
+            "单指拖动旋转 · 双指缩放平移 · 点按抽取"
+        } else {
+            "Drag to orbit · Two fingers to pan/zoom · Tap to draw"
+        }
+    } else if cjk {
         "左键拖动旋转 · 右键拖动平移 · 滚轮缩放"
     } else {
         "Drag to orbit · Right-drag to pan · Scroll to zoom"
@@ -2297,7 +2905,7 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         btn_cy,
         12.0,
         FontStyle::Regular,
-        [0.60, 0.67, 0.83, 1.0],
+        muted,
         Align::Right,
         s,
     );
@@ -2345,6 +2953,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                self.touch_cancelled();
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size.width, size.height);
                 }
@@ -2410,6 +3019,24 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.shift_held = modifiers.state().shift_key();
             }
+            // A touchscreen often synthesises mouse events from its first
+            // finger. While a finger is down the touch state machine owns the
+            // interaction, so the synthetic mouse stream is ignored; the
+            // synthetic release that follows a touch is swallowed too, and
+            // cursor moves right after a touch are ignored so hover is calm.
+            WindowEvent::MouseInput { state, .. } if self.touch.active() => {
+                if state == ElementState::Pressed {
+                    self.swallow_mouse_release = true;
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                ..
+            } if self.swallow_mouse_release => {
+                self.swallow_mouse_release = false;
+            }
+            WindowEvent::CursorMoved { .. }
+                if self.touch.active() || self.time - self.last_touch_time < 0.25 => {}
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
@@ -2485,7 +3112,12 @@ impl ApplicationHandler for App {
             },
             WindowEvent::MouseInput {
                 state,
-                button: MouseButton::Right | MouseButton::Middle,
+                button: MouseButton::Right,
+                ..
+            }
+            | WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Middle,
                 ..
             } => {
                 let (lx, ly) = self.cursor_logical();
@@ -2516,6 +3148,18 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
                 self.camera.zoom_by(dy);
+            }
+            WindowEvent::Touch(touch) => {
+                // Pen and finger both arrive here (winit promotes pen to
+                // Touch); a mouse never does. All dragging, orbiting, panning,
+                // zooming and tapping is handled by the touch state machine.
+                let pos = Vec2::new(touch.location.x as f32, touch.location.y as f32);
+                match touch.phase {
+                    TouchPhase::Started => self.touch_started(touch.id, pos),
+                    TouchPhase::Moved => self.touch_moved(touch.id, pos),
+                    TouchPhase::Ended => self.touch_ended(touch.id, event_loop),
+                    TouchPhase::Cancelled => self.touch_cancelled(),
+                }
             }
             WindowEvent::RedrawRequested => self.redraw(),
             _ => {}
@@ -2920,5 +3564,118 @@ mod tests {
             "reduced-motion roll should finish within 1.5s"
         );
         assert!(app.selected.is_some());
+    }
+
+    #[test]
+    fn round_never_draws_a_number_twice_and_restarts_when_exhausted() {
+        let mut app = App::new();
+        app.reduced_motion = true;
+        app.set_range(1, 6);
+        app.time = 10.0;
+        app.rebuild_tiles();
+        // settle every roll quickly so all six numbers come up exactly once
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            app.request_draw();
+            for _ in 0..40 {
+                app.update(0.05);
+            }
+            let idx = app.selected.expect("a winner is selected");
+            assert!(!seen.contains(&idx), "number {} was drawn twice", app.range.value(idx));
+            seen.push(idx);
+        }
+        assert_eq!(app.remaining(), 0, "every number was drawn once");
+        assert!(app.round_done_at.is_some(), "a finished round waits for its beat");
+        // during the beat the last winner is still shown and nothing is redrawn
+        let last_winner = seen[5];
+        assert_eq!(app.selected, Some(last_winner));
+        assert!(app.tiles[last_winner].drawn > 0.6, "drawn blocks sink");
+        // after the beat the round resets on its own
+        for _ in 0..45 {
+            app.update(0.05);
+        }
+        assert!(app.round_done_at.is_none());
+        assert_eq!(app.remaining(), 6, "a new round starts with every number");
+        // a slight spring overshoot is allowed but stays bounded
+        assert!(app.tiles.iter().all(|t| t.drawn <= 1.4));
+
+        // starting a draw right after the last pick restarts the round first
+        for _ in 0..6 {
+            app.request_draw();
+            for _ in 0..40 {
+                app.update(0.05);
+            }
+        }
+        assert_eq!(app.remaining(), 0);
+        app.request_draw(); // grabs the roll again; pool was empty -> new round
+        assert!(matches!(app.phase, Phase::Rolling { .. }));
+        assert!(app.remaining() >= 5, "a new round was started for the next draw");
+    }
+
+    #[test]
+    fn drawn_helpers_keep_the_highlight_full_size() {
+        let drawn = vec![false, true, true];
+        // idle: an already-drawn block is dimmed, a fresh one is not
+        assert!(is_drawn_tile(&drawn, Some(0), Phase::Idle, 1));
+        assert!(!is_drawn_tile(&drawn, Some(0), Phase::Idle, 0));
+        // the settled winner itself stays full size
+        assert!(!is_drawn_tile(&drawn, Some(1), Phase::Idle, 1));
+        // a rolling candidate stays full size while it is being highlighted
+        let rolling = Phase::Rolling {
+            start: 0.0,
+            target: 2,
+            current: 2,
+            next_switch: 0.0,
+        };
+        assert!(!is_drawn_tile(&drawn, None, rolling, 2));
+        assert!(is_drawn_tile(&drawn, None, rolling, 1));
+    }
+
+    #[test]
+    fn touch_drag_orbits_from_the_anchor_without_a_jump() {
+        let mut cam = CameraState::new();
+        let yaw0 = cam.yaw;
+        let anchor = Vec2::new(100.0, 100.0);
+        // a finger that moves less than the slop does not orbit at all
+        cam.begin_drag(anchor, 0.0);
+        assert!(!cam.end_drag(0.0, false));
+        assert_eq!(cam.yaw, yaw0);
+        // once the drag starts, the orbit is relative to where the finger went
+        // down: a 40 px horizontal drag turns the camera by exactly 40 * 0.0065
+        cam.begin_drag(anchor, 0.0);
+        cam.drag_from_anchor(anchor, anchor + Vec2::new(40.0, 0.0), 0.05);
+        // matching the mouse: dragging right turns yaw by -delta.x * 0.0065
+        assert!((cam.yaw - (yaw0 - 40.0 * 0.0065)).abs() < 1e-4);
+        assert!(cam.end_drag(0.05, false));
+    }
+
+    #[test]
+    fn touch_gesture_pinches_pans_and_twists_together() {
+        let mut cam = CameraState::new();
+        cam.set_board(6, 6);
+        cam.yaw = 0.0;
+        cam.yaw_rest = 0.0;
+        let origin = TouchGestureOrigin {
+            centroid: Vec2::new(200.0, 200.0),
+            spread: 50.0,
+            angle: 0.0,
+            yaw: 0.0,
+            pitch: cam.pitch,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+        };
+        // fingers move apart to 1.25x the spread: zoom shrinks to 0.8; the
+        // centroid shifts right by 10 px: the board follows the fingers
+        cam.gesture_to(&origin, Vec2::new(210.0, 200.0), 62.5, 0.0, 0.05);
+        assert!((cam.zoom_goal - 0.8).abs() < 1e-5, "spread ratio zooms: {}", cam.zoom_goal);
+        assert!((cam.pan.x + 0.5).abs() < 1e-5, "the board follows the centroid: {} (expected -0.5)", cam.pan.x);
+        assert!(cam.panning, "a two-finger gesture owns the camera while active");
+        // twist: rotating the finger line by 30 degrees turns the camera too
+        let origin2 = TouchGestureOrigin { angle: 0.0, ..origin };
+        cam.gesture_to(&origin2, origin.centroid, origin.spread, 0.5, 0.05);
+        assert!((cam.yaw - 0.5).abs() < 1e-4, "twist yaw: {}", cam.yaw);
+        // zoom stays inside the board's limits
+        cam.gesture_to(&origin, origin.centroid, 10000.0, 0.0, 0.05);
+        assert!(cam.zoom_goal >= cam.zoom_min - 1e-6);
     }
 }
