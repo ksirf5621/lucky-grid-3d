@@ -40,23 +40,38 @@ jobs:
 
       # The release APK is signed with a fixed key stored in repository secrets
       # so every build shares one signature and can upgrade the previous APK.
-      - name: Decode signing keystore
+      # Optional: the signing credentials can come from repository secrets or,
+      # for a fork / custom key, from repository/environment variables with the
+      # same names (the variables win when both are set).
+      - name: Resolve signing credentials
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VAR_KEYSTORE_BASE64: ${{ vars.ANDROID_KEYSTORE_BASE64 }}
+          VAR_KEYSTORE_PASSWORD: ${{ vars.ANDROID_KEYSTORE_PASSWORD }}
+          VAR_KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS }}
+          VAR_KEY_PASSWORD: ${{ vars.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "::error::ANDROID_KEYSTORE_BASE64 secret is not set"
+          pick() { if [ -n "$2" ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+          B64=$(pick "$SECRET_KEYSTORE_BASE64" "$VAR_KEYSTORE_BASE64")
+          PASS=$(pick "$SECRET_KEYSTORE_PASSWORD" "$VAR_KEYSTORE_PASSWORD")
+          ALIAS=$(pick "$SECRET_KEY_ALIAS" "$VAR_KEY_ALIAS")
+          KPASS=$(pick "$SECRET_KEY_PASSWORD" "$VAR_KEY_PASSWORD")
+          if [ -z "$B64" ]; then
+            echo "::error::no Android signing keystore: set the ANDROID_KEYSTORE_BASE64 secret (or repository variable)"
             exit 1
           fi
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/lucky-grid-3d.keystore"
+          echo "$B64" | base64 -d > "$RUNNER_TEMP/lucky-grid-3d.keystore"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/lucky-grid-3d.keystore" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=$KPASS" >> "$GITHUB_ENV"
 
       - name: Test and build
         env:
           LUCKY_ABI: ${{ matrix.abi }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew --no-daemon --console=plain test assembleRelease
 
       - name: Stage APK

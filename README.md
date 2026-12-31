@@ -100,10 +100,18 @@ GitHub Actions（`.github/workflows/android.yml`）会在推送到 `main` 时运
 
 **Android 渲染性能**：此前每个号码首次出现时都会分配一张 ARGB_8888 位图并缓存（相机飞向大棋盘赢家时一瞬间批量创建并绘制上百张位图 → 掉帧）。现在数字直接由共享的 5×2 数字字集位图用 4 支按颜色过滤的画笔逐位绘制（`drawBitmap(atlas, srcRect, dstRect, paint)`），零位图分配、无缓存膨胀；批量 `drawVertices` 路径保留，已抽方块的颜色/高度变化只触发少量静态重建。
 
-**签名**：所有 APK 都用同一把专用发布密钥签名（别名 `luckygrid`），本地与 CI 共用，因此新版可以直接覆盖升级旧版：
-本地默认读取 `~/.android/lucky-grid-3d-release.keystore` 与 `~/.android/lucky-grid-3d-release.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`），
-也可用环境变量 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 覆盖；
-CI 在构建前从仓库 Secrets（`ANDROID_KEYSTORE_BASE64` 及上述三个变量）解码出密钥文件再签名。
+**签名**：所有 APK 默认用同一把专用发布密钥签名（别名 `luckygrid`），本地与 CI 共用，因此新版可以直接覆盖升级旧版。
+签名参数（密钥文件、库口令、别名、密钥口令）全部可自定义，优先级从高到低：
+
+1. 环境变量：`ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；
+   另有 `ANDROID_KEYSTORE_PROPERTIES`（指定属性文件路径）与 `ANDROID_KEYSTORE_BASE64`（密钥文件内容的 base64，自动解码到临时文件，适合 CI）。
+2. Gradle 属性：`./gradlew assembleRelease -PandroidKeystorePath=... -PandroidKeyStorePassword=... -PandroidKeyAlias=... -PandroidKeyPassword=...`
+   （也可写进 `~/.gradle/gradle.properties`；另可用 `androidV1Signing`…`androidV4Signing` 开关签名方案）。
+3. 属性文件：默认 `~/.android/lucky-grid-3d-release.properties`，键名可用 `storeFile` / `storePassword` / `keyAlias` / `keyPassword`（`storeFile` 相对属性文件所在目录，默认同目录下的 `lucky-grid-3d-release.keystore`）。
+4. 都没有时回退到调试密钥签名。
+
+CI 在构建前从仓库 Secrets（`ANDROID_KEYSTORE_BASE64` 及上述三个变量）解码出密钥文件再签名；
+若 Secrets 未设置，则读取同名仓库/环境 Variables 作为覆盖（如 fork 后用自备密钥构建）。
 密钥与凭据文件不进 git，请自行备份（丢失后将无法覆盖升级已安装的版本）。
 0.1.0 使用调试密钥签名，与 0.2.0 起的发布密钥不同：已安装 0.1.0 的设备需先卸载一次，之后版本可互相覆盖升级。
 
