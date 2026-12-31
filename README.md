@@ -113,6 +113,7 @@ GitHub Actions（`.github/workflows/android.yml`）会在推送到 `main` 时运
 CI 在构建前从仓库 Secrets（`ANDROID_KEYSTORE_BASE64` 及上述三个变量）解码出密钥文件再签名；
 若 Secrets 未设置，则读取同名仓库/环境 Variables 作为覆盖（如 fork 后用自备密钥构建）。
 密钥与凭据文件不进 git，请自行备份（丢失后将无法覆盖升级已安装的版本）。
+版本变化见 [CHANGELOG.md](CHANGELOG.md)。
 0.1.0 使用调试密钥签名，与 0.2.0 起的发布密钥不同：已安装 0.1.0 的设备需先卸载一次，之后版本可互相覆盖升级。
 
 ## 操作
