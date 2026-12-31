@@ -27,9 +27,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
 
@@ -47,6 +51,10 @@ private val DIGIT_FACE_W = floatArrayOf(0.36f, 0.27f, 0.20f, 0.165f, 0.14f)
 // Resting tiles show their number once a tile top is at least this many px wide.
 private const val NUMBER_MIN_FACE_PX = 10f
 private const val NUMBER_FULL_FACE_PX = 16f
+// Clip-space near-plane epsilon: a projected vertex is in front of the camera
+// only when its clip-space w (= -z_view) is positive and the point is not
+// behind the near plane (z_clip + w_clip >= 0).
+private const val NEAR_W_EPS = 1e-4f
 
 /**
  * 3D view of the number board, drawn onto a Compose [Canvas].
@@ -56,10 +64,18 @@ private const val NUMBER_FULL_FACE_PX = 16f
  * flat Material color roles, so the board takes its colors from the active
  * Material You scheme.
  *
+ * Already-drawn blocks only lose height (top drops by [DRAWN_SINK]) and dim;
+ * their footprint is never shrunk.
+ *
  * Small boards (up to [SMALL_BOARD_LIMIT] blocks) paint every block as a depth
- * sorted set of faces. Large boards (up to 182 x 181) batch all resting block
- * tops into one indexed `drawVertices` mesh — rebuilt on the GPU only when the
- * camera moves — and paint the few highlighted / animated blocks on top.
+ * sorted set of faces. Large boards (up to 182 x 181) batch the visible resting
+ * block tops into one indexed `drawVertices` mesh — rebuilt only when the
+ * camera (or a tile state) changes — and paint the few highlighted / animated
+ * blocks on top. Every polygon is clipped against the near plane, and the
+ * batch is limited to the tiles inside the view frustum, so flying the camera
+ * into a corner or right down onto a block never produces smeared huge
+ * polygons or wastefully draws the whole grid.
+ *
  * Numbers are composed from a cached digit atlas instead of per-tile text
  * layout, and are hidden when a block is too small to read.
  */
@@ -74,16 +90,43 @@ private class BoardRenderer {
     private val proj = FloatArray(16)
     private val view = FloatArray(16)
     private val vp = FloatArray(16)
+    private val invVp = FloatArray(16)
     private val q = FloatArray(8)
     private val matVals = FloatArray(9)
     private var lastW = 0f
+    private var lastNearIn = false
     private var wPx = 0f
     private var hPx = 0f
     private val path = Path()
 
+    // Camera eye (world space) for the current frame.
+    private var eyeX = 0f
+    private var eyeY = 0f
+    private var eyeZ = 0f
+
+    // Near-plane clipping scratch
+    private val polyPts = FloatArray(12) // 4 corners * xyz
+    private val clipIn = FloatArray(16) // 4 vertices * (x, y, z, w)
+    private val clipTmp = FloatArray(24) // up to 6 vertices * 4
+    private val polyOut = FloatArray(16) // up to 6 vertices * (x, y)
+
+    // Visible region on the board plane, in world XZ (tile-top plane).
+    private var visFull = true
+    private var visX0 = 0f
+    private var visX1 = 0f
+    private var visZ0 = 0f
+    private var visZ1 = 0f
+
     // Per-frame scratch for the small renderer / dynamic tiles
     private var order = IntArray(0)
     private var depth = FloatArray(0)
+
+    // ---- backdrop brushes (cached: no per-frame allocation) -----------------
+    private var bgBrush: Brush? = null
+    private var tintBrush: Brush? = null
+    private var bgKeyW = -1f
+    private var bgKeyH = -1f
+    private var bgKeyPal = Int.MIN_VALUE
 
     // ---- digit atlas (numbers are composed straight from it) ---------------
     private val digitAtlas: Bitmap = buildDigitAtlas()
@@ -92,7 +135,7 @@ private class BoardRenderer {
         val cy = (d / DIGIT_COLS) * DIGIT_CELL_H
         Rect(cx, cy, cx + DIGIT_CELL_W, cy + DIGIT_CELL_H)
     }
-    // Two reusable paints: one per ink colour, tinted with a colour filter over
+    // Four reusable paints, one per ink colour, tinted with a colour filter over
     // the white digit atlas. Composing a number is a handful of drawBitmap
     // calls on the existing atlas bitmap, so no bitmap is ever allocated or
     // cached per value (that allocation burst is what stuttered when the camera
@@ -105,12 +148,14 @@ private class BoardRenderer {
     private val numberDst = RectF()
     private val faceMatrix = Matrix()
 
-    // ---- batched renderer (large boards) -----------------------------------
+    // ---- batched renderer (large boards, compact visible-only mesh) --------
     private var batchCount = -1
     private var batchColorSeed: FloatArray? = null
     private var batchPaletteSig = 0
     private var batchDrawnVersion = -1
     private var batchSelSig = Int.MIN_VALUE
+    private var batchTiles = 0 // tiles actually submitted this frame
+    private var batchVertsN = 0 // floats used in batchVerts
     private var batchVerts = FloatArray(0) // projected, 4 corners * (x, y) per tile
     // drawVertices' JNI computes the texs pointer as texs + vertsOffset even when
     // texs is null, so a zero-filled texs array of the same shape as verts is
@@ -119,13 +164,23 @@ private class BoardRenderer {
     private var batchColors = IntArray(0) // 4 ARGB per tile
     private var batchIndices = ShortArray(0) // 6 per tile, chunk-local
     private val batchVp = FloatArray(16)
-    private var batchNeedsProject = true
+    private var batchW = -1f
+    private var batchH = -1f
+    private var batchNeedsRebuild = true
+    private var batchDrawnAnimVersion = -1
+    // Tiles that straddle the near plane: their visible part is drawn as a
+    // clipped path right after the batch instead of as batch triangles.
+    private var nearTiles = IntArray(0)
+    private var nearColors = IntArray(0)
+    private var nearCount = 0
     private var dynamicTiles = IntArray(0)
     private val vertexPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
 
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.ADD)
     }
+    private val glowColors = IntArray(3)
+    private val glowStops = floatArrayOf(0f, 0.45f, 1f)
 
     private fun buildDigitAtlas(): Bitmap {
         val w = DIGIT_COLS * DIGIT_CELL_W
@@ -222,15 +277,135 @@ private class BoardRenderer {
         }
     }
 
-    private fun project(x: Float, y: Float, z: Float, out: FloatArray, off: Int) {
+    private fun ensureNear(need: Int) {
+        if (nearTiles.size < need) {
+            var cap = maxOf(nearTiles.size, 16)
+            while (cap < need) cap *= 2
+            nearTiles = IntArray(cap)
+            nearColors = IntArray(cap)
+        }
+    }
+
+    private fun ensureBatch(capTiles: Int) {
+        if (batchVerts.size < capTiles * 8) {
+            batchVerts = FloatArray(capTiles * 8)
+            batchTexs = FloatArray(capTiles * 8)
+        }
+        if (batchColors.size < capTiles * 4) batchColors = IntArray(capTiles * 4)
+        if (batchIndices.size < capTiles * 6) batchIndices = ShortArray(capTiles * 6)
+    }
+
+    /**
+     * Projects a point. Returns clip-space w; sets [lastNearIn] when the point
+     * is in front of the near plane. Screen coordinates are only written when
+     * the point is safely in front (never huge garbage for points behind the
+     * camera).
+     */
+    private fun project(x: Float, y: Float, z: Float, out: FloatArray, off: Int): Float {
         val m = vp
         val cx = m[0] * x + m[4] * y + m[8] * z + m[12]
         val cy = m[1] * x + m[5] * y + m[9] * z + m[13]
+        val cz = m[2] * x + m[6] * y + m[10] * z + m[14]
         val cw = m[3] * x + m[7] * y + m[11] * z + m[15]
         lastW = cw
-        val inv = if (cw != 0f) 1f / cw else 0f
-        out[off] = (cx * inv * 0.5f + 0.5f) * wPx
-        out[off + 1] = (0.5f - cy * inv * 0.5f) * hPx
+        val inFront = cw > NEAR_W_EPS && (cz + cw) >= 0f
+        lastNearIn = inFront
+        if (inFront) {
+            val inv = 1f / cw
+            out[off] = (cx * inv * 0.5f + 0.5f) * wPx
+            out[off + 1] = (0.5f - cy * inv * 0.5f) * hPx
+        } else {
+            out[off] = 0f
+            out[off + 1] = 0f
+        }
+        return cw
+    }
+
+    /**
+     * Clips a convex polygon of [count] 3D points (xyz in [pts]) against the
+     * near plane in homogeneous clip space, then projects it to screen space.
+     * Writes screen x,y pairs into [out] and returns the vertex count (0 when
+     * the whole polygon is behind the near plane, or < 3 when nothing visible).
+     */
+    private fun projectPoly(pts: FloatArray, count: Int, out: FloatArray): Int {
+        val m = vp
+        for (i in 0 until count) {
+            val o = i * 3
+            val x = pts[o]
+            val y = pts[o + 1]
+            val z = pts[o + 2]
+            val c = i * 4
+            clipIn[c] = m[0] * x + m[4] * y + m[8] * z + m[12]
+            clipIn[c + 1] = m[1] * x + m[5] * y + m[9] * z + m[13]
+            clipIn[c + 2] = m[2] * x + m[6] * y + m[10] * z + m[14]
+            clipIn[c + 3] = m[3] * x + m[7] * y + m[11] * z + m[15]
+        }
+        // Sutherland-Hodgman against the near plane: z + w >= 0.
+        var n = 0
+        var prev = count - 1
+        for (cur in 0 until count) {
+            val pc = prev * 4
+            val cc = cur * 4
+            val pIn = clipIn[pc + 2] + clipIn[pc + 3] >= 0f && clipIn[pc + 3] > NEAR_W_EPS
+            val cIn = clipIn[cc + 2] + clipIn[cc + 3] >= 0f && clipIn[cc + 3] > NEAR_W_EPS
+            if (pIn != cIn) {
+                val pv = clipIn[pc + 2] + clipIn[pc + 3]
+                val cv = clipIn[cc + 2] + clipIn[cc + 3]
+                val denom = pv - cv
+                val t = if (abs(denom) > 1e-9f) (pv / denom).coerceIn(0f, 1f) else 0f
+                val t4 = n * 4
+                clipTmp[t4] = clipIn[pc] + (clipIn[cc] - clipIn[pc]) * t
+                clipTmp[t4 + 1] = clipIn[pc + 1] + (clipIn[cc + 1] - clipIn[pc + 1]) * t
+                clipTmp[t4 + 2] = clipIn[pc + 2] + (clipIn[cc + 2] - clipIn[pc + 2]) * t
+                clipTmp[t4 + 3] = clipIn[pc + 3] + (clipIn[cc + 3] - clipIn[pc + 3]) * t
+                n++
+            }
+            if (cIn) {
+                val t4 = n * 4
+                clipTmp[t4] = clipIn[cc]
+                clipTmp[t4 + 1] = clipIn[cc + 1]
+                clipTmp[t4 + 2] = clipIn[cc + 2]
+                clipTmp[t4 + 3] = clipIn[cc + 3]
+                n++
+            }
+            prev = cur
+        }
+        if (n < 3) {
+            // all vertices were behind the near plane (or degenerate)
+            return 0
+        }
+        for (i in 0 until n) {
+            val c = i * 4
+            val cw = clipTmp[c + 3]
+            if (cw <= NEAR_W_EPS) return 0
+            val inv = 1f / cw
+            out[i * 2] = (clipTmp[c] * inv * 0.5f + 0.5f) * wPx
+            out[i * 2 + 1] = (0.5f - clipTmp[c + 1] * inv * 0.5f) * hPx
+        }
+        return n
+    }
+
+    /**
+     * Fills a near-plane-clipped convex quad into [path]. Returns false when
+     * the quad is completely behind the near plane.
+     */
+    private fun quadPath(
+        ax: Float, ay: Float, az: Float,
+        bx: Float, by: Float, bz: Float,
+        cx: Float, cy: Float, cz: Float,
+        dx: Float, dy: Float, dz: Float,
+    ): Boolean {
+        polyPts[0] = ax; polyPts[1] = ay; polyPts[2] = az
+        polyPts[3] = bx; polyPts[4] = by; polyPts[5] = bz
+        polyPts[6] = cx; polyPts[7] = cy; polyPts[8] = cz
+        polyPts[9] = dx; polyPts[10] = dy; polyPts[11] = dz
+        val n = projectPoly(polyPts, 4, polyOut)
+        path.rewind()
+        if (n < 3) return false
+        path.moveTo(polyOut[0], polyOut[1])
+        for (k in 1 until n) path.lineTo(polyOut[k * 2], polyOut[k * 2 + 1])
+        path.close()
+        return true
     }
 
     /** Projects a quad (given clockwise from the viewer) into [path]. */
@@ -240,139 +415,270 @@ private class BoardRenderer {
         cx: Float, cy: Float, cz: Float,
         dx: Float, dy: Float, dz: Float,
     ) {
-        project(ax, ay, az, q, 0)
-        project(bx, by, bz, q, 2)
-        project(cx, cy, cz, q, 4)
-        project(dx, dy, dz, q, 6)
-        path.rewind()
-        path.moveTo(q[0], q[1])
-        path.lineTo(q[2], q[3])
-        path.lineTo(q[4], q[5])
-        path.lineTo(q[6], q[7])
-        path.close()
+        quadPath(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz)
     }
 
     private fun paletteSig(pal: BoardPalette): Int {
         var h = 17
         for (c in pal.tileTops) h = h * 31 + c.toArgb()
+        h = h * 31 + pal.drawnTile.toArgb()
         return h
+    }
+
+    private fun paletteFullSig(pal: BoardPalette): Int {
+        var h = paletteSig(pal)
+        h = h * 31 + pal.bgTop.toArgb()
+        h = h * 31 + pal.bgBottom.toArgb()
+        h = h * 31 + pal.stageTint.toArgb()
+        return h
+    }
+
+    private fun updateBackdrop(w: Float, h: Float, pal: BoardPalette) {
+        val key = paletteFullSig(pal)
+        if (key == bgKeyPal && w == bgKeyW && h == bgKeyH && bgBrush != null) return
+        bgKeyPal = key
+        bgKeyW = w
+        bgKeyH = h
+        bgBrush = Brush.verticalGradient(listOf(pal.bgTop, pal.bgBottom))
+        val tint = pal.stageTint
+        tintBrush = Brush.radialGradient(
+            listOf(tint.copy(alpha = 0.15f), tint.copy(alpha = 0.05f), Color.Transparent),
+            center = Offset(w * 0.5f, h * 0.40f),
+            radius = maxOf(w, h) * 0.78f,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Frustum-visible tile range (bounds the batch and the per-tile loops)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Computes the world XZ rectangle of the tile-top plane that can appear on
+     * screen, from the four screen-corner rays. Falls back to the whole board
+     * when a corner ray does not meet the plane in front of the camera (very
+     * low pitch looking toward the horizon).
+     */
+    private fun computeVisibleRegion(st: LuckyState, bh: Float) {
+        visFull = true
+        if (!GLMatrix.invertM(invVp, 0, vp, 0)) return
+        val planeY = bh + TILE_HEIGHT + 0.02f
+        var x0 = Float.MAX_VALUE
+        var x1 = -Float.MAX_VALUE
+        var z0 = Float.MAX_VALUE
+        var z1 = -Float.MAX_VALUE
+        for (k in 0 until 4) {
+            val nx = if (k and 1 == 0) -1f else 1f
+            val ny = if (k and 2 == 0) -1f else 1f
+            // unproject the NDC corner at the near plane (z = -1)
+            val inv = invVp
+            val wx = inv[0] * nx + inv[4] * ny + inv[8] * -1f + inv[12]
+            val wy = inv[1] * nx + inv[5] * ny + inv[9] * -1f + inv[13]
+            val wz = inv[2] * nx + inv[6] * ny + inv[10] * -1f + inv[14]
+            val ww = inv[3] * nx + inv[7] * ny + inv[11] * -1f + inv[15]
+            if (abs(ww) < 1e-9f) return
+            val invW = 1f / ww
+            val px = wx * invW
+            val py = wy * invW
+            val pz = wz * invW
+            val dx = px - eyeX
+            val dy = py - eyeY
+            val dz = pz - eyeZ
+            if (dy >= -1e-3f) return
+            val t = (planeY - eyeY) / dy
+            if (t <= 0f || t > 1e6f) return
+            val hx = eyeX + dx * t
+            val hz = eyeZ + dz * t
+            if (hx < x0) x0 = hx
+            if (hx > x1) x1 = hx
+            if (hz < z0) z0 = hz
+            if (hz > z1) z1 = hz
+        }
+        val pad = PITCH * 1.5f
+        visX0 = x0 - pad
+        visX1 = x1 + pad
+        visZ0 = z0 - pad
+        visZ1 = z1 + pad
+        visFull = false
+    }
+
+    private fun visibleRows(st: LuckyState): IntRange {
+        val rows = st.rows
+        if (rows <= 0) return IntRange.EMPTY
+        if (visFull) return 0 until rows
+        val half = (rows - 1) * 0.5f
+        val r0 = floor(visZ0 / PITCH + half - 1f).toInt().coerceIn(0, rows - 1)
+        val r1 = ceil(visZ1 / PITCH + half + 1f).toInt().coerceIn(0, rows - 1)
+        return if (r0 <= r1) r0..r1 else IntRange.EMPTY
+    }
+
+    private fun visibleCols(st: LuckyState, row: Int): IntRange {
+        val cols = st.cols
+        val n = st.count
+        val rowStart = row * cols
+        val rowLen = minOf(cols, n - rowStart)
+        if (rowLen <= 0) return IntRange.EMPTY
+        if (visFull) return 0 until rowLen
+        // the last (possibly partial) row is centred under the rows above it
+        val colOff = (cols - rowLen) * 0.5f
+        val base = (cols - 1) * 0.5f - colOff
+        val c0 = floor(visX0 / PITCH + base - 1f).toInt().coerceIn(0, rowLen - 1)
+        val c1 = ceil(visX1 / PITCH + base + 1f).toInt().coerceIn(0, rowLen - 1)
+        return if (c0 <= c1) c0..c1 else IntRange.EMPTY
     }
 
     // -----------------------------------------------------------------------
     // Batched renderer (large boards)
     // -----------------------------------------------------------------------
 
-    private fun buildBatchStatic(st: LuckyState, pal: BoardPalette) {
+    private fun rebuildBatch(st: LuckyState, pal: BoardPalette, bh: Float) {
         val n = st.count
-        if (batchVerts.size < n * 8) {
-            batchVerts = FloatArray(n * 8)
-            batchTexs = FloatArray(n * 8)
+        val cols = st.cols
+        computeVisibleRegion(st, bh)
+        val rowsRange = visibleRows(st)
+        // worst-case tiles in the visible range: bound the capacity we need
+        var capHint = 0
+        for (r in rowsRange) {
+            val cr = visibleCols(st, r)
+            if (!cr.isEmpty()) capHint += cr.last - cr.first + 1
         }
-        if (batchColors.size < n * 4) batchColors = IntArray(n * 4)
-        if (batchIndices.size < n * 6) batchIndices = ShortArray(n * 6)
+        if (capHint <= 0) capHint = 1
+        ensureBatch(capHint)
+        nearCount = 0
         val topArgb = IntArray(pal.tileTops.size) { pal.tileTops[it].toArgb() }
-        val dimArgb = intArrayOf(
-            pal.drawnTile.toArgb(),
-        )
+        val dimArgb = pal.drawnTile.toArgb()
         val selIdx = if (!st.rolling && st.selected != null) st.selected!! - st.range.min else -1
-        for (i in 0 until n) {
-            val variant = (st.colorSeed[i] * 5f).toInt().coerceIn(0, topArgb.size - 1)
-            val col = if (st.drawnFlags[i]) dimArgb[0] else topArgb[variant]
-            val c = i * 4
-            batchColors[c] = col
-            batchColors[c + 1] = col
-            batchColors[c + 2] = col
-            batchColors[c + 3] = col
-            // a settled (or rolling) highlight is repainted as a dynamic tile on
-            // top of the batch, so hide its batch quad to avoid double-draw
-            if (i == selIdx || (st.rolling && i == st.rollCurrent)) {
-                batchColors[c] = 0
-                batchColors[c + 1] = 0
-                batchColors[c + 2] = 0
-                batchColors[c + 3] = 0
+        val rollIdx = if (st.rolling) st.rollCurrent else -1
+        val half = TILE_SIZE * 0.5f
+        val v = batchVerts
+        val viewW = wPx
+        val viewH = hPx
+        var m = 0
+        for (r in rowsRange) {
+            val rowStart = r * cols
+            val cRange = visibleCols(st, r)
+            if (cRange.isEmpty()) continue
+            for (c in cRange) {
+                val i = rowStart + c
+                if (i >= n) continue
+                val cx = st.tileX[i]
+                val cz = st.tileZ[i]
+                val y = bh + TILE_HEIGHT + st.extra[i] - DRAWN_SINK * st.drawn[i]
+                val x0 = cx - half
+                val x1 = cx + half
+                val z0 = cz - half
+                val z1 = cz + half
+                // project the four corners with near-plane classification
+                val o = m * 8
+                val w0 = project(x0, y, z0, v, o)
+                val in0 = lastNearIn
+                val w1 = project(x1, y, z0, v, o + 2)
+                val in1 = lastNearIn
+                val w2 = project(x1, y, z1, v, o + 4)
+                val in2 = lastNearIn
+                val w3 = project(x0, y, z1, v, o + 6)
+                val in3 = lastNearIn
+                val allIn = in0 && in1 && in2 && in3
+                val anyIn = in0 || in1 || in2 || in3
+                if (!anyIn) continue // fully behind the near plane / camera
+                val variant = (st.colorSeed[i] * 5f).toInt().coerceIn(0, topArgb.size - 1)
+                val col = if (st.drawnFlags[i]) dimArgb else topArgb[variant]
+                val highlight = i == selIdx || i == rollIdx
+                if (!allIn) {
+                    // straddles the near plane: drawn as a clipped path instead
+                    if (!highlight) {
+                        ensureNear(nearCount + 1)
+                        nearTiles[nearCount] = i
+                        nearColors[nearCount] = col
+                        nearCount++
+                    }
+                    continue
+                }
+                if (!highlight) {
+                    // screen-space cull: off-screen quads cost nothing
+                    val minX = min(min(v[o], v[o + 2]), min(v[o + 4], v[o + 6]))
+                    val maxX = max(max(v[o], v[o + 2]), max(v[o + 4], v[o + 6]))
+                    val minY = min(min(v[o + 1], v[o + 3]), min(v[o + 5], v[o + 7]))
+                    val maxY = max(max(v[o + 1], v[o + 3]), max(v[o + 5], v[o + 7]))
+                    if (maxX < -2f || minX > viewW + 2f || maxY < -2f || minY > viewH + 2f) {
+                        continue
+                    }
+                }
+                // (suppress unused warnings for w0..w3)
+                if (w0.isNaN() || w1.isNaN() || w2.isNaN() || w3.isNaN()) continue
+                val cIdx = m * 4
+                if (highlight) {
+                    batchColors[cIdx] = 0
+                    batchColors[cIdx + 1] = 0
+                    batchColors[cIdx + 2] = 0
+                    batchColors[cIdx + 3] = 0
+                } else {
+                    batchColors[cIdx] = col
+                    batchColors[cIdx + 1] = col
+                    batchColors[cIdx + 2] = col
+                    batchColors[cIdx + 3] = col
+                }
+                val iIdx = m * 6
+                val base = (m % BATCH_CHUNK) * 4
+                batchIndices[iIdx] = base.toShort()
+                batchIndices[iIdx + 1] = (base + 1).toShort()
+                batchIndices[iIdx + 2] = (base + 2).toShort()
+                batchIndices[iIdx + 3] = base.toShort()
+                batchIndices[iIdx + 4] = (base + 2).toShort()
+                batchIndices[iIdx + 5] = (base + 3).toShort()
+                m++
             }
-            val idx = i * 6
-            val base = (i % BATCH_CHUNK) * 4
-            batchIndices[idx] = base.toShort()
-            batchIndices[idx + 1] = (base + 1).toShort()
-            batchIndices[idx + 2] = (base + 2).toShort()
-            batchIndices[idx + 3] = base.toShort()
-            batchIndices[idx + 4] = (base + 2).toShort()
-            batchIndices[idx + 5] = (base + 3).toShort()
         }
+        batchTiles = m
+        batchVertsN = m * 8
         batchCount = n
         batchColorSeed = st.colorSeed
         batchPaletteSig = paletteSig(pal)
         batchDrawnVersion = st.drawnVersion
-        batchNeedsProject = true
-    }
-
-    private fun projectBatch(st: LuckyState, bh: Float) {
-        val n = st.count
-        val half = TILE_SIZE * 0.5f
-        val v = batchVerts
-        val drawn = st.drawn
-        for (i in 0 until n) {
-            // drawn tiles sink; the animation value lets a tile rise/sink smoothly
-            val y = bh + TILE_HEIGHT - DRAWN_SINK * drawn[i]
-            val cx = st.tileX[i]
-            val cz = st.tileZ[i]
-            val o = i * 8
-            project(cx - half, y, cz - half, v, o)
-            project(cx + half, y, cz - half, v, o + 2)
-            project(cx + half, y, cz + half, v, o + 4)
-            project(cx - half, y, cz + half, v, o + 6)
-        }
-        batchNeedsProject = false
+        val selSig = selIdx * 4099 + (rollIdx + 1)
+        batchSelSig = selSig
+        System.arraycopy(vp, 0, batchVp, 0, 16)
+        batchW = wPx
+        batchH = hPx
+        batchNeedsRebuild = false
     }
 
     // The float[] drawVertices overload is the only one that accepts 16-bit
     // indices (the API 29+ overload takes int[] indices); it is deprecated but
     // still functional on every supported API level.
     @Suppress("DEPRECATION")
-    private fun drawBatch(native: Canvas, st: LuckyState, pal: BoardPalette, bh: Float) {
+    private fun drawBatch(scope: DrawScope, native: Canvas, st: LuckyState, pal: BoardPalette, bh: Float) {
         val n = st.count
         val selIdxB = if (!st.rolling && st.selected != null) st.selected!! - st.range.min else -1
         val rollIdxB = if (st.rolling) st.rollCurrent else -1
-        if (batchColorSeed !== st.colorSeed || batchCount != n ||
+        var rebuild = batchNeedsRebuild ||
+            batchCount != n ||
+            batchColorSeed !== st.colorSeed ||
             batchPaletteSig != paletteSig(pal) ||
             batchDrawnVersion != st.drawnVersion ||
-            batchSelSig != selIdxB * 4099 + (rollIdxB + 1)
-        ) {
-            batchSelSig = selIdxB * 4099 + (rollIdxB + 1)
-            buildBatchStatic(st, pal)
-        }
-        var same = !batchNeedsProject
-        if (same) {
+            batchSelSig != selIdxB * 4099 + (rollIdxB + 1) ||
+            batchW != wPx || batchH != hPx ||
+            st.drawnAnimVersion != batchDrawnAnimVersion
+        if (!rebuild) {
             for (k in 0 until 16) {
                 if (batchVp[k] != vp[k]) {
-                    same = false
+                    rebuild = true
                     break
                 }
             }
         }
-        if (same) {
-            // sunk tiles move while their sink animation runs: keep the batch
-            // vertex heights in step with it
-            for (i in 0 until n) {
-                val dv = st.drawn[i]
-                if (dv > 0.0005f && dv < 0.9995f) {
-                    same = false
-                    break
-                }
-            }
+        if (rebuild) {
+            rebuildBatch(st, pal, bh)
+            batchDrawnAnimVersion = st.drawnAnimVersion
         }
-        if (!same) {
-            projectBatch(st, bh)
-            System.arraycopy(vp, 0, batchVp, 0, 16)
-        }
+        if (batchTiles == 0) return
         // large boards fade in as a whole after a range change
         val alpha = smooth01((st.time - st.boardBuiltAt) / 0.35f).coerceIn(0f, 1f)
         if (alpha <= 0.004f) return
         vertexPaint.alpha = (alpha * 255f).toInt()
+        val total = batchTiles
         var s = 0
-        while (s < n) {
-            val e = minOf(s + BATCH_CHUNK, n)
+        while (s < total) {
+            val e = minOf(s + BATCH_CHUNK, total)
             // Android's drawVertices counts `vertexCount` in floats (two per
             // vertex): (e - s) tiles * 4 corners * 2 floats.
             native.drawVertices(
@@ -386,32 +692,63 @@ private class BoardRenderer {
             )
             s = e
         }
+        // tiles straddling the near plane: draw their clipped visible part
+        if (nearCount > 0) {
+            val half = TILE_SIZE * 0.5f
+            for (k in 0 until nearCount) {
+                val i = nearTiles[k]
+                val cx = st.tileX[i]
+                val cz = st.tileZ[i]
+                val y = bh + TILE_HEIGHT - DRAWN_SINK * st.drawn[i]
+                if (quadPath(cx - half, y, cz - half, cx + half, y, cz - half,
+                        cx + half, y, cz + half, cx - half, y, cz + half)) {
+                    scope.drawPath(path, Color(nearColors[k]))
+                }
+            }
+        }
     }
 
     /** Numbers on resting tiles, only for the few tiles large enough on screen. */
-    private fun drawRestingNumbers(native: Canvas, st: LuckyState, pal: BoardPalette, bh: Float, haloIdx: Int) {
-        val n = st.count
+    private fun drawRestingNumbers(
+        native: Canvas, st: LuckyState, pal: BoardPalette, bh: Float, haloIdx: Int,
+    ) {
+        // Fast path: if even the closest tile of the board projects smaller than
+        // the readable minimum there is nothing to draw — skip the whole grid.
+        val rowsRange = visibleRows(st)
+        if (rowsRange.isEmpty()) return
         val half = TILE_SIZE * 0.5f
-        for (i in 0 until n) {
-            if (st.extra[i] != 0f || st.flash[i] > 0.001f || st.glow[i] > 0.001f || i == haloIdx) continue
-            val y = bh + TILE_HEIGHT - DRAWN_SINK * st.drawn[i]
-            val cx = st.tileX[i]
-            val cz = st.tileZ[i]
-            project(cx, y, cz, q, 0)
-            if (lastW <= 0.01f) continue
-            if (q[0] < -80f || q[0] > wPx + 80f || q[1] < -80f || q[1] > hPx + 80f) continue
-            project(cx - half, y, cz - half, q, 2)
-            project(cx + half, y, cz - half, q, 4)
-            project(cx - half, y, cz + half, q, 6)
-            val ux = q[4] - q[2]
-            val uy = q[5] - q[3]
-            val vx = q[6] - q[2]
-            val vy = q[7] - q[3]
-            val facePx = hypot(ux, uy)
-            if (facePx < NUMBER_MIN_FACE_PX) continue
-            val fade = ((facePx - NUMBER_MIN_FACE_PX) / (NUMBER_FULL_FACE_PX - NUMBER_MIN_FACE_PX)).coerceIn(0f, 1f)
-            setFaceMatrix(q[2], q[3], ux, uy, vx, vy)
-            drawNumber(native, st.range.value(i), if (st.drawn[i] > 0.5f) 1f else 0f, fade, faceMatrix)
+        val topY = bh + TILE_HEIGHT
+        val cols = st.cols
+        for (r in rowsRange) {
+            val rowStart = r * cols
+            val cRange = visibleCols(st, r)
+            if (cRange.isEmpty()) continue
+            for (c in cRange) {
+                val i = rowStart + c
+                if (i >= st.count) continue
+                if (st.extra[i] != 0f || st.flash[i] > 0.001f || st.glow[i] > 0.001f || i == haloIdx) continue
+                val y = topY + st.extra[i] - DRAWN_SINK * st.drawn[i]
+                val cx = st.tileX[i]
+                val cz = st.tileZ[i]
+                project(cx, y, cz, q, 0)
+                if (!lastNearIn) continue
+                if (q[0] < -80f || q[0] > wPx + 80f || q[1] < -80f || q[1] > hPx + 80f) continue
+                project(cx - half, y, cz - half, q, 2)
+                if (!lastNearIn) continue
+                project(cx + half, y, cz - half, q, 4)
+                if (!lastNearIn) continue
+                project(cx - half, y, cz + half, q, 6)
+                if (!lastNearIn) continue
+                val ux = q[4] - q[2]
+                val uy = q[5] - q[3]
+                val vx = q[6] - q[2]
+                val vy = q[7] - q[3]
+                val facePx = hypot(ux, uy)
+                if (facePx < NUMBER_MIN_FACE_PX) continue
+                val fade = ((facePx - NUMBER_MIN_FACE_PX) / (NUMBER_FULL_FACE_PX - NUMBER_MIN_FACE_PX)).coerceIn(0f, 1f)
+                setFaceMatrix(q[2], q[3], ux, uy, vx, vy)
+                drawNumber(native, st.range.value(i), if (st.drawn[i] > 0.5f) 1f else 0f, fade, faceMatrix)
+            }
         }
     }
 
@@ -467,26 +804,48 @@ private class BoardRenderer {
         }
         val inkAlpha = ((st.extra[i] + TILE_HEIGHT) / 0.22f).coerceIn(0f, 1f)
 
-        // Side faces (only those facing the eye)
+        // Side faces (only those facing the eye); all faces are clipped against
+        // the near plane so a tile right next to the camera never smears.
         if (ez > z1) {
-            quad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1)
-            scope.drawPath(path, side)
+            if (quadPath(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1)) {
+                scope.drawPath(path, side)
+            }
         }
         if (ez < z0) {
-            quad(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0)
-            scope.drawPath(path, lerp(side, pal.shadow, 0.30f))
+            if (quadPath(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0)) {
+                scope.drawPath(path, lerp(side, pal.shadow, 0.30f))
+            }
         }
         if (ex > x1) {
-            quad(x1, y0, z0, x1, y0, z1, x1, y1, z1, x1, y1, z0)
-            scope.drawPath(path, lerp(side, pal.shadow, 0.12f))
+            if (quadPath(x1, y0, z0, x1, y0, z1, x1, y1, z1, x1, y1, z0)) {
+                scope.drawPath(path, lerp(side, pal.shadow, 0.12f))
+            }
         }
         if (ex < x0) {
-            quad(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0)
-            scope.drawPath(path, lerp(side, pal.shadow, 0.22f))
+            if (quadPath(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0)) {
+                scope.drawPath(path, lerp(side, pal.shadow, 0.22f))
+            }
         }
-        // Top face; q now holds TL, TR, BR, BL of the projected top.
-        quad(x0, y1, z0, x1, y1, z0, x1, y1, z1, x0, y1, z1)
-        scope.drawPath(path, top)
+        // Top face projected directly so q holds TL, TR, BR, BL for the sheen
+        // and the number (only when all four corners are in front of the near
+        // plane; otherwise the clipped path fill is used and text is skipped).
+        val w0 = project(x0, y1, z0, q, 0)
+        val in0 = lastNearIn
+        val w1 = project(x1, y1, z0, q, 2)
+        val in1 = lastNearIn
+        val w2 = project(x1, y1, z1, q, 4)
+        val in2 = lastNearIn
+        val w3 = project(x0, y1, z1, q, 6)
+        val in3 = lastNearIn
+        val topOk = in0 && in1 && in2 && in3 && !w0.isNaN() && !w1.isNaN() && !w2.isNaN() && !w3.isNaN()
+        if (topOk) {
+            quad(x0, y1, z0, x1, y1, z0, x1, y1, z1, x0, y1, z1)
+            scope.drawPath(path, top)
+        } else if (quadPath(x0, y1, z0, x1, y1, z0, x1, y1, z1, x0, y1, z1)) {
+            scope.drawPath(path, top)
+        }
+
+        if (!topOk) return
 
         // Soft sheen on the highlighted block's top face, under its number.
         if (i == haloIdx && st.haloAmt > 0.004f) {
@@ -512,7 +871,7 @@ private class BoardRenderer {
             val vx = q[6] - tlx
             val vy = q[7] - tly
             val facePx = hypot(ux, uy)
-            if (facePx >= 9f) {
+            if (facePx >= 9f && facePx < 6000f) {
                 setFaceMatrix(tlx, tly, ux, uy, vx, vy)
                 drawNumber(native, st.range.value(i), inkIdx.toFloat(), inkAlpha, faceMatrix)
             }
@@ -531,17 +890,11 @@ private class BoardRenderer {
         val tick = st.frame
         if (tick < 0) return
         syncInk(pal)
+        updateBackdrop(wPx, hPx, pal)
 
         // ---- Stage backdrop ----------------------------------------------
-        scope.drawRect(brush = Brush.verticalGradient(listOf(pal.bgTop, pal.bgBottom)))
-        val tint = pal.stageTint
-        scope.drawRect(
-            brush = Brush.radialGradient(
-                colors = listOf(tint.copy(alpha = 0.15f), tint.copy(alpha = 0.05f), Color.Transparent),
-                center = Offset(wPx * 0.5f, hPx * 0.40f),
-                radius = maxOf(wPx, hPx) * 0.78f,
-            ),
-        )
+        bgBrush?.let { scope.drawRect(brush = it) }
+        tintBrush?.let { scope.drawRect(brush = it) }
 
         // ---- Camera --------------------------------------------------------
         val aspect = (wPx / hPx).coerceIn(0.35f, 4f)
@@ -557,6 +910,9 @@ private class BoardRenderer {
         val ex = tx + dist * cp * sin(cam.yaw)
         val ey = ty + dist * sp
         val ez = tz + dist * cp * cos(cam.yaw)
+        eyeX = ex
+        eyeY = ey
+        eyeZ = ez
         val bw = st.cols * PITCH + BOARD_PAD * 2f
         val bd = st.rows * PITCH + BOARD_PAD * 2f
         // Near / far planes follow the camera distance so a 182 x 181 board
@@ -565,7 +921,27 @@ private class BoardRenderer {
         val near = (dist * 0.05f).coerceIn(0.1f, 8f)
         val far = dist + boardRadius * 2f + 20f
         GLMatrix.perspectiveM(proj, 0, FOV_Y, aspect, near, far)
-        GLMatrix.setLookAtM(view, 0, ex, ey, ez, tx, ty, tz, 0f, 1f, 0f)
+        // Stable up vector: world Y while the camera looks across the board,
+        // blending to the horizontal "away from the eye" direction as pitch
+        // nears straight down (the exact limit of the projected world-Y up
+        // vector at the pole), so the image never rolls, snaps or flips.
+        val upBlend = smooth01((cam.pitch - PITCH_UP_BLEND_START) / (PITCH_VIEW_MAX - PITCH_UP_BLEND_START))
+        val awayX = -sin(cam.yaw)
+        val awayZ = -cos(cam.yaw)
+        var ux = awayX * upBlend
+        var uy = 1f - upBlend
+        var uz = awayZ * upBlend
+        val ulen = hypot(ux, hypot(uy, uz))
+        if (ulen > 1e-4f) {
+            ux /= ulen
+            uy /= ulen
+            uz /= ulen
+        } else {
+            ux = awayX
+            uy = 0f
+            uz = awayZ
+        }
+        GLMatrix.setLookAtM(view, 0, ex, ey, ez, tx, ty, tz, ux, uy, uz)
         GLMatrix.multiplyMM(vp, 0, proj, 0, view, 0)
         st.viewLogicalH = hPx / scope.density
         st.viewFit = fitAspect
@@ -588,22 +964,26 @@ private class BoardRenderer {
         val boardDark = lerp(pal.boardSide, pal.shadow, 0.26f)
         val boardMid = lerp(pal.boardSide, pal.shadow, 0.12f)
         if (ez > bz1) {
-            quad(bx0, 0f, bz1, bx1, 0f, bz1, bx1, bh, bz1, bx0, bh, bz1)
-            scope.drawPath(path, pal.boardSide)
+            if (quadPath(bx0, 0f, bz1, bx1, 0f, bz1, bx1, bh, bz1, bx0, bh, bz1)) {
+                scope.drawPath(path, pal.boardSide)
+            }
         }
         if (ez < bz0) {
-            quad(bx1, 0f, bz0, bx0, 0f, bz0, bx0, bh, bz0, bx1, bh, bz0)
-            scope.drawPath(path, boardDark)
+            if (quadPath(bx1, 0f, bz0, bx0, 0f, bz0, bx0, bh, bz0, bx1, bh, bz0)) {
+                scope.drawPath(path, boardDark)
+            }
         }
         if (ex > bx1) {
-            quad(bx1, 0f, bz0, bx1, 0f, bz1, bx1, bh, bz1, bx1, bh, bz0)
-            scope.drawPath(path, boardMid)
+            if (quadPath(bx1, 0f, bz0, bx1, 0f, bz1, bx1, bh, bz1, bx1, bh, bz0)) {
+                scope.drawPath(path, boardMid)
+            }
         }
         if (ex < bx0) {
-            quad(bx0, 0f, bz0, bx0, 0f, bz1, bx0, bh, bz1, bx0, bh, bz0)
-            scope.drawPath(path, boardDark)
+            if (quadPath(bx0, 0f, bz0, bx0, 0f, bz1, bx0, bh, bz1, bx0, bh, bz0)) {
+                scope.drawPath(path, boardDark)
+            }
         }
-        quad(bx0, bh, bz0, bx1, bh, bz0, bx1, bh, bz1, bx0, bh, bz1)
+        quadPath(bx0, bh, bz0, bx1, bh, bz0, bx1, bh, bz1, bx0, bh, bz1)
         scope.drawPath(path, pal.boardTop)
         scope.drawPath(path, pal.boardRim, style = Stroke(1.2f * scope.density))
 
@@ -615,21 +995,33 @@ private class BoardRenderer {
         // overview, so its pool of light grows with the grid and stays visible.
         val beacon = if (large) maxOf(1f, maxOf(st.cols, st.rows) * 0.03f) else 1f
 
+        // The frustum-visible range used this frame (large boards compute it
+        // during the batch rebuild; small boards just cover everything).
+        if (!large) {
+            visFull = true
+        }
+
         // Pool of light on the board under the highlighted block. Drawn before
         // the tiles so the raised block occludes it like a real light source.
         if (st.haloAmt > 0.004f) {
             val baseY = bh + 0.02f
             project(st.haloX, baseY, st.haloZ, q, 0)
-            val px = q[0]
-            val py = q[1]
-            project(st.haloX + 1f, baseY, st.haloZ, q, 2)
-            val unit = hypot(q[2] - px, q[3] - py).coerceAtLeast(1f)
-            drawGlow(native, px, py, unit * (2.3f + 0.25f * haloPulse) * beacon, haloColor, 0.40f * st.haloAmt)
-            drawGlow(native, px, py, unit * (1.15f + 0.10f * haloPulse) * beacon, haloColor, 0.30f * st.haloAmt)
-            if (beacon > 1.5f && st.haloMix < 0.5f) {
-                // a tall soft pillar over the winner, readable from the overview
-                project(st.haloX, bh + TILE_HEIGHT + 1.5f * beacon, st.haloZ, q, 0)
-                drawGlow(native, q[0], q[1], unit * 1.3f * beacon, haloColor, 0.16f * st.haloAmt)
+            if (lastNearIn) {
+                val px = q[0]
+                val py = q[1]
+                project(st.haloX + 1f, baseY, st.haloZ, q, 2)
+                if (lastNearIn) {
+                    val unit = hypot(q[2] - px, q[3] - py).coerceAtLeast(1f)
+                    drawGlow(native, px, py, unit * (2.3f + 0.25f * haloPulse) * beacon, haloColor, 0.40f * st.haloAmt)
+                    drawGlow(native, px, py, unit * (1.15f + 0.10f * haloPulse) * beacon, haloColor, 0.30f * st.haloAmt)
+                    if (beacon > 1.5f && st.haloMix < 0.5f) {
+                        // a tall soft pillar over the winner, readable from the overview
+                        project(st.haloX, bh + TILE_HEIGHT + 1.5f * beacon, st.haloZ, q, 0)
+                        if (lastNearIn) {
+                            drawGlow(native, q[0], q[1], unit * 1.3f * beacon, haloColor, 0.16f * st.haloAmt)
+                        }
+                    }
+                }
             }
         }
 
@@ -661,16 +1053,33 @@ private class BoardRenderer {
             return
         }
 
-        // ---- Large board: batched resting tops + dynamic tiles on top ------
-        drawBatch(native, st, pal, bh)
+        // ---- Large board: batched visible tops + dynamic tiles on top ------
+        // drawBatch rebuilds the batch (and the visible tile range) whenever
+        // anything changed; after it returns the visible range is up to date.
+        drawBatch(scope, native, st, pal, bh)
+        val rowsRange = visibleRows(st)
+        val cols = st.cols
         drawRestingNumbers(native, st, pal, bh, haloIdx)
 
         var dyn = 0
-        for (i in 0 until n) {
-            val animatingDrawn = (st.drawn[i] > 0.001f && st.drawn[i] < 0.999f)
-            if (st.extra[i] != 0f || st.flash[i] > 0.001f || st.glow[i] > 0.001f || i == haloIdx || animatingDrawn) {
-                ensureDynamic(dyn + 1)
-                dynamicTiles[dyn++] = i
+        for (r in rowsRange) {
+            val rowStart = r * cols
+            val cRange = visibleCols(st, r)
+            if (cRange.isEmpty()) continue
+            for (c in cRange) {
+                val i = rowStart + c
+                if (i >= n) continue
+                // tiles currently sinking/rising and the highlighted ones are
+                // repainted as full 3D tiles on top of the batch (normally a
+                // handful; during the sink/rise animation a few dozen). Only
+                // the affected tiles are removed from the batch.
+                val animatingDrawn = (st.drawn[i] > 0.001f && st.drawn[i] < 0.999f)
+                if (i == haloIdx || animatingDrawn ||
+                    st.extra[i] != 0f || st.flash[i] > 0.001f || st.glow[i] > 0.001f
+                ) {
+                    ensureDynamic(dyn + 1)
+                    dynamicTiles[dyn++] = i
+                }
             }
         }
         // Sort the dynamic tiles far to near (tiny list; insertion sort).
@@ -695,6 +1104,8 @@ private class BoardRenderer {
         for (k in 0 until dyn) {
             drawTileFull(scope, native, st, pal, dynamicTiles[k], ex, ez, bh, haloIdx, haloColor, haloPulse)
         }
+        // straddling near-plane tiles that are sunk are drawn by the batch;
+        // already handled inside drawBatch
     }
 
     private fun drawShadow(
@@ -715,17 +1126,12 @@ private class BoardRenderer {
 
     private fun drawGlow(canvas: Canvas, x: Float, y: Float, radius: Float, color: Color, alpha: Float) {
         if (alpha <= 0.003f || radius <= 0.5f) return
+        if (!x.isFinite() || !y.isFinite() || !radius.isFinite() || radius > 1e5f) return
         val a = alpha.coerceIn(0f, 1f)
-        glowPaint.shader = RadialGradient(
-            x, y, radius,
-            intArrayOf(
-                color.copy(alpha = a).toArgb(),
-                color.copy(alpha = a * 0.32f).toArgb(),
-                color.copy(alpha = 0f).toArgb(),
-            ),
-            floatArrayOf(0f, 0.45f, 1f),
-            Shader.TileMode.CLAMP,
-        )
+        glowColors[0] = color.copy(alpha = a).toArgb()
+        glowColors[1] = color.copy(alpha = a * 0.32f).toArgb()
+        glowColors[2] = color.copy(alpha = 0f).toArgb()
+        glowPaint.shader = RadialGradient(x, y, radius, glowColors, glowStops, Shader.TileMode.CLAMP)
         canvas.drawCircle(x, y, radius, glowPaint)
         glowPaint.shader = null
     }
@@ -745,7 +1151,7 @@ private class BoardRenderer {
             val y = 0.5f + h2 * 4.2f + sin(t * 0.47f + h5 * 6.283f) * 0.3f
             val z = (h3 - 0.5f) * (bd + 5f) + cos(t * 0.27f + h6 * 6.283f) * 0.4f
             project(x, y, z, q, 0)
-            if (lastW <= 0.1f) continue
+            if (!lastNearIn || lastW <= 0.1f) continue
             val twinkle = if (st.reducedMotion) 0.5f else 0.5f + 0.5f * sin(t * 1.6f + h6 * 6.283f)
             val a = 0.06f + 0.16f * twinkle
             val r = (0.55f + h4 * 0.75f) * scope.density

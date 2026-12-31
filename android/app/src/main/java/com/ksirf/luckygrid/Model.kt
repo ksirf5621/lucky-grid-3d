@@ -17,17 +17,18 @@ const val MAX_COUNT = 32768 // up to 182 x 181
 
 const val PITCH = 1.035f // block footprint 1.0 + a 0.035 seam
 const val TILE_SIZE = 1.0f
-const val TILE_HEIGHT = 0.42f
-const val BOARD_PAD = 0.42f // board rim around the block grid
-const val BOARD_HEIGHT = 0.34f
+const val TILE_HEIGHT = 0.46f
+const val BOARD_PAD = 0.46f // board rim around the block grid
+const val BOARD_HEIGHT = 0.46f // taller plinth (kept in proportion with the rim)
 
 // Blocks never move off the board: highlighting extrudes them upward.
 const val SELECTED_EXTRA = 0.52f // extra height of the winning block
 const val ROLL_EXTRA = 0.10f // extra height of the rolling candidate
 const val INTRO_EXTRA = -TILE_HEIGHT + 0.015f // intro grows blocks out of the board
-// Already-drawn numbers (this round): the block sinks lower than a normal one
-// and is dimmed; the free numbers stand proud and bright.
-const val DRAWN_SINK = 0.25f
+// Already-drawn numbers (this round): the block ONLY gets shorter (its top
+// drops, its footprint stays the full tile size) and is dimmed; the free
+// numbers stand proud and bright. Never shrunk sideways.
+const val DRAWN_SINK = 0.32f
 
 const val ROLL_DURATION = 2.2f
 const val ROLL_FINAL_WINDOW = 0.32f
@@ -42,6 +43,11 @@ const val DEFAULT_ZOOM = 1f
 // straight down; below PITCH_MIN the camera would dip under the board.
 const val PITCH_MIN = 0.10f
 const val PITCH_MAX = 1.50f
+// Rendered pitch never crosses straight down (where an up-vector of world Y
+// would flip the image); the rubber band stays far from the pole.
+const val PITCH_VIEW_MAX = 1.52f
+const val PITCH_UP_BLEND_START = 1.15f
+const val PITCH_RUBBER_DIM = 0.10f
 // Zoom is relative to the auto-fit distance (1.0 = the whole board fills the
 // stage). Zooming out is soft-limited; zooming in adapts to the grid so a
 // single block of a 182 x 181 board can still be brought up to a readable size.
@@ -312,6 +318,10 @@ class CameraState {
         dragging = true
         yawVel = 0f
         pitchVel = 0f
+        // take hold of the view exactly where it is right now (any flick or
+        // spring still running stops here instead of snapping later)
+        yawRest = yaw
+        pitchRest = pitch
     }
 
     /** 1:1 orbit tracking while the finger is down; yaw is free, pitch is rubber-banded. */
@@ -319,7 +329,7 @@ class CameraState {
         val dyaw = -dxPx * 0.0065f
         val dpitch = -dyPx * 0.005f
         yaw += dyaw
-        pitch = rubberAdd(pitch, dpitch, PITCH_MIN, PITCH_MAX, 0.35f)
+        pitch = rubberAdd(pitch, dpitch, PITCH_MIN, PITCH_MAX, PITCH_RUBBER_DIM)
         yawRest = yaw
         pitchRest = pitch
     }
@@ -345,11 +355,93 @@ class CameraState {
         }
     }
 
+    // ---- two-finger anchored gesture (pinch + pan + twist) ---------------
+    // Mirrors the desktop `TouchGestureOrigin` / `CameraState::gesture_to`:
+    // the board follows the fingers' centroid 1:1, their spread drives the
+    // zoom and their twist turns the camera, all relative to the pose captured
+    // when the second finger went down. Accumulating the per-event angle delta
+    // (wrapped to the short arc) lets the twist go freely past a half turn
+    // without ever snapping the view around.
+    private var gActive = false
+    private var gCentroidX = 0f
+    private var gCentroidY = 0f
+    private var gSpread = 1f
+    private var gLastAngle = 0f
+    private var gYawOffset = 0f
+    private var gYaw = DEFAULT_YAW
+    private var gZoom = DEFAULT_ZOOM
+    private var gPanX = 0f
+    private var gPanZ = 0f
+    private var gWorldPerPx = 0.1f
+
+    fun beginGesture(centroidX: Float, centroidY: Float, spread: Float, angle: Float, worldPerPx: Float) {
+        dragging = false
+        panning = true
+        yawVel = 0f
+        pitchVel = 0f
+        panVelX = 0f
+        panVelZ = 0f
+        gActive = true
+        gCentroidX = centroidX
+        gCentroidY = centroidY
+        gSpread = spread.coerceAtLeast(1f)
+        gLastAngle = angle
+        gYawOffset = 0f
+        gYaw = yaw
+        gZoom = zoomGoal
+        gPanX = panX
+        gPanZ = panZ
+        gWorldPerPx = worldPerPx
+        // the pitch stays exactly where it is for the whole two-finger gesture
+        pitchRest = pitch
+    }
+
+    fun gestureTo(centroidX: Float, centroidY: Float, spread: Float, angle: Float) {
+        if (!gActive) return
+        var dAngle = angle - gLastAngle
+        val pi = Math.PI.toFloat()
+        val tau = pi * 2f
+        while (dAngle > pi) dAngle -= tau
+        while (dAngle < -pi) dAngle += tau
+        gLastAngle = angle
+        gYawOffset += dAngle
+        yaw = gYaw + gYawOffset
+        yawRest = yaw
+        if (gSpread > 1f && spread > 1f) {
+            val ratio = spread / gSpread
+            val want = (gZoom / ratio).coerceIn(zoomMin, zoomMax)
+            zoomGoal = rubberAdd(gZoom, want - gZoom, zoomMin, zoomMax, 0.35f)
+        }
+        val dx = centroidX - gCentroidX
+        val dy = centroidY - gCentroidY
+        val s = sin(yaw)
+        val c = cos(yaw)
+        // screen-right and away-from-camera directions on the ground plane
+        val wx = c * (-dx * gWorldPerPx) + (-s) * (dy * gWorldPerPx)
+        val wz = (-s) * (-dx * gWorldPerPx) + (-c) * (dy * gWorldPerPx)
+        panX = (gPanX + wx).coerceIn(-panBoundsX, panBoundsX)
+        panZ = (gPanZ + wz).coerceIn(-panBoundsZ, panBoundsZ)
+        panGoalX = panX
+        panGoalZ = panZ
+    }
+
+    fun endGesture() {
+        gActive = false
+        panning = false
+        panGoalX = panX
+        panGoalZ = panZ
+        panVelX = 0f
+        panVelZ = 0f
+    }
+
     /** Two-finger pan: the board follows the fingers 1:1 in the ground plane. */
     fun beginPan() {
         panning = true
         panVelX = 0f
         panVelZ = 0f
+        // hold the board where it is so a running pan spring never snaps away
+        panGoalX = panX
+        panGoalZ = panZ
     }
 
     fun panBy(dxPx: Float, dyPx: Float, worldPerPx: Float) {
@@ -366,6 +458,10 @@ class CameraState {
 
     fun endPan() {
         panning = false
+        panGoalX = panX
+        panGoalZ = panZ
+        panVelX = 0f
+        panVelZ = 0f
     }
 
     /** Pinch zoom: [scale] > 1 (fingers apart) zooms in, with soft limits. */
@@ -420,6 +516,11 @@ class CameraState {
         if (abs(pitch - pitchGoal) < 0.0002f && abs(pitchVel) < 0.0002f) {
             pitch = pitchGoal
             pitchVel = 0f
+        }
+        // keep the rendered pitch away from straight-down so the image never flips
+        if (pitch > PITCH_VIEW_MAX) {
+            pitch = PITCH_VIEW_MAX
+            if (pitchVel > 0f) pitchVel = 0f
         }
     }
 

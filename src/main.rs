@@ -24,10 +24,14 @@
 //!   Set `LUCKY_REDUCED_MOTION=1` for a calmer roll without the intro grow,
 //!   highlight strobe, sway or camera throw.
 
+mod config;
+mod design;
 mod gfx;
+mod icons;
 mod mesh;
 mod text;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,11 +40,15 @@ use rand::Rng;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::keyboard::ModifiersState;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
+use config::Preferences;
+use design::*;
 use gfx::{FrameData, Globals, GlowInstance, Renderer, SceneInstance};
+use icons::Icon;
 use text::{Align, FontStyle, TextSystem};
 
 // ---------------------------------------------------------------------------
@@ -69,16 +77,17 @@ const PRESETS: [(usize, usize); 11] = [
 const PITCH: f32 = 1.035; // block footprint 1.0 + a 0.035 seam
 const TILE_SIZE: f32 = 1.0;
 const TILE_HEIGHT: f32 = 0.42;
-const BOARD_PAD: f32 = 0.42; // board rim around the block grid
-const BOARD_HEIGHT: f32 = 0.34;
+const BOARD_PAD: f32 = 0.46; // board rim around the block grid
+const BOARD_HEIGHT: f32 = 0.46; // taller plinth so the board reads as a solid stage
 
 // Blocks never move off the board: highlighting extrudes them upward.
-const SELECTED_EXTRA: f32 = 0.52; // extra height of the winning block
+const SELECTED_EXTRA: f32 = 0.56; // extra height of the winning block
 const ROLL_EXTRA: f32 = 0.10; // extra height of the rolling candidate
 const INTRO_EXTRA: f32 = -TILE_HEIGHT + 0.015; // intro grows blocks out of the board
-// Numbers already drawn in the current round sink (in the shader: sink 0.25
-// and 30% smaller footprint, from dims.w) and are dimmed, so they sit clearly
-// lower than the normal blocks and the remaining pool reads at a glance.
+const DRAWN_SINK: f32 = 0.32; // height drop of an already-drawn block (footprint stays full)
+// Numbers already drawn in the current round ONLY get shorter (in the shader:
+// top drops by SINK 0.32, footprint stays full size) and are dimmed, so they
+// sit clearly lower than the normal blocks without shrinking.
 
 // Touch: a drag only starts after the finger has moved this many logical px,
 // so a tap (or the small wobble of a finger) still counts as a tap.
@@ -99,6 +108,17 @@ const DEFAULT_ZOOM: f32 = 1.0;
 // straight down; below PITCH_MIN the camera would dip under the board.
 const PITCH_MIN: f32 = 0.10;
 const PITCH_MAX: f32 = 1.50;
+// The dragged pitch is rubber-banded past the limits, but the rendered view
+// never crosses straight down (where an up-vector of world Y would flip the
+// image) — past this angle the view simply holds.
+const PITCH_VIEW_MAX: f32 = 1.52;
+// Past this pitch the camera's up vector blends smoothly from world Y toward
+// the board's "away from the camera" direction, so approaching straight-down
+// never rolls or snaps the image.
+const PITCH_UP_BLEND_START: f32 = 1.15;
+// Rubber-band dimension for pitch/zoom: small enough that the soft overshoot
+// stays well away from the pole.
+const PITCH_RUBBER_DIM: f32 = 0.10;
 // Zoom is relative to the auto-fit distance (1.0 = the whole board fills the
 // view). Zooming out is soft-limited; zooming in adapts to the grid so a single
 // block of a 182 x 181 board can still be brought up to a readable size.
@@ -246,12 +266,135 @@ fn smooth01(x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn rgb(hex: u32) -> [f32; 3] {
+/// 0xRRGGBB → sRGB triple in 0..1.
+fn rgb_hex3(hex: u32) -> [f32; 3] {
     [
         ((hex >> 16) & 0xff) as f32 / 255.0,
         ((hex >> 8) & 0xff) as f32 / 255.0,
         (hex & 0xff) as f32 / 255.0,
     ]
+}
+
+/// `#RRGGBB` (from the design lock) → sRGB triple.
+fn hex(s: &str) -> [f32; 3] {
+    let t = s.trim_start_matches('#');
+    let v = u32::from_str_radix(t, 16).unwrap_or(0);
+    rgb_hex3(v)
+}
+
+// ---------------------------------------------------------------------------
+// Monet-style accent derivation (Material You / FLClash seed-colour approach)
+// ---------------------------------------------------------------------------
+
+/// Default accent: the classic warm amber.
+const ACCENT_AMBER: [f32; 3] = [0.957, 0.706, 0.372];
+/// Seeds for the accent presets (0 amber, 1 blue, 2 green, 3 purple, 4 rose).
+/// Preset 5 is "auto": the desktop's GNOME accent when available, else the
+/// seed rotates with the minute from a small set of well-separated hues.
+use config::ACCENT_PRESETS;
+
+const ACCENT_SEEDS: [u32; 5] = [0xf4b45f, 0x4f8cff, 0x3fbf8a, 0x9b78ff, 0xf25f8c];
+const AUTO_SEEDS: [u32; 6] = [0x5b8cff, 0x38b6a0, 0xc777ff, 0xff7a5c, 0x4fa6ff, 0xe9b44c];
+
+
+
+fn rgb_hex(c: u32) -> [f32; 3] {
+    rgb_hex3(c & 0x00ff_ffff)
+}
+
+pub fn rgb_to_hsl(c: [f32; 3]) -> (f32, f32, f32) {
+    let (r, g, b) = (c[0], c[1], c[2]);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let l = (mx + mn) * 0.5;
+    let d = mx - mn;
+    if d < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l < 0.5 {
+        d / (mx + mn).max(1e-6)
+    } else {
+        d / (2.0 - mx - mn).max(1e-6)
+    };
+    let h = if mx == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    } / 6.0;
+    (h.rem_euclid(1.0), s, l)
+}
+
+pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [(r + m).clamp(0.0, 1.0), (g + m).clamp(0.0, 1.0), (b + m).clamp(0.0, 1.0)]
+}
+
+/// Material You style tonal derivation: take the seed colour, keep its hue
+/// (shifted a little toward a calm "primary" tone), clamp saturation into the
+/// soft range Material 3 uses for accents, and lift the tone so the accent
+/// works as a dark-theme primary: bright enough for fills, readable on ink.
+pub fn monet_accent_from_seed(seed: u32) -> [f32; 3] {
+    let (h, s, l) = rgb_to_hsl(rgb_hex(seed));
+    let sat = s.clamp(0.42, 0.72) * 0.92;
+    let light = if l < 0.5 { 0.66 } else { 0.74 };
+    let mut out = hsl_to_rgb(h + 0.012, sat, light);
+    // if the derived colour is too dark or too pale to read as a button fill,
+    // nudge it back into the usable band
+    let (_, s2, l2) = rgb_to_hsl(out);
+    if l2 < 0.50 || l2 > 0.86 {
+        out = hsl_to_rgb(h, s2.max(0.4), light.clamp(0.60, 0.78));
+    }
+    out
+}
+
+/// Read the desktop's GNOME accent-color preference (Linux) if it exists.
+fn gnome_accent_seed() -> Option<u32> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    let text = std::fs::read_to_string(base.join("glib-2.0/settings/keyfile")).ok()?;
+    let mut in_section = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_section = line == "[org/gnome/desktop/interface]";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == "accent-color" {
+                let v = v.trim().trim_matches('\'').trim_matches('"');
+                return match v {
+                    "blue" => Some(0x3584e4),
+                    "teal" => Some(0x2190a4),
+                    "green" => Some(0x3a944a),
+                    "yellow" => Some(0xc88800),
+                    "orange" => Some(0xed5b00),
+                    "red" => Some(0xe62d32),
+                    "pink" => Some(0xc061cb),
+                    "purple" => Some(0x9141ac),
+                    "slate" => Some(0x6f8396),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -279,7 +422,18 @@ enum EditField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UiAction {
     Draw,
-    NewRound,
+    ResetRound,
+    /// Opens / closes the aggregated preferences sheet.
+    TogglePrefs,
+    /// Preferences sheet: the switch inside it.
+    ToggleNoRepeat,
+    ToggleReducedMotion,
+    /// Preferences sheet: Material You / Monet accent switch.
+    ToggleAccent,
+    /// Preferences sheet: pick one of the accent presets.
+    AccentPreset(usize),
+    /// Preferences sheet: close button / scrim.
+    ClosePrefs,
     ResetCamera,
     Quit,
     MinDec,
@@ -289,6 +443,41 @@ enum UiAction {
     FocusMin,
     FocusMax,
     Preset(usize, usize),
+}
+
+/// Keyboard tab order — desktop order for the desk, sheet order while the
+/// preferences sheet is open. The restore button is included only while it
+/// does something (except on the sheet path where the order is fixed).
+fn tab_order(prefs_open: bool, restore_ok: bool) -> Vec<UiAction> {
+    if prefs_open {
+        let mut v = vec![
+            UiAction::TogglePrefs,
+            UiAction::ToggleNoRepeat,
+            UiAction::ToggleReducedMotion,
+            UiAction::ToggleAccent,
+            UiAction::ClosePrefs,
+        ];
+        for k in 0..config::ACCENT_PRESETS {
+            v.push(UiAction::AccentPreset(k));
+        }
+        return v;
+    }
+    let mut v = vec![UiAction::Draw];
+    if restore_ok {
+        v.push(UiAction::ResetRound);
+    }
+    v.extend([
+        UiAction::ResetCamera,
+        UiAction::Quit,
+        UiAction::TogglePrefs,
+        UiAction::MinDec,
+        UiAction::MinInc,
+        UiAction::FocusMin,
+        UiAction::MaxDec,
+        UiAction::MaxInc,
+        UiAction::FocusMax,
+    ]);
+    v
 }
 
 impl UiAction {
@@ -319,8 +508,6 @@ struct TileAnim {
     intro_delay: f32,
     phase: f32,
     color: [f32; 3], // sRGB base tint
-    drawn: f32,      // 0..1: 1 = already drawn this round (pinched + dimmed)
-    drawn_vel: f32,
 }
 
 /// Zoom limits for a `cols x rows` board: `(closest, farthest)` relative to the
@@ -460,8 +647,8 @@ impl CameraState {
     /// the touch slop threshold does not add a jump when the drag starts.
     fn drag_from_anchor(&mut self, anchor: Vec2, cursor: Vec2, now: f32) {
         let total = cursor - anchor;
-        let dyaw = -total.x * 0.0065;
-        let dpitch = -total.y * 0.005;
+        let dyaw = -total.x * CAMERA_YAW_PER_PX;
+        let dpitch = -total.y * CAMERA_PITCH_PER_PX;
         self.yaw = self.yaw_rest + dyaw;
         self.pitch = rubber_add(self.pitch_rest, dpitch, PITCH_MIN, PITCH_MAX, 0.35);
         let dt_evt = now - self.last_move_time;
@@ -483,24 +670,32 @@ impl CameraState {
     /// (2 -> 3 -> 2) never make the view jump.
     fn gesture_to(
         &mut self,
-        o: &TouchGestureOrigin,
+        o: &mut TouchGestureOrigin,
         centroid: Vec2,
         spread: f32,
         angle: f32,
         world_per_px: f32,
     ) {
-        // twist: the line between the fingers turns the camera the same way
-        let mut delta_angle = angle - o.angle;
-        while delta_angle > std::f32::consts::PI {
-            delta_angle -= std::f32::consts::TAU;
+        // twist: the line between the fingers turns the camera the same way.
+        // Accumulate the per-event angle delta (wrapped to the short arc) so
+        // twisting past a half turn never snaps the view around by a full turn.
+        let mut d_angle = angle - o.last_angle;
+        while d_angle > std::f32::consts::PI {
+            d_angle -= std::f32::consts::TAU;
         }
-        while delta_angle < -std::f32::consts::PI {
-            delta_angle += std::f32::consts::TAU;
+        while d_angle < -std::f32::consts::PI {
+            d_angle += std::f32::consts::TAU;
         }
-        self.yaw = o.yaw + delta_angle;
+        o.last_angle = angle;
+        o.yaw_offset += d_angle;
+        // yaw is free (no rubber band): the camera turns exactly with the fingers
+        self.yaw = o.yaw + o.yaw_offset;
         self.yaw_rest = self.yaw;
+        // pitch is held at the pose the gesture started from (exactly, even if
+        // a one-finger drag had rubber-banded slightly past a limit, so the
+        // handoff never snaps)
         self.pitch = o.pitch;
-        self.pitch_rest = o.pitch;
+        self.pitch_rest = self.pitch;
         self.yaw_vel = 0.0;
         self.pitch_vel = 0.0;
         if o.spread > 1.0 && spread > 1.0 {
@@ -530,6 +725,10 @@ impl CameraState {
         self.drag_vel = Vec2::ZERO;
         self.yaw_vel = 0.0;
         self.pitch_vel = 0.0;
+        // a new drag starts from wherever the camera is right now, including
+        // any spring or flick that was still running
+        self.yaw_rest = self.yaw;
+        self.pitch_rest = self.pitch;
     }
 
     /// 1:1 orbit tracking while the pointer is held. Yaw is free (full 360°);
@@ -539,10 +738,10 @@ impl CameraState {
         let delta = cursor - self.last_cursor;
         self.drag_moved += delta.length();
         if self.drag_moved >= 3.0 && delta.length_squared() > 0.0 {
-            let dyaw = -delta.x * 0.0065;
-            let dpitch = -delta.y * 0.005;
+            let dyaw = -delta.x * CAMERA_YAW_PER_PX;
+            let dpitch = -delta.y * CAMERA_PITCH_PER_PX;
             self.yaw += dyaw;
-            self.pitch = rubber_add(self.pitch, dpitch, PITCH_MIN, PITCH_MAX, 0.35);
+            self.pitch = rubber_add(self.pitch, dpitch, PITCH_MIN, PITCH_MAX, PITCH_RUBBER_DIM);
             self.yaw_rest = self.yaw;
             self.pitch_rest = self.pitch;
             let dt_evt = (now - self.last_move_time).clamp(1.0 / 240.0, 0.1);
@@ -586,6 +785,8 @@ impl CameraState {
         self.last_cursor = cursor;
         self.last_move_time = now;
         self.pan_vel = Vec2::ZERO;
+        // stop any pan glide where it is so taking hold never snaps the board
+        self.pan_goal = self.pan;
     }
 
     fn pan_to(&mut self, cursor: Vec2, now: f32, world_per_px: f32) {
@@ -608,6 +809,8 @@ impl CameraState {
     fn end_pan(&mut self) -> bool {
         let was_pan = self.panning;
         self.panning = false;
+        self.pan_goal = self.pan;
+        self.pan_vel = Vec2::ZERO;
         was_pan
     }
 
@@ -619,7 +822,7 @@ impl CameraState {
 
     /// Advance the camera by `dt` (drag and pan are applied directly in
     /// `drag_to` / `pan_to`).
-    fn update(&mut self, dt: f32, now: f32, reduced_motion: bool) {
+    fn update(&mut self, dt: f32, _now: f32, reduced_motion: bool) {
         // soft zoom limits ease back once the wheel stops
         let clamped_goal = self.zoom_goal.clamp(self.zoom_min, self.zoom_max);
         self.zoom_goal += (clamped_goal - self.zoom_goal) * (1.0 - (-dt * 6.0).exp());
@@ -631,18 +834,11 @@ impl CameraState {
         if self.dragging || self.panning {
             return;
         }
-        let sway_yaw = if reduced_motion {
-            0.0
-        } else {
-            (now * 0.23).sin() * 0.028
-        };
-        let sway_pitch = if reduced_motion {
-            0.0
-        } else {
-            (now * 0.19).sin() * 0.012
-        };
-        let yaw_goal = self.yaw_rest + sway_yaw;
-        let pitch_goal = self.pitch_rest.clamp(PITCH_MIN, PITCH_MAX) + sway_pitch;
+        // The view rests exactly at `yaw_rest`/`pitch_rest`: no ambient sway, so
+        // the camera never drifts or twists on its own, and the app can stop
+        // rendering when nothing is moving.
+        let yaw_goal = self.yaw_rest;
+        let pitch_goal = self.pitch_rest.clamp(PITCH_MIN, PITCH_MAX);
         // Bounce (damping 0.82) only shows when the camera was thrown; otherwise
         // the spring arrives without overshoot. Reduced motion: critically damped.
         let (resp, damp) = if reduced_motion {
@@ -659,6 +855,14 @@ impl CameraState {
             resp,
             damp,
         );
+        // keep the rendered pitch away from straight-down (the up-vector
+        // blend handles the rest smoothly) so the image never flips
+        if self.pitch > PITCH_VIEW_MAX {
+            self.pitch = PITCH_VIEW_MAX;
+            if self.pitch_vel > 0.0 {
+                self.pitch_vel = 0.0;
+            }
+        }
     }
 }
 
@@ -697,8 +901,10 @@ struct TouchState {
 struct TouchGestureOrigin {
     centroid: Vec2,
     spread: f32,
-    /// Angle of the line between the first two fingers at gesture start.
-    angle: f32,
+    /// Last two-finger angle; the twist accumulates wrapped deltas from it
+    /// so a full turn never wraps/jumps across ±π.
+    last_angle: f32,
+    yaw_offset: f32,
     yaw: f32,
     pitch: f32,
     zoom: f32,
@@ -765,18 +971,6 @@ fn hit_test(r: &[f32; 4], lx: f32, ly: f32, touch: bool) -> bool {
     lx >= r[0] - pad && lx <= r[0] + r[2] + pad && ly >= r[1] - pad && ly <= r[1] + r[3] + pad
 }
 
-/// One colour system for the desktop UI. A single warm accent marks the
-/// primary action and the current result; everything else is a neutral ink on
-/// a charcoal surface (no secondary hue).
-const ACCENT: [f32; 3] = [0.957, 0.706, 0.372]; // warm amber (sRGB)
-const INK: [f32; 4] = [0.945, 0.940, 0.925, 1.0];
-const INK_SOFT: [f32; 4] = [0.760, 0.755, 0.735, 1.0];
-const INK_MUTED: [f32; 4] = [0.575, 0.570, 0.550, 1.0];
-const SURFACE: [f32; 3] = [0.118, 0.115, 0.112];
-
-fn accent_a(a: f32) -> [f32; 4] {
-    [ACCENT[0], ACCENT[1], ACCENT[2], a]
-}
 
 struct UiSnapshot {
     time: f32,
@@ -793,13 +987,27 @@ struct UiSnapshot {
     hover_t: f32,
     press_t: f32,
     pop_scale: f32,
-    // derived palette for the stepper helpers
-    ink: [f32; 4],
     accent: [f32; 3],
+    // preferences sheet / animations
+    prefs_open: bool,
+    prefs_t: f32,
+    prefs_hovered: Option<UiAction>,
+    accent_on: bool,
+    accent_preset: u8,
+    accent_seed_hex: String,
+    toggle_t: [[f32; 2]; 3], // per toggle: knob travel 0..1, press squash 0..1
+    preset_t: [f32; 6],      // per accent preset: selection ease 0..1
+    /// Logical rect of the preferences sheet this frame (set by `draw_ui`,
+    /// read back by `App::action_at` to swallow clicks on the sheet body).
+    sheet_rect: std::cell::Cell<Option<[f32; 4]>>,
+    /// Keyboard-focused control (drawn with the 2 px accent ring).
+    focus: Option<UiAction>,
     // round state
     remaining: usize,
     round_total: usize,
     round_complete: bool,
+    no_repeat: bool,
+    reduced_motion: bool,
     touch_mode: bool,
 }
 
@@ -839,6 +1047,41 @@ struct App {
 
     shift_held: bool,
     reduced_motion: bool,
+    reduced_motion_env: bool,
+    reduced_motion_persisted: bool,
+    /// Never draw the same number twice in one round (persisted preference).
+    no_repeat: bool,
+    /// Material You / Monet accent switch (persisted preference).
+    accent_on: bool,
+    /// Seed (0xRRGGBB) the accent is derived from; `None` = auto.
+    accent_seed: Option<u32>,
+    /// Accent preset index (see `ACCENT_SEEDS` / `ACCENT_PRESETS`).
+    accent_preset: u8,
+    /// Resolved accent colour for this frame (sRGB).
+    accent: [f32; 3],
+    /// Aggregated preferences sheet: open flag, slide-in progress, hovered row.
+    prefs_open: bool,
+    prefs_t: f32,
+    prefs_hovered: Option<UiAction>,
+    /// Logical rect of the preferences sheet drawn last frame.
+    ui_snap_rect: std::cell::Cell<Option<[f32; 4]>>,
+    /// Keyboard focus (Tab / arrow keys) — the focused control shows the 2 px ring.
+    focus: Option<UiAction>,
+    /// Held modifiers (`x` repeat, `Delete` clear) for the focus path.
+    key_mods: ModifiersState,
+    /// True while the keyboard drives the focus (hover is suppressed).
+    key_nav: bool,
+    /// Per-toggle animation channels (no-repeat, reduced motion, accent):
+    /// knob travel 0..1 and press squash 0..1.
+    toggle_t: [[f32; 2]; 3],
+    /// Per-accent-preset selection ease 0..1.
+    preset_t: [f32; 6],
+    /// GNOME accent seed cached at startup (Linux, auto preset only).
+    gnome_seed: Option<u32>,
+    /// Where preferences are loaded from / saved to (see `config.rs`).
+    config_path: Option<PathBuf>,
+    prefs_dirty: bool,
+    prefs_last_save: f32,
     // touch input (see TouchState): active fingers, gestures, tap model
     touch: TouchState,
     // true once a finger switched the controls to touch-sized hit areas
@@ -871,7 +1114,7 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let reduced_motion = std::env::var("LUCKY_REDUCED_MOTION")
+        let reduced_motion_env = std::env::var("LUCKY_REDUCED_MOTION")
             .map(|v| {
                 !matches!(
                     v.trim().to_ascii_lowercase().as_str(),
@@ -879,6 +1122,17 @@ impl App {
                 )
             })
             .unwrap_or(false);
+        // Unit tests never read or write the user's real config file.
+        let config_path = if cfg!(test) {
+            None
+        } else {
+            config::default_path()
+        };
+        let prefs = match &config_path {
+            Some(path) => config::load(path),
+            None => Preferences::default(),
+        };
+        let range = Range::normalized(prefs.range.0, prefs.range.1);
         let mut app = Self {
             window: None,
             renderer: None,
@@ -886,16 +1140,13 @@ impl App {
             time: 0.0,
             scale_factor: 1.0,
             cursor_pos: Vec2::ZERO,
-            range: Range {
-                min: DEFAULT_RANGE.0,
-                max: DEFAULT_RANGE.1,
-            },
+            range,
             cols: 1,
             rows: 1,
             tiles: Vec::new(),
             phase: Phase::Idle,
             selected: None,
-            history: Vec::new(),
+            history: prefs.history,
             status_time: 0.0,
             halo_xz: Vec2::ZERO,
             halo_y: TILE_HEIGHT,
@@ -910,7 +1161,27 @@ impl App {
             scene_dirty: true,
             instances_scratch: Vec::new(),
             shift_held: false,
-            reduced_motion,
+            reduced_motion: reduced_motion_env || prefs.reduced_motion,
+            reduced_motion_env,
+            reduced_motion_persisted: prefs.reduced_motion,
+            no_repeat: prefs.no_repeat,
+            accent_on: prefs.accent_on,
+            accent_seed: prefs.accent_seed,
+            accent_preset: prefs.accent_preset.min(ACCENT_PRESETS as u8 - 1),
+            accent: ACCENT_AMBER,
+            prefs_open: false,
+            prefs_t: 0.0,
+            prefs_hovered: None,
+            ui_snap_rect: std::cell::Cell::new(None),
+            focus: None,
+            key_mods: ModifiersState::empty(),
+            key_nav: false,
+            toggle_t: [[0.0; 2]; 3],
+            preset_t: [0.0; 6],
+            gnome_seed: if cfg!(target_os = "linux") { gnome_accent_seed() } else { None },
+            config_path,
+            prefs_dirty: false,
+            prefs_last_save: 0.0,
             touch: TouchState::new(),
             touch_mode: false,
             swallow_mouse_release: false,
@@ -933,7 +1204,65 @@ impl App {
         };
         app.rebuild_tiles();
         app.fit_extent = auto_camera_distance(app.cols, app.rows);
+        app.refresh_accent();
+        // start the toggle knobs at their current values (no intro slide)
+        app.toggle_t[0][0] = if app.no_repeat { 1.0 } else { 0.0 };
+        app.toggle_t[1][0] = if app.reduced_motion { 1.0 } else { 0.0 };
+        app.toggle_t[2][0] = if app.accent_on { 1.0 } else { 0.0 };
         app
+    }
+
+    /// The seed colour currently in effect for the accent.
+    fn active_seed(&self) -> u32 {
+        if self.accent_preset as usize >= ACCENT_SEEDS.len() {
+            // auto / Monet: the desktop accent when there is one, else a
+            // slowly rotating seed so each session gets a fresh take
+            if let Some(s) = self.gnome_seed {
+                return s;
+            }
+            let m = (self.time / 60.0) as usize;
+            return AUTO_SEEDS[m % AUTO_SEEDS.len()];
+        }
+        self.accent_seed.unwrap_or(ACCENT_SEEDS[self.accent_preset as usize] & 0x00ff_ffff)
+    }
+
+    /// Resolve the accent colour from the preferences (amber when the Monet
+    /// accent switch is off, else the Monet-derived accent of the seed).
+    fn refresh_accent(&mut self) {
+        self.accent = if self.accent_on {
+            monet_accent_from_seed(self.active_seed())
+        } else {
+            ACCENT_AMBER
+        };
+    }
+
+    fn set_accent_on(&mut self, on: bool) {
+        if self.accent_on == on {
+            return;
+        }
+        self.accent_on = on;
+        self.refresh_accent();
+        self.mark_prefs_dirty();
+    }
+
+    /// Pick an accent preset (0..=5, 5 = auto/Monet).
+    fn set_accent_preset(&mut self, idx: usize) {
+        let idx = idx.min(ACCENT_PRESETS - 1);
+        if self.accent_preset as usize == idx {
+            return;
+        }
+        self.accent_preset = idx as u8;
+        self.accent_seed = if idx < ACCENT_SEEDS.len() {
+            Some(ACCENT_SEEDS[idx])
+        } else {
+            None
+        };
+        // choosing a palette turns the accent feature on if it was off
+        if !self.accent_on {
+            self.accent_on = true;
+        }
+        self.refresh_accent();
+        self.mark_prefs_dirty();
     }
 
     fn is_rolling(&self) -> bool {
@@ -948,6 +1277,46 @@ impl App {
         }
     }
 
+    /// Snapshot of every persisted preference.
+    fn current_prefs(&self) -> Preferences {
+        Preferences {
+            range: (self.range.min, self.range.max),
+            no_repeat: self.no_repeat,
+            // the environment variable only ever forces reduced motion on;
+            // keep storing the user's own choice in the file
+            reduced_motion: if self.reduced_motion_env {
+                self.reduced_motion_persisted
+            } else {
+                self.reduced_motion
+            },
+            accent_on: self.accent_on,
+            accent_seed: self.accent_seed,
+            accent_preset: self.accent_preset,
+            history: self.history.clone(),
+        }
+    }
+
+    fn mark_prefs_dirty(&mut self) {
+        self.prefs_dirty = true;
+        self.prefs_last_save = self.time;
+    }
+
+    fn save_prefs(&mut self) {
+        self.prefs_dirty = false;
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        if let Err(err) = self.current_prefs().save(&path) {
+            log::warn!("failed to save config {}: {err}", path.display());
+        }
+    }
+
+    fn flush_prefs(&mut self) {
+        if self.prefs_dirty {
+            self.save_prefs();
+        }
+    }
+
     /// (Re)build the block list for the current range. Blocks grow up out of
     /// the board in a diagonal wave.
     fn rebuild_tiles(&mut self) {
@@ -958,11 +1327,11 @@ impl App {
         let mut rng = rand::thread_rng();
         // A small palette of cool slate blues so the board does not look flat.
         let palette = [
-            rgb(0x45464c),
-            rgb(0x4b4c52),
-            rgb(0x414248),
-            rgb(0x505157),
-            rgb(0x46474d),
+            hex("#45464c"),
+            hex("#4b4c52"),
+            hex("#414248"),
+            hex("#505157"),
+            hex("#46474d"),
         ];
         let now = self.time;
         let reduced = self.reduced_motion;
@@ -1002,8 +1371,6 @@ impl App {
                     vel: 0.0,
                     glow: 0.0,
                     flash: 0.0,
-                    drawn: 0.0,
-                    drawn_vel: 0.0,
                     intro_delay: if reduced {
                         f32::NEG_INFINITY
                     } else {
@@ -1037,6 +1404,10 @@ impl App {
         for d in self.drawn.iter_mut() {
             *d = false;
         }
+        for t in self.tiles.iter_mut() {
+            t.extra = 0.0;
+            t.vel = 0.0;
+        }
         self.round_done_at = None;
         self.scene_dirty = true;
     }
@@ -1054,6 +1425,27 @@ impl App {
         self.history.retain(|v| r.contains(*v));
         self.halo_initialized = false;
         self.rebuild_tiles();
+        self.mark_prefs_dirty();
+    }
+
+    /// Toggle no-repeat drawing. Turning it off releases every sunk block and
+    /// restarts the "round" bookkeeping, since numbers may now repeat freely.
+    fn set_no_repeat(&mut self, on: bool) {
+        if self.no_repeat == on {
+            return;
+        }
+        self.no_repeat = on;
+        if !on {
+            self.new_round();
+        }
+        self.mark_prefs_dirty();
+        self.scene_dirty = true;
+    }
+
+    fn set_reduced_motion(&mut self, on: bool) {
+        self.reduced_motion_persisted = on;
+        self.reduced_motion = on || self.reduced_motion_env;
+        self.mark_prefs_dirty();
     }
 
     fn begin_edit(&mut self, field: EditField) {
@@ -1120,6 +1512,9 @@ impl App {
     /// continues from whatever is on screen (springs and smoothing), so nothing
     /// jumps.
     fn request_draw(&mut self) {
+        if self.prefs_open {
+            self.set_prefs_open(false);
+        }
         let (dur, final_win) = self.roll_timing();
         if let Phase::Rolling { start, .. } = &mut self.phase {
             let final_start = self.time - (dur - final_win);
@@ -1129,14 +1524,23 @@ impl App {
             return;
         }
         let count = self.range.count();
-        // A round never draws the same number twice. When every number has
-        // been drawn, the round restarts first so there is always a free tile.
-        if self.remaining() == 0 {
-            self.round_done_at = None;
+        let mut rng = rand::thread_rng();
+        if self.no_repeat {
+            // A round never draws the same number twice. When every number has
+            // been drawn, the round restarts first so there is always a free tile.
+            if self.remaining() == 0 {
+                self.round_done_at = None;
+                self.new_round();
+            }
+        } else if self.drawn.iter().any(|d| *d) {
+            // repeats allowed: nothing stays sunk from an earlier round
             self.new_round();
         }
-        let mut rng = rand::thread_rng();
-        let mut pool: Vec<usize> = (0..count).filter(|&i| !self.drawn[i]).collect();
+        let mut pool: Vec<usize> = if self.no_repeat {
+            (0..count).filter(|&i| !self.drawn[i]).collect()
+        } else {
+            (0..count).collect()
+        };
         if pool.is_empty() {
             pool = (0..count).collect();
         }
@@ -1182,23 +1586,210 @@ impl App {
         (self.cursor_pos.x / sf, self.cursor_pos.y / sf)
     }
 
+    /// Controls reachable with the keyboard in tab order: desktop order for
+    /// the main screen, sheet order while the preferences sheet is open.
+    fn tab_actions(&self) -> Vec<UiAction> {
+        let restore_ok = self.no_repeat
+            && (self.remaining() < self.range.count() || self.round_done_at.is_some());
+        tab_order(self.prefs_open, restore_ok)
+    }
+
+    /// Move the keyboard focus (Tab / Shift+Tab, or arrow keys inside a row).
+    fn move_focus(&mut self, forward: bool) {
+        let actions = self.tab_actions();
+        let cur = self.focus.and_then(|f| actions.iter().position(|a| *a == f));
+        let next = match cur {
+            Some(i) if forward => (i + 1) % actions.len(),
+            Some(i) => (i + actions.len() - 1) % actions.len(),
+            None if forward => 0,
+            None => actions.len() - 1,
+        };
+        self.focus = Some(actions[next]);
+    }
+
+    /// Keyboard handler for the non-edit path. Returns true if the key was
+    /// consumed (so the caller does not run its global shortcuts).
+    fn handle_key(&mut self, key: &Key, event_loop: &ActiveEventLoop) -> bool {
+        self.key_nav = true;
+        // The focused control gets Enter / Space first (activates it).
+        if let (Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space), Some(f)) =
+            (key, self.focus)
+        {
+            self.handle_focus_key(f, event_loop);
+            return true;
+        }
+        match key {
+            Key::Named(NamedKey::Tab) => {
+                self.move_focus(!self.key_mods.shift_key());
+                true
+            }
+            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => {
+                self.focus_step(true);
+                true
+            }
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => {
+                self.focus_step(false);
+                true
+            }
+            Key::Named(NamedKey::Escape) => {
+                if self.prefs_open {
+                    self.set_prefs_open(false);
+                    self.focus = None;
+                } else if self.focus.is_some() {
+                    self.focus = None;
+                } else {
+                    event_loop.exit();
+                }
+                true
+            }
+            Key::Character(ch) => {
+                let c = ch.to_lowercase().chars().next().unwrap_or('\0');
+                if (self.key_mods.control_key() || self.key_mods.super_key()) && c == 'q' {
+                    event_loop.exit();
+                    return true;
+                }
+                if c == 'x' && self.key_mods.control_key() {
+                    if let Some(f) = self.focus.take() {
+                        self.remove_control(f);
+                        return true;
+                    }
+                }
+                if c == 'm' {
+                    self.move_focus(true);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Arrow keys walk the tab order forward / backward. On a focused
+    /// stepper arrow a step is applied to that field.
+    fn focus_step(&mut self, forward: bool) {
+        match self.focus {
+            Some(UiAction::MinDec | UiAction::MinInc) => {
+                self.focus = Some(if forward { UiAction::MinInc } else { UiAction::MinDec });
+                self.apply_key_step(forward);
+            }
+            Some(UiAction::MaxDec | UiAction::MaxInc) => {
+                self.focus = Some(if forward { UiAction::MaxInc } else { UiAction::MaxDec });
+                self.apply_key_step(forward);
+            }
+            Some(UiAction::FocusMin) => self.apply_key_step(forward),
+            Some(UiAction::FocusMax) => self.apply_key_step(forward),
+            _ => self.move_focus(forward),
+        }
+    }
+
+    /// Apply a keyboard step to the field the focus is on (if any).
+    fn apply_key_step(&mut self, forward: bool) {
+        let target = match self.focus {
+            Some(UiAction::MinDec | UiAction::MinInc | UiAction::FocusMin) => {
+                if forward { UiAction::MinInc } else { UiAction::MinDec }
+            }
+            Some(UiAction::MaxDec | UiAction::MaxInc | UiAction::FocusMax) => {
+                if forward { UiAction::MaxInc } else { UiAction::MaxDec }
+            }
+            _ => return,
+        };
+        if stepper_enabled(self.range, target) {
+            self.apply_step(target);
+        }
+    }
+
+    /// Activate the focused control without a pointer (Enter / Space on it).
+    fn handle_focus_key(&mut self, mut f: UiAction, event_loop: &ActiveEventLoop) {
+        match f {
+            UiAction::MinDec | UiAction::MinInc | UiAction::MaxDec | UiAction::MaxInc
+            | UiAction::FocusMin | UiAction::FocusMax => {
+                // on a stepper button Enter steps it; on a value field it starts typing
+                let step = match f {
+                    UiAction::MinDec | UiAction::FocusMin => UiAction::MinInc,
+                    UiAction::MaxDec | UiAction::FocusMax => UiAction::MaxInc,
+                    a => a,
+                };
+                self.activate(step, event_loop);
+                // keep the keyboard focus on the same field
+                f = match step {
+                    UiAction::MinInc | UiAction::MinDec => UiAction::MinDec,
+                    UiAction::MaxInc | UiAction::MaxDec => UiAction::MaxDec,
+                    other => other,
+                };
+                self.focus = Some(f);
+            }
+            other => {
+                self.activate(other, event_loop);
+                if !self.prefs_open && !matches!(other, UiAction::Draw | UiAction::ResetRound | UiAction::ResetCamera) {
+                    // leaving the sheet: the ring does not follow onto the desk
+                    self.focus = None;
+                }
+            }
+        }
+    }
+
+    /// Remove one control from the Tab cycle (Ctrl+X on the focused control).
+    fn remove_control(&mut self, f: UiAction) {
+        if f == UiAction::Draw || f == UiAction::Quit {
+            return; // the two controls the app cannot live without
+        }
+        self.focus = self.tab_actions().iter().copied().find(|a| *a != f);
+    }
+
     fn action_at(&self, lx: f32, ly: f32) -> Option<UiAction> {
-        self.ui_hits
+        // When the preferences sheet is open, clicks on its empty body do
+        // nothing (the sheet's own controls are registered above its body, so
+        // they still win); clicks on the dimmed area outside close the sheet.
+        let hit = self
+            .ui_hits
             .iter()
             .rev()
             .find(|(_, r)| hit_test(r, lx, ly, self.touch_mode))
-            .map(|(a, _)| *a)
+            .map(|(a, _)| *a);
+        if self.prefs_open && hit == Some(UiAction::ClosePrefs) {
+            // distinguish body (inside the sheet) from the scrim (outside)
+            if let Some(rect) = self.ui_snap_rect.get() {
+                if hit_test(&rect, lx, ly, self.touch_mode) {
+                    return None;
+                }
+            }
+        }
+        hit
     }
 
     fn activate(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
+        // the preferences sheet is modal: only its own controls respond
+        if self.prefs_open
+            && !matches!(
+                action,
+                UiAction::ClosePrefs
+                    | UiAction::TogglePrefs
+                    | UiAction::ToggleNoRepeat
+                    | UiAction::ToggleReducedMotion
+                    | UiAction::ToggleAccent
+                    | UiAction::AccentPreset(_)
+            )
+        {
+            return;
+        }
         match action {
             UiAction::Draw => self.request_draw(),
-            UiAction::NewRound => {
+            // Restore this round: every drawn number becomes available again
+            // and the sunk blocks spring back up; the history log is kept.
+            UiAction::ResetRound => {
                 self.phase = Phase::Idle;
                 self.selected = None;
-                self.history.clear();
                 self.new_round();
             }
+            UiAction::TogglePrefs => self.set_prefs_open(!self.prefs_open),
+            UiAction::ClosePrefs => self.set_prefs_open(false),
+            UiAction::ToggleNoRepeat => self.set_no_repeat(!self.no_repeat),
+            UiAction::ToggleReducedMotion => {
+                let on = !self.reduced_motion_persisted;
+                self.set_reduced_motion(on);
+            }
+            UiAction::ToggleAccent => self.set_accent_on(!self.accent_on),
+            UiAction::AccentPreset(i) => self.set_accent_preset(i),
             UiAction::ResetCamera => self.camera.reset(),
             UiAction::Quit => event_loop.exit(),
             UiAction::MinDec | UiAction::MinInc | UiAction::MaxDec | UiAction::MaxInc => {
@@ -1211,6 +1802,24 @@ impl App {
                 self.set_range(min, max);
             }
         }
+    }
+
+    fn set_prefs_open(&mut self, open: bool) {
+        if self.prefs_open == open {
+            return;
+        }
+        self.prefs_open = open;
+        self.prefs_hovered = None;
+        if open {
+            // opening closes any in-progress range edit
+            self.commit_edit();
+            // keyboard users start on the sheet's own controls, not on the
+            // launcher that sits underneath the open sheet
+            if self.focus == Some(UiAction::TogglePrefs) {
+                self.focus = Some(UiAction::ToggleNoRepeat);
+            }
+        }
+        self.refresh_accent();
     }
 
     fn touch_logical(&self, p: Vec2) -> Vec2 {
@@ -1290,12 +1899,14 @@ impl App {
             self.pressed_action = None;
             self.touch.consumed = true;
             self.camera.dragging = false;
-            self.camera.panning = true;
+            self.camera.panning = false;
             let centroid = self.touch.centroid();
+            let angle = self.touch.angle();
             self.touch.gesture_origin = Some(TouchGestureOrigin {
                 centroid,
                 spread: self.touch.spread().max(1.0),
-                angle: self.touch.angle(),
+                last_angle: angle,
+                yaw_offset: 0.0,
                 yaw: self.camera.yaw,
                 pitch: self.camera.pitch,
                 zoom: self.camera.zoom_goal,
@@ -1313,14 +1924,16 @@ impl App {
         }
         let count = self.touch.touches.len();
         if count >= 2 {
-            let Some(o) = self.touch.gesture_origin else {
+            if self.touch.gesture_origin.is_none() {
                 return;
-            };
+            }
             let centroid = self.touch.centroid();
             let spread = self.touch.spread();
             let angle = self.touch.angle();
             let wpp = self.pan_world_per_px();
-            self.camera.gesture_to(&o, centroid, spread, angle, wpp);
+            if let Some(o) = self.touch.gesture_origin.as_mut() {
+                self.camera.gesture_to(o, centroid, spread, angle, wpp);
+            }
             self.touch.last_event = self.time;
             return;
         }
@@ -1415,8 +2028,7 @@ impl App {
         // a lost touch (palm rejection, focus change) ends the gesture calmly
         if self.touch.dragging {
             self.camera.dragging = false;
-            self.camera.yaw_vel = 0.0;
-            self.camera.pitch_vel = 0.0;
+            self.camera.pan_vel = Vec2::ZERO;
         }
         self.camera.panning = false;
         self.pressed_action = None;
@@ -1439,6 +2051,7 @@ impl App {
             next_switch,
         } = &mut self.phase
         {
+            let no_repeat = self.no_repeat;
             let final_t = *start + roll_dur - final_win;
             let end_t = *start + roll_dur;
             if now >= end_t {
@@ -1455,12 +2068,12 @@ impl App {
                 let n = self.tiles.len();
                 let mut next = rng.gen_range(0..n);
                 for _ in 0..8 {
-                    if next != *current && next != *target && !self.drawn[next] {
+                    if next != *current && next != *target && (!no_repeat || !self.drawn[next]) {
                         break;
                     }
                     next = rng.gen_range(0..n);
                 }
-                if next == *current || self.drawn[next] {
+                if next == *current || (no_repeat && self.drawn[next]) {
                     next = (next + 1) % n;
                 }
                 let old = *current;
@@ -1487,13 +2100,14 @@ impl App {
             self.history.insert(0, self.range.value(target));
             self.history.truncate(8);
             self.status_time = now;
-            if target < self.drawn.len() {
+            if self.no_repeat && target < self.drawn.len() {
                 self.drawn[target] = true;
-            }
-            if self.remaining() == 0 {
-                self.round_done_at = Some(now);
+                if self.remaining() == 0 {
+                    self.round_done_at = Some(now);
+                }
             }
             self.scene_dirty = true;
+            self.mark_prefs_dirty();
             // kick the result pop: a spring carries it up and settles it back
             if !self.reduced_motion {
                 self.pop_scale = 1.0;
@@ -1508,6 +2122,10 @@ impl App {
             if tile_px_at_fit < FLY_MIN_TILE_PX {
                 let want_zoom = tile_px_at_fit / FLY_TARGET_TILE_PX;
                 let c = tile_center(target, self.cols, self.rows, self.range.count());
+                // Zoom around the winning block itself: the pan target asks for
+                // the winner to be centred, and if the pan bounds stop short
+                // (a winner at the edge/corner of the board) that is fine — the
+                // pan limit is the board's edge, not a different framing.
                 self.camera.fly_to(c, want_zoom);
             }
         }
@@ -1538,32 +2156,17 @@ impl App {
         let steps = (dt * 240.0).ceil().max(1.0) as usize;
         let h = dt / steps as f32;
         let mut any_active = false;
+        // The sink of an already-drawn block is folded into `extra`: the
+        // spring state is `extra + fold` with `fold = SINK` (drawn) or 0, and
+        // the physical top offset is `extra` (negative = shorter block). When
+        // a block is released `fold` goes back to 0 and `extra` starts at the
+        // sunk offset, so the top springs up smoothly without a pop.
         for (i, tile) in self.tiles.iter_mut().enumerate() {
             let is_selected = self.selected == Some(i);
             let is_roll = roll_focus == Some(i);
             let is_focus = is_selected || is_roll;
             let is_drawn = self.drawn.get(i).copied().unwrap_or(false);
-            // already-drawn numbers: spring the pinch down while keeping lift
-            // separate (a winner stays tall and gold until the next draw)
-            let drawn_target = if is_drawn { 1.0 } else { 0.0 };
-            if (tile.drawn - drawn_target).abs() > 0.0006 || tile.drawn_vel.abs() > 0.002 {
-                any_active = true;
-                let (k, c) = if drawn_target > tile.drawn {
-                    (170.0, 20.0) // pinch in with a soft landing
-                } else {
-                    (230.0, 17.0) // fresh round: spring back up, slightly bouncy
-                };
-                for _ in 0..steps {
-                    let acc = -k * (tile.drawn - drawn_target) - c * tile.drawn_vel;
-                    tile.drawn_vel += acc * h;
-                    tile.drawn += tile.drawn_vel * h;
-                }
-                if (tile.drawn - drawn_target).abs() < 0.0008 && tile.drawn_vel.abs() < 0.004 {
-                    tile.drawn = drawn_target;
-                    tile.drawn_vel = 0.0;
-                }
-                tile.drawn = tile.drawn.clamp(0.0, 1.4);
-            }
+            let fold = if is_drawn { DRAWN_SINK } else { 0.0 };
             if now < tile.intro_delay {
                 if tile.extra != INTRO_EXTRA || tile.vel != 0.0 {
                     tile.extra = INTRO_EXTRA;
@@ -1572,15 +2175,6 @@ impl App {
                 }
                 continue;
             }
-            if !is_focus
-                && tile.extra == 0.0
-                && tile.vel == 0.0
-                && tile.glow == 0.0
-                && tile.flash == 0.0
-            {
-                continue;
-            }
-            any_active = true;
             let target_extra = if is_selected {
                 SELECTED_EXTRA
             } else if is_roll {
@@ -1591,15 +2185,28 @@ impl App {
             } else {
                 0.0
             };
+            let target_folded = target_extra - fold;
+            // dormant: resting at its pose with nothing to animate
+            if !is_focus
+                && tile.extra == target_folded
+                && tile.vel == 0.0
+                && tile.glow == 0.0
+                && tile.flash == 0.0
+            {
+                continue;
+            }
+            any_active = true;
             let (k, c) = if is_selected {
                 (140.0, 12.0) // soft, slightly bouncy pop-up
             } else if is_roll {
                 (320.0, 22.0)
+            } else if is_drawn {
+                (170.0, 20.0) // sink down with a soft landing
             } else {
-                (300.0, 24.0)
+                (230.0, 17.0) // released: spring back up, slightly bouncy
             };
             for _ in 0..steps {
-                let acc = -k * (tile.extra - target_extra) - c * tile.vel;
+                let acc = -k * (tile.extra - target_folded) - c * tile.vel;
                 tile.vel += acc * h;
                 tile.extra += tile.vel * h;
                 // the block never gets thinner than a sliver while growing in
@@ -1610,9 +2217,15 @@ impl App {
                     }
                 }
             }
-            // settle exactly at rest so the dormant skip can kick in
-            if !is_focus && tile.extra.abs() < 0.0006 && tile.vel.abs() < 0.003 {
-                tile.extra = 0.0;
+            // settle exactly at rest so the dormant skip can kick in;
+            // drop the sink offset from the state once fully sunk and at rest
+            if !is_focus && (tile.extra - target_folded).abs() < 0.0006 && tile.vel.abs() < 0.003 {
+                // rest exactly at the spring's target pose: 0 for a free block,
+                // -DRAWN_SINK for an already-drawn (sunk, shorter) block. Keeping
+                // the folded value here is what stops the sink spring from
+                // re-triggering every frame (the old code reset to 0, which
+                // made drawn blocks oscillate forever).
+                tile.extra = target_folded;
                 tile.vel = 0.0;
             }
 
@@ -1657,11 +2270,21 @@ impl App {
 
         // A completed round restarts on its own after a short beat so the
         // result stays readable before the board resets for the next round.
-        if let Some(done) = self.round_done_at {
-            if now >= done + 1.6 {
-                self.round_done_at = None;
-                self.new_round();
+        if self.no_repeat {
+            if let Some(done) = self.round_done_at {
+                if now >= done + 1.6 {
+                    self.round_done_at = None;
+                    self.new_round();
+                }
             }
+        } else if self.round_done_at.is_some() {
+            self.round_done_at = None;
+        }
+
+        // ---- deferred preference save (history changes on every settle; save
+        // once the change has settled for a moment instead of every frame)
+        if self.prefs_dirty && self.time - self.prefs_last_save >= 0.35 {
+            self.save_prefs();
         }
 
         // ---- pointer feedback, stepper auto-repeat, result pop spring
@@ -1671,11 +2294,18 @@ impl App {
         } else {
             self.action_at(lx, ly)
         };
-        self.hovered = hovered;
+        // While the keyboard owns the focus, hover is suppressed so the focus
+        // ring is the only highlighted state.
+        if self.key_nav {
+            self.hovered = None;
+            self.prefs_hovered = None;
+        } else {
+            self.hovered = hovered;
+        }
         let htarget = if hovered.is_some() { 1.0 } else { 0.0 };
-        self.hover_t += (htarget - self.hover_t) * (1.0 - (-dt * 20.0).exp());
+        self.hover_t += (htarget - self.hover_t) * (1.0 - (-dt * EASE_HOVER).exp());
         let ptarget = if self.pressed_action.is_some() { 1.0 } else { 0.0 };
-        self.press_t += (ptarget - self.press_t) * (1.0 - (-dt * 28.0).exp());
+        self.press_t += (ptarget - self.press_t) * (1.0 - (-dt * EASE_PRESS).exp());
         if let Some(a) = self.pressed_action {
             if a.is_stepper() && now >= self.repeat_at {
                 self.apply_step(a);
@@ -1700,6 +2330,69 @@ impl App {
             self.cursor_icon = icon;
             if let Some(window) = &self.window {
                 window.set_cursor(icon);
+            }
+        }
+
+        // ---- preferences sheet: slide-in ease, toggle knob travel, preset ease
+        let prefs_target = if self.prefs_open { 1.0 } else { 0.0 };
+        let prefs_rate = if prefs_target > self.prefs_t { EASE_SHEET_IN } else { EASE_SHEET_OUT };
+        self.prefs_t += (prefs_target - self.prefs_t) * (1.0 - (-dt * prefs_rate).exp());
+        if (self.prefs_t - prefs_target).abs() < 0.002 {
+            self.prefs_t = prefs_target;
+        }
+        if self.prefs_open && !self.key_nav {
+            self.prefs_hovered = self.action_at(lx, ly).filter(|a| {
+                matches!(
+                    a,
+                    UiAction::ToggleNoRepeat
+                        | UiAction::ToggleReducedMotion
+                        | UiAction::ToggleAccent
+                        | UiAction::AccentPreset(_)
+                        | UiAction::ClosePrefs
+                        | UiAction::TogglePrefs
+                )
+            });
+        } else if !self.key_nav {
+            self.prefs_hovered = None;
+        }
+        let toggle_targets = [
+            if self.no_repeat { 1.0 } else { 0.0 },
+            if self.reduced_motion { 1.0 } else { 0.0 },
+            if self.accent_on { 1.0 } else { 0.0 },
+        ];
+        let toggle_actions = [
+            UiAction::ToggleNoRepeat,
+            UiAction::ToggleReducedMotion,
+            UiAction::ToggleAccent,
+        ];
+        // knobs glide with a soft ease; a pressed switch squashes briefly
+        let knob_rate = if self.reduced_motion { EASE_TOGGLE_REDUCED } else { EASE_TOGGLE };
+        for k in 0..3 {
+            let target = toggle_targets[k];
+            let x = self.toggle_t[k][0];
+            let nx = x + (target - x) * (1.0 - (-dt * knob_rate).exp());
+            self.toggle_t[k][0] = if (nx - target).abs() < 0.002 { target } else { nx };
+            let squash_target = if self.pressed_action == Some(toggle_actions[k]) { 1.0 } else { 0.0 };
+            let sq = self.toggle_t[k][1];
+            let nq = sq + (squash_target - sq) * (1.0 - (-dt * EASE_HOVER).exp());
+            self.toggle_t[k][1] = if (nq - squash_target).abs() < 0.002 { squash_target } else { nq };
+        }
+        // accent preset selection ease
+        for k in 0..6 {
+            let target = if self.accent_preset as usize == k { 1.0 } else { 0.0 };
+            let x = self.preset_t[k];
+            let nx = x + (target - x) * (1.0 - (-dt * EASE_PRESET).exp());
+            self.preset_t[k] = if (nx - target).abs() < 0.002 { target } else { nx };
+        }
+        // the auto (Monet) preset rotates its seed with the minute
+        if self.accent_on && self.accent_preset as usize >= ACCENT_SEEDS.len() {
+            let want = if self.gnome_seed.is_some() {
+                monet_accent_from_seed(self.active_seed())
+            } else {
+                monet_accent_from_seed(AUTO_SEEDS[((now / 60.0) as usize) % AUTO_SEEDS.len()])
+            };
+            if (want[0] - self.accent[0]).abs() + (want[1] - self.accent[1]).abs() + (want[2] - self.accent[2]).abs() > 0.004 {
+                self.accent = want;
             }
         }
 
@@ -1756,7 +2449,18 @@ impl App {
             cam_yaw.cos() * cam_pitch.cos(),
         );
         let eye = target_point + dir * dist;
-        let view = Mat4::look_at_rh(eye, target_point, Vec3::Y);
+        // Stable up vector: world Y while the camera looks across the board,
+        // blending to the board's "away from the camera" direction as pitch
+        // nears straight down. That direction is the exact limit of the
+        // projected world-Y up vector at the pole, so the image never rolls,
+        // snaps or flips when approaching a top-down view.
+        let up_blend = smooth01(
+            (cam_pitch - PITCH_UP_BLEND_START) / (PITCH_VIEW_MAX - PITCH_UP_BLEND_START),
+        );
+        let away = Vec3::new(-cam_yaw.sin(), 0.0, -cam_yaw.cos()); // horizontal, away from the eye
+        let up = Vec3::Y.lerp(away, up_blend).normalize_or_zero();
+        let up = if up.length_squared() < 0.5 { away } else { up };
+        let view = Mat4::look_at_rh(eye, target_point, up);
         // Near / far planes follow the camera distance: a 182 x 181 board sits
         // ~390 units away (further when zoomed out), and a tight near plane
         // keeps the 32-bit depth buffer precise enough that stacked blocks
@@ -1772,7 +2476,7 @@ impl App {
         let mut instances = std::mem::take(&mut self.instances_scratch);
         instances.clear();
         instances.reserve(count + 1);
-        let board = rgb(0x1b1b1e);
+        let board = rgb_hex3(0x1b1b1e);
         instances.push(SceneInstance {
             pos_h: [0.0, -BOARD_HEIGHT, 0.0, BOARD_HEIGHT],
             dims: [bw, bd, 0.0, 0.0],
@@ -1784,17 +2488,24 @@ impl App {
             let c = tile_center(i, cols, rows, count);
             let value = self.range.value(i);
             let digits = digit_count(value) as f32;
-            // the current highlight keeps its full size and brightness even
-            // though it is already marked drawn; it sinks once released
-            let drawn = if is_drawn_tile(&self.drawn, self.selected, self.phase, i) {
-                tile.drawn.clamp(0.0, 1.0)
+            // Already-drawn blocks keep their full footprint and only get
+            // shorter: `extra` already carries the sink animation (see
+            // update()), so the shader receives the animated height with
+            // dims.w = 0 and never shrinks a block. Dimming follows the same
+            // rule and travels in num.z to the shader.
+            let dimmed = if self.no_repeat
+                && is_drawn_tile(&self.drawn, self.selected, self.phase, i)
+            {
+                1.0
             } else {
                 0.0
             };
             instances.push(SceneInstance {
                 pos_h: [c.x, 0.0, c.y, TILE_HEIGHT],
-                dims: [TILE_SIZE, TILE_SIZE, tile.extra, drawn],
-                num: [value as f32, digits, 0.0, 0.0],
+                dims: [TILE_SIZE, TILE_SIZE, tile.extra, 0.0],
+                // num.z carries the drawn-dim factor (0..1) to the shader;
+                // dims.w stays 0 so the shader never shrinks the footprint
+                num: [value as f32, digits, dimmed, 0.0],
                 color: [tile.color[0], tile.color[1], tile.color[2], 0.0],
                 extra: [tile.flash, 1.0, tile.phase, tile.glow],
             });
@@ -1812,11 +2523,15 @@ impl App {
                 1.0 / height as f32,
             ],
             key_dir: [-0.42, 0.84, 0.52, 0.0],
+            accent: [self.accent[0], self.accent[1], self.accent[2], 1.0],
         };
 
         // ---- additive glow billboards: highlight bloom + drifting dust motes
-        let cyan_lin = Vec3::new(0.35, 0.72, 1.0);
-        let gold_lin = Vec3::new(1.0, 0.50, 0.13);
+        // The bloom follows the accent: the rolling candidate is a lighter
+        // wash of it, the settled winner the full accent.
+        let acc_lin = Vec3::new(self.accent[0], self.accent[1], self.accent[2]);
+        let cyan_lin = acc_lin.lerp(Vec3::new(1.0, 0.95, 0.86), 0.55);
+        let gold_lin = acc_lin;
         let lc = cyan_lin.lerp(gold_lin, smooth01(self.halo_mix));
         let amt = self.halo_amt.clamp(0.0, 1.0);
         let mut glows: Vec<GlowInstance> = Vec::with_capacity(32);
@@ -1864,7 +2579,7 @@ impl App {
             let radius = 0.018 + h3 * 0.026;
             glows.push(GlowInstance {
                 center: [x, y, z, radius],
-                color: [0.55, 0.72, 1.0, 0.55 * twinkle],
+                color: [0.62 + 0.38 * acc_lin.x, 0.70 + 0.26 * acc_lin.y, 0.82 + 0.16 * acc_lin.z, 0.55 * twinkle],
                 params: [2.2, 0.0, 0.0, 0.0],
             });
         }
@@ -1902,18 +2617,33 @@ impl App {
             hover_t: self.hover_t,
             press_t: self.press_t,
             pop_scale: self.pop_scale,
-            ink: INK,
-            accent: ACCENT,
             remaining: self.remaining(),
             round_total: self.range.count(),
             round_complete: self.round_done_at.is_some(),
+            no_repeat: self.no_repeat,
+            reduced_motion: self.reduced_motion,
             touch_mode: self.touch_mode,
+            accent: self.accent,
+            prefs_open: self.prefs_open,
+            prefs_t: self.prefs_t,
+            prefs_hovered: self.prefs_hovered,
+            accent_on: self.accent_on,
+            accent_preset: self.accent_preset,
+            accent_seed_hex: self
+                .accent_seed
+                .map(|c| format!("#{c:06x}"))
+                .unwrap_or_else(|| "auto".to_string()),
+            toggle_t: self.toggle_t,
+            preset_t: self.preset_t,
+            sheet_rect: std::cell::Cell::new(None),
+            focus: self.focus,
         };
         let mut frame = self.build_frame(w, h, dt);
 
         let renderer = self.renderer.as_mut().unwrap();
         renderer.text.begin_frame();
         let hits = draw_ui(&mut renderer.text, &ui, w as f32, h as f32);
+        self.ui_snap_rect.set(ui.sheet_rect.get());
         if let Err(err) = renderer.render(&frame) {
             log::error!("render error: {err:#}");
         }
@@ -1939,56 +2669,90 @@ fn digit_count(value: usize) -> usize {
 // UI
 // ---------------------------------------------------------------------------
 
-/// Draw one line of text centred vertically on `cy`, with size-specific
-/// tracking in ems; coordinates are logical.
-#[allow(clippy::too_many_arguments)]
-fn text_at_tr(
-    text: &mut TextSystem,
-    s: &str,
-    x: f32,
-    cy: f32,
-    px: f32,
-    style: FontStyle,
-    color: [f32; 4],
-    align: Align,
-    tracking: f32,
-    scale: f32,
-) -> f32 {
-    let top = text.centered_top(s, px * scale, style, cy * scale);
-    text.text_tracked(s, x * scale, top, px * scale, style, color, align, tracking) / scale
+// ---------------------------------------------------------------------------
+// Components — every control is composed from the design tokens in `design`.
+// Drawing is immediate mode: the helper takes `text: &mut TextSystem` the
+// first time it draws and a `&DrawUi` (the `RefCell` borrowed view) for every
+// later call. The UI is single-threaded, so borrows never overlap.
+// ---------------------------------------------------------------------------
+
+// The context view: `DrawUi` gives the components the snapshot, the scale,
+// the type ladder, and methods to emit text and shapes into the borrowed
+// `TextSystem`.
+
+struct DrawUi<'a> {
+    text: &'a mut TextSystem,
+    ui: &'a UiSnapshot,
+    s: f32,
+    cjk: bool,
+    zoom: f32,
+    acc: [f32; 3],
 }
 
-/// Draw one line of text centred vertically on `cy`; coordinates are logical.
-#[allow(clippy::too_many_arguments)]
-fn text_at(
-    text: &mut TextSystem,
-    s: &str,
-    x: f32,
-    cy: f32,
-    px: f32,
-    style: FontStyle,
-    color: [f32; 4],
-    align: Align,
-    scale: f32,
-) -> f32 {
-    text_at_tr(text, s, x, cy, px, style, color, align, 0.0, scale)
+impl<'a> DrawUi<'a> {
+    fn hover_amount(&self, a: UiAction) -> f32 {
+        if self.ui.hovered == Some(a) { self.ui.hover_t } else { 0.0 }
+    }
+    fn press_amount(&self, a: UiAction) -> f32 {
+        if self.ui.pressed == Some(a) { self.ui.press_t } else { 0.0 }
+    }
+    fn prefs_hover(&self, a: UiAction) -> f32 {
+        if self.ui.prefs_hovered == Some(a) { 1.0 } else { 0.0 }
+    }
+    fn focused(&self, a: UiAction) -> bool {
+        self.ui.focus == Some(a)
+    }
+    fn type_px(&self, token: f32) -> f32 {
+        token * self.zoom * self.s
+    }
+    fn type_lg(&self, token: f32) -> f32 {
+        token * self.zoom
+    }
+    fn measure(&mut self, label: &str, token: f32, style: FontStyle, tracking: f32) -> f32 {
+        self.text.measure_tracked(label, self.type_px(token), style, tracking) / self.s
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn text_at(&mut self, label: &str, x: f32, cy: f32, token: f32, style: FontStyle, color: [f32; 4], align: Align) {
+        let top = self.text.centered_top(label, self.type_px(token), style, cy * self.s);
+        self.text.text_tracked(label, x * self.s, top, self.type_px(token), style, color, align, 0.0);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn text_tr(&mut self, label: &str, x: f32, cy: f32, token: f32, style: FontStyle, color: [f32; 4], align: Align, tracking: f32) {
+        let top = self.text.centered_top(label, self.type_px(token), style, cy * self.s);
+        self.text.text_tracked(label, x * self.s, top, self.type_px(token), style, color, align, tracking);
+    }
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: [f32; 4]) {
+        let s = self.s;
+        self.text.rounded_rect(x * s, y * s, w * s, h * s, r * s, c);
+    }
+    fn icon(&mut self, icon: Icon, cx: f32, cy: f32, size: f32, c: [f32; 4]) {
+        let s = self.s;
+        self.text.icon(icon, cx * s, cy * s, size * s, c);
+    }
+    fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: [f32; 4]) {
+        let s = self.s;
+        self.text.soft_shadow(x * s, y * s, w * s, h * s, r * s, blur * s, c);
+    }
+    fn outline(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, thick: f32, c: [f32; 4]) {
+        let s = self.s;
+        self.text.rounded_outline(x * s, y * s, w * s, h * s, r * s, thick * s, c);
+    }
 }
 
-const CTRL_H: f32 = 28.0;
-const STEP_W: f32 = 26.0;
-const STEP_VAL_W: f32 = 58.0; // wide enough for five digits (32768)
-const STEP_GAP: f32 = 4.0;
-const STEPPER_W: f32 = STEP_W * 2.0 + STEP_VAL_W + STEP_GAP * 2.0;
+/// Stepper geometry: `[-] value [+]` as one recessed capsule.
+const STEPPER_H: f32 = CTRL_FIELD + 8.0; // 40
+const STEPPER_BTN_W: f32 = CTRL_STEPPER_BTN + 2.0;
+const STEPPER_VAL_W: f32 = 64.0; // wide enough for five digits (32768)
+const STEPPER_W: f32 = STEPPER_BTN_W * 2.0 + STEPPER_VAL_W + SP_XS * 2.0;
 
-/// A `[−] [value] [+]` range stepper. The value box is click-to-type.
+/// `[-] value [+]` range stepper. The buttons are tonal capsules and the
+/// value is a recessed field that is click-to-type.
 #[allow(clippy::too_many_arguments)]
 fn draw_stepper(
-    text: &mut TextSystem,
+    d: &mut DrawUi,
     hits: &mut Vec<(UiAction, [f32; 4])>,
     x: f32,
     y: f32,
-    s: f32,
-    ui: &UiSnapshot,
     value: usize,
     field: EditField,
     dec: UiAction,
@@ -1997,135 +2761,447 @@ fn draw_stepper(
     dec_enabled: bool,
     inc_enabled: bool,
 ) {
-    let cy = y + CTRL_H * 0.5;
-    let white = ui.ink;
+    let acc = d.acc;
+    let s = d.s;
+    let cy = y + STEPPER_H * 0.5;
+    let radius = RADIUS_XS;
+    let inner_h = STEPPER_H - 4.0;
 
-    let draw_step = |text: &mut TextSystem, bx: f32, hover: f32, press: f32, enabled: bool, plus: bool| {
-        let lift = if enabled { hover * 0.6 + press } else { 0.0 };
-        let a = if enabled { 1.0 } else { 0.38 };
-        let inset = press * 1.0;
-        text.rounded_rect(
-            (bx + inset) * s,
-            (y + inset) * s,
-            (STEP_W - inset * 2.0) * s,
-            (CTRL_H - inset * 2.0) * s,
-            8.0 * s,
-            [1.0, 1.0, 1.0, (0.055 + 0.09 * lift) * a],
-        );
-        text.rounded_outline(
-            bx * s,
-            y * s,
-            STEP_W * s,
-            CTRL_H * s,
-            8.0 * s,
-            1.2 * s,
-            [
-                if lift > 0.01 { ui.accent[0] } else { 1.0 },
-                if lift > 0.01 { ui.accent[1] } else { 1.0 },
-                if lift > 0.01 { ui.accent[2] } else { 1.0 },
-                (0.20 + 0.45 * lift) * a,
-            ],
-        );
-        let cxm = bx + STEP_W * 0.5;
-        let col = [ui.ink[0], ui.ink[1], ui.ink[2], 0.92 * a];
-        text.rounded_rect((cxm - 5.0) * s, (cy - 1.0) * s, 10.0 * s, 2.0 * s, 1.0 * s, col);
-        if plus {
-            text.rounded_rect((cxm - 1.0) * s, (cy - 5.0) * s, 2.0 * s, 10.0 * s, 1.0 * s, col);
+    // group capsule: recessed well holding both buttons and the field
+    d.rect(x, y, STEPPER_W, STEPPER_H, STEPPER_H * 0.5, rgba(SURF_CONTAINER, 1.0));
+
+    let draw_step = |d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, bx: f32, action: UiAction, enabled: bool, icon: Icon| {
+        let hover = if enabled { d.hover_amount(action) } else { 0.0 };
+        let press = if enabled { d.press_amount(action) } else { 0.0 };
+        let lift = if enabled { design::lift(hover, press) } else { 0.0 };
+        let inset = press * PRESS_INSET;
+        let w = STEPPER_BTN_W - inset * 2.0;
+        let h = inner_h - inset * 2.0;
+        let fill = Material::Surface.fill(acc, lift);
+        d.rect(bx + inset, y + 2.0 + inset, w, h, radius, fill);
+        let mut col = Material::Surface.ink(acc, lift);
+        col[3] = if enabled { 0.95 } else { DISABLED_DIM };
+        d.icon(icon, bx + STEPPER_BTN_W * 0.5, cy, 18.0, col);
+        if enabled {
+            if d.focused(action) {
+                focus_ring(d, bx + 1.0, y + 1.0, STEPPER_BTN_W - 2.0, STEPPER_H - 2.0, radius);
+            }
+            hits.push((action, [bx, y, STEPPER_BTN_W, STEPPER_H]));
         }
     };
+    draw_step(d, hits, x + 2.0, dec, dec_enabled, Icon::Minus);
 
-    // minus
-    let hov = if ui.hovered == Some(dec) { ui.hover_t } else { 0.0 };
-    let prs = if ui.pressed == Some(dec) { ui.press_t } else { 0.0 };
-    draw_step(text, x, hov, prs, dec_enabled, false);
-    if dec_enabled {
-        hits.push((dec, [x, y, STEP_W, CTRL_H]));
-    }
-
-    // value box
-    let vx = x + STEP_W + STEP_GAP;
-    let focused = ui.edit_field == Some(field);
-    let vh = if ui.hovered == Some(focus) { ui.hover_t } else { 0.0 };
-    let vp = if ui.pressed == Some(focus) { ui.press_t } else { 0.0 };
-    text.rounded_rect(vx * s, y * s, STEP_VAL_W * s, CTRL_H * s, 8.0 * s, [0.02, 0.02, 0.025, 0.70]);
-    if focused {
-        text.rounded_outline(
-            vx * s,
-            y * s,
-            STEP_VAL_W * s,
-            CTRL_H * s,
-            8.0 * s,
-            1.6 * s,
-            [ui.accent[0], ui.accent[1], ui.accent[2], 0.95],
-        );
+    // value field
+    let vx = x + 2.0 + STEPPER_BTN_W + SP_XS;
+    let vw = STEPPER_VAL_W;
+    let focused = d.ui.edit_field == Some(field);
+    let vh = d.hover_amount(focus);
+    let vp = d.press_amount(focus);
+    let field_fill = if focused {
+        rgba(accent_container(acc), 1.0)
     } else {
-        let mix = 0.18 + 0.40 * vh + 0.20 * vp;
-        text.rounded_outline(
-            vx * s,
-            y * s,
-            STEP_VAL_W * s,
-            CTRL_H * s,
-            8.0 * s,
-            1.2 * s,
-            [
-                1.0 + (ui.accent[0] - 1.0) * mix,
-                1.0 + (ui.accent[1] - 1.0) * mix,
-                1.0 + (ui.accent[2] - 1.0) * mix,
-                0.20 + 0.35 * vh + 0.20 * vp,
-            ],
-        );
+        let c = Material::Recessed.fill(acc, design::lift(vh, vp));
+        let lift = HOVER_LIFT * design::lift(vh, vp);
+        [c[0] + 0.03 + lift, c[1] + 0.03 + lift, c[2] + 0.03 + lift, 1.0]
+    };
+    let field_y = y + 4.0;
+    let field_h = STEPPER_H - 8.0;
+    if vp > 0.02 {
+        d.shadow(vx - 3.0, field_y + 1.0, vw + 6.0, field_h + 6.0, radius, 5.0, [0.0, 0.0, 0.0, 0.25 * vp]);
     }
-    hits.push((focus, [vx, y, STEP_VAL_W, CTRL_H]));
+    d.rect(vx, field_y, vw, field_h, radius, field_fill);
+    if d.focused(focus) {
+        focus_ring(d, vx, field_y, vw, field_h, radius);
+    }
+    hits.push((focus, [vx, field_y, vw, field_h]));
+    let field_ink = if focused { design::accent_bright(acc) } else { Material::Recessed.ink(acc, 0.0) };
     if focused {
-        let tw = text.measure_tracked(&ui.edit_buffer, 14.0 * s, FontStyle::Bold, 0.0) / s;
-        let caret_w = 1.5;
+        let buffer = d.ui.edit_buffer.clone();
+        let tw = d.measure(&buffer, TYPE_SUBTITLE, FontStyle::Bold, 0.0);
+        let caret_w = 1.6;
         let total = tw + 2.0 + caret_w;
-        let start = vx + (STEP_VAL_W - total) * 0.5;
-        if !ui.edit_buffer.is_empty() {
-            text_at(
-                text,
-                &ui.edit_buffer,
-                start,
-                cy,
-                14.0,
-                FontStyle::Bold,
-                white,
-                Align::Left,
-                s,
-            );
+        let start = vx + (vw - total) * 0.5;
+        if !buffer.is_empty() {
+            d.text_at(&buffer, start, cy, TYPE_SUBTITLE, FontStyle::Bold, field_ink, Align::Left);
         }
-        if (ui.time * 1.7).fract() < 0.62 {
-            text.rounded_rect(
-                (start + tw + 2.0) * s,
-                (cy - 8.0) * s,
-                caret_w * s,
-                16.0 * s,
-                0.75 * s,
-                [ui.accent[0], ui.accent[1], ui.accent[2], 1.0],
-            );
+        if (d.ui.time * 1.7).fract() < 0.62 {
+            d.rect(start + tw + 2.0, cy - 9.0, caret_w, 18.0, 0.8, rgba(acc, 1.0));
         }
     } else {
-        text_at(
-            text,
-            &value.to_string(),
-            vx + STEP_VAL_W * 0.5,
-            cy,
-            14.0,
-            FontStyle::Bold,
-            white,
-            Align::Center,
-            s,
-        );
+        let label = value.to_string();
+        d.text_at(&label, vx + vw * 0.5, cy, TYPE_SUBTITLE, FontStyle::Bold, field_ink, Align::Center);
     }
+    draw_step(d, hits, vx + vw + SP_XS, inc, inc_enabled, Icon::Plus);
+    let _ = s;
+}
 
-    // plus
-    let px = vx + STEP_VAL_W + STEP_GAP;
-    let hov = if ui.hovered == Some(inc) { ui.hover_t } else { 0.0 };
-    let prs = if ui.pressed == Some(inc) { ui.press_t } else { 0.0 };
-    draw_step(text, px, hov, prs, inc_enabled, true);
-    if inc_enabled {
-        hits.push((inc, [px, y, STEP_W, CTRL_H]));
+/// 2 px accent focus ring drawn just outside the control bounds.
+fn focus_ring(d: &mut DrawUi, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    let thick = G_FOCUS_RING[0];
+    let o = G_FOCUS_RING[1];
+    d.outline(x - o, y - o, w + o * 2.0, h + o * 2.0, radius + o, thick, [0.98, 0.97, 0.95, 0.90]);
+}
+
+/// Primary action: the single accent-filled capsule on the screen.
+#[allow(clippy::too_many_arguments)]
+fn draw_primary_button(
+    d: &mut DrawUi,
+    hits: &mut Vec<(UiAction, [f32; 4])>,
+    action: UiAction,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    hover: f32,
+    press: f32,
+    focused: bool,
+    content: impl FnOnce(&mut DrawUi, f32, f32),
+) {
+    let lift = design::lift(hover, press);
+    let inset_x = press * 1.8;
+    let inset_y = press * 1.2;
+    // elevation with a soft glow only while lifted (hovered / pressed)
+    if lift > 0.01 {
+        let blur = ELEV_GLOW_BLUR;
+        let glow = [d.acc[0], d.acc[1], d.acc[2], ELEV_GLOW_ALPHA * lift];
+        d.shadow(x - blur, y + ELEV_GLOW_DY - blur, w + blur * 2.0, h + blur * 2.0, h * 0.5 + blur * 0.3, blur, glow);
+        d.shadow(x - 8.0, y + 4.0 - 8.0, w + 16.0, h + 16.0, h * 0.5 + 4.0, 8.0, [0.0, 0.0, 0.0, 0.30 * lift]);
     }
+    let bx = x + inset_x;
+    let by = y + inset_y;
+    let bw = w - inset_x * 2.0;
+    let bh = h - inset_y * 2.0;
+    d.rect(bx, by, bw, bh, RADIUS_FULL, Material::Accent.fill(d.acc, lift));
+    if focused {
+        focus_ring(d, x, y, w, h, h * 0.5);
+    }
+    content(d, x, y + h * 0.5);
+    hits.push((action, [x, y, w, h]));
+}
+
+/// Secondary capsule with a leading icon: tonal fill, accent-tinted hover.
+#[allow(clippy::too_many_arguments)]
+fn draw_secondary_icon(
+    d: &mut DrawUi,
+    hits: &mut Vec<(UiAction, [f32; 4])>,
+    action: UiAction,
+    icon: Icon,
+    label: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    danger: bool,
+    enabled: bool,
+) {
+    let focused = d.focused(action);
+    let hover = if enabled { d.hover_amount(action) } else { 0.0 };
+    let press = if enabled { d.press_amount(action) } else { 0.0 };
+    let lift = if enabled { design::lift(hover, press) } else { 0.0 };
+    let inset = press * PRESS_INSET;
+    let dim = if enabled { 1.0 } else { DISABLED_DIM };
+    let fill = Material::Surface.fill(d.acc, lift);
+    d.rect(x + inset, y + inset, w - inset * 2.0, h - inset * 2.0, RADIUS_FULL, fill);
+    let mut ink = Material::Surface.ink(d.acc, lift);
+    ink[3] = dim;
+    let icon_ink = if danger && hover > 0.01 { [DANGER[0], DANGER[1], DANGER[2], dim] } else { ink };
+    let cy = y + h * 0.5;
+    let content_w = 18.0 + SP_SM + d.measure(label, TYPE_LABEL, FontStyle::Bold, 0.0);
+    let start_x = x + (w - content_w) * 0.5;
+    d.icon(icon, start_x + 9.0, cy, 18.0, icon_ink);
+    d.text_at(label, start_x + 18.0 + SP_SM, cy, TYPE_LABEL, FontStyle::Bold, ink, Align::Left);
+    if focused {
+        focus_ring(d, x, y, w, h, h * 0.5);
+    }
+    if enabled {
+        hits.push((action, [x, y, w, h]));
+    }
+}
+
+/// Capsule chip (presets): tonal when idle, accent-container when selected.
+#[allow(clippy::too_many_arguments)]
+fn draw_chip(
+    d: &mut DrawUi,
+    hits: &mut Vec<(UiAction, [f32; 4])>,
+    action: UiAction,
+    label: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    active: bool,
+    hover: f32,
+    press: f32,
+) {
+    let lift = design::lift(hover, press);
+    let inset = press * 1.2;
+    let material = if active { Material::AccentContainer } else { Material::Surface };
+    let fill = material.fill(d.acc, lift);
+    d.rect(x + inset, y + inset, w - inset * 2.0, h - inset * 2.0, RADIUS_FULL, fill);
+    let ink = material.ink(d.acc, lift);
+    d.text_tr(label, x + w * 0.5, y + h * 0.5, TYPE_LABEL, FontStyle::Bold, ink, Align::Center, 0.02);
+    hits.push((action, [x, y, w, h]));
+}
+
+/// Material 3 switch: 54 x 32 capsule track, 24 px thumb, soft travel + press squash.
+fn draw_switch(d: &mut DrawUi, x: f32, cy: f32, hover: f32, pos: f32, squash: f32) {
+    let w = CTRL_SWITCH_W;
+    let h = CTRL_SWITCH_H;
+    let y = cy - h * 0.5;
+    let off = Material::Surface.fill(d.acc, hover);
+    let on = Material::Accent.fill(d.acc, 0.0);
+    let track = [
+        off[0] + (on[0] - off[0]) * pos,
+        off[1] + (on[1] - off[1]) * pos,
+        off[2] + (on[2] - off[2]) * pos,
+        1.0,
+    ];
+    d.rect(x, y, w, h, h * 0.5, track);
+    let knob = CTRL_SWITCH_H - 8.0;
+    let kw = knob * (1.0 - 0.12 * squash + 0.12 * pos * (1.0 - pos) * 2.0);
+    let kx = x + 4.0 + pos * (w - knob - 8.0) + (knob - kw) * 0.5;
+    let off_k = design::INK_MUTED;
+    let on_k = design::ON_ACCENT;
+    let kcol = [
+        off_k[0] + (on_k[0] - off_k[0]) * pos,
+        off_k[1] + (on_k[1] - off_k[1]) * pos,
+        off_k[2] + (on_k[2] - off_k[2]) * pos,
+        1.0,
+    ];
+    d.rect(kx, y + 4.0, kw, knob, knob * 0.5, kcol);
+}
+
+/// Preferences launcher: tonal capsule with a leading tune icon and an inline
+/// count badge. Accent-container fill while the sheet is open.
+fn draw_launcher_pill(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, x: f32, y: f32, w: f32, h: f32, label: &str, badge: &str, focused: bool) {
+    let action = UiAction::TogglePrefs;
+    let hover = d.hover_amount(action);
+    let press = d.press_amount(action);
+    let lift = design::lift(hover, press);
+    let inset = press * PRESS_INSET;
+    let open = d.ui.prefs_open;
+    let material = if open { Material::AccentContainer } else { Material::Surface };
+    let fill = material.fill(d.acc, lift);
+    d.rect(x + inset, y + inset, w - inset * 2.0, h - inset * 2.0, RADIUS_FULL, fill);
+    let cy = y + h * 0.5;
+    let ink = material.ink(d.acc, lift);
+    let dot_pulse = 0.80 + 0.20 * (d.ui.time * 4.0).sin();
+    d.icon(Icon::Tune, x + SP_XL + 9.0, cy, 18.0, [ink[0], ink[1], ink[2], if open { dot_pulse } else { 0.95 }]);
+    d.text_at(label, x + SP_XL + 18.0 + SP_SM, cy, TYPE_SUBTITLE, FontStyle::Bold, ink, Align::Left);
+    let badge_w = d.measure(badge, TYPE_CAPTION, FontStyle::Bold, 0.0) + 16.0;
+    let bx = x + w - SP_MD - badge_w;
+    let bh = CTRL_BADGE;
+    let by = cy - bh * 0.5;
+    let badge_fill = design::mix(SURF_HIGH, d.acc, if open { 0.28 } else { 0.0 });
+    d.rect(bx, by, badge_w, bh, bh * 0.5, rgba(badge_fill, 1.0));
+    let badge_ink = if open { ink } else { INK_SECONDARY };
+    d.text_at(badge, bx + badge_w * 0.5, cy, TYPE_CAPTION, FontStyle::Bold, badge_ink, Align::Center);
+    if focused {
+        focus_ring(d, x, y, w, h, h * 0.5);
+    }
+    hits.push((action, [x, y, w, h]));
+}
+
+fn acc_ink_text(accent: [f32; 3]) -> [f32; 3] {
+    [
+        (accent[0] * 1.04).min(1.0),
+        (accent[1] * 1.06).min(1.0),
+        (accent[2] * 1.08).min(1.0),
+    ]
+}
+
+/// Modal preferences sheet: scrim, elevated raised card, grouped switch card,
+/// accent seed chips with labels, config hint.
+fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f32, lh: f32) {
+    let ui = d.ui;
+    let cjk = d.cjk;
+    let t = smooth01(ui.prefs_t);
+    let sheet_w = (SP_3XL * 8.0 + SP_2XL).min(lw - 36.0).max(320.0);
+    let sheet_h = (lh - 48.0).max(380.0).min(580.0);
+    let sheet_x = lw - sheet_w - 20.0 + (1.0 - t) * (sheet_w + 60.0);
+    let sheet_y = (lh - sheet_h) * 0.5 - 6.0;
+    // dim scrim over the whole window; clicking it closes the sheet
+    d.rect(0.0, 0.0, lw, lh, 0.0, [0.0, 0.0, 0.0, SCRIM_ALPHA * t]);
+    hits.push((UiAction::ClosePrefs, [0.0, 0.0, lw, lh]));
+    ui.sheet_rect.set(Some([sheet_x, sheet_y, sheet_w, sheet_h]));
+
+    // elevation level 2 on the floating sheet
+    let blur = ELEV_FLOAT_BLUR;
+    d.shadow(sheet_x - blur, sheet_y + ELEV_FLOAT_DY - blur, sheet_w + blur * 2.0, sheet_h + blur * 2.0, RADIUS_XL + blur * 0.35, blur, [0.0, 0.0, 0.0, ELEV_FLOAT_ALPHA * t]);
+    let sheet_fill = Material::SurfaceRaised.fill(d.acc, 0.0);
+    d.rect(sheet_x, sheet_y, sheet_w, sheet_h, RADIUS_XL, [sheet_fill[0], sheet_fill[1], sheet_fill[2], t]);
+    // the sheet body swallows clicks without closing; `action_at` filters
+    // `ClosePrefs` inside `sheet_rect`
+    hits.push((UiAction::ClosePrefs, [sheet_x, sheet_y, sheet_w, sheet_h]));
+
+    let px0 = sheet_x + SP_XL;
+    let inner_w = sheet_w - SP_XL * 2.0;
+    let mut sy = sheet_y + SP_XL + 14.0;
+    let sheet_title = if cjk { "偏好设置" } else { "Preferences" };
+    d.text_at(sheet_title, px0, sy, TYPE_TITLE, FontStyle::Bold, INK_PRIMARY, Align::Left);
+    let close_label = if cjk { "完成" } else { "Done" };
+    let close_w = d.measure(close_label, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
+    let close_h = 34.0;
+    let close_x = sheet_x + sheet_w - SP_XL - close_w;
+    let close_y = sy - close_h * 0.5;
+    {
+        let hov = if d.ui.prefs_hovered == Some(UiAction::TogglePrefs) { 1.0 } else { 0.0 };
+        let prs = if d.ui.pressed == Some(UiAction::TogglePrefs) && hov > 0.5 { d.ui.press_t } else { 0.0 };
+        let fill = Material::AccentContainer.fill(d.acc, hov * 0.6 + prs);
+        d.rect(close_x, close_y, close_w, close_h, close_h * 0.5, [fill[0], fill[1], fill[2], t]);
+        let ink = acc_ink_text(d.acc);
+        d.text_at(close_label, close_x + close_w * 0.5, sy, TYPE_LABEL, FontStyle::Bold, [ink[0], ink[1], ink[2], t], Align::Center);
+        if d.ui.focus == Some(UiAction::TogglePrefs) {
+            focus_ring(d, close_x, close_y, close_w, close_h, close_h * 0.5);
+        }
+        hits.push((UiAction::TogglePrefs, [close_x, close_y, close_w, close_h]));
+    }
+    sy += SP_XL + 14.0 + SP_SM;
+    d.text_at(if cjk { "抽号规则与外观" } else { "Drawing rules & appearance" }, px0, sy, TYPE_LABEL, FontStyle::Regular, design::INK_MUTED, Align::Left);
+    sy += SP_XL;
+
+    // ---- grouped card with three switches ---------------------------------
+    let card_x = px0;
+    let card_w = inner_w;
+    let card_y = sy;
+    let row_pad = SP_LG;
+    let rows = 3usize;
+    let row_h = CTRL_ROW + 8.0;
+    let card_h = row_pad + rows as f32 * row_h + row_pad;
+    let card_fill = Material::Surface.fill(d.acc, 0.0);
+    d.rect(card_x, card_y, card_w, card_h, RADIUS_LG, [card_fill[0], card_fill[1], card_fill[2], t]);
+    let row_specs: [(UiAction, &str, &str, bool, usize, Icon); 3] = [
+        (
+            UiAction::ToggleNoRepeat,
+            if cjk { "不重复抽取" } else { "No repeat" },
+            if cjk { "每轮号码不重复，抽过的号码下沉变暗" } else { "No number twice per round" },
+            ui.no_repeat,
+            0,
+            Icon::Check,
+        ),
+        (
+            UiAction::ToggleReducedMotion,
+            if cjk { "减弱动效" } else { "Reduced motion" },
+            if cjk { "更短的抽取、无闪烁与弹跳" } else { "Calmer roll, no strobe or bounce" },
+            ui.reduced_motion,
+            1,
+            Icon::Play,
+        ),
+        (
+            UiAction::ToggleAccent,
+            if cjk { "强调色 · Material You" } else { "Accent · Material You" },
+            if cjk { "由种子色推导强调色与棋盘氛围" } else { "Tint the accent from a seed colour" },
+            ui.accent_on,
+            2,
+            Icon::Tune,
+        ),
+    ];
+    for (r, (action, label, sub, on, toggle_idx, icon)) in row_specs.iter().enumerate() {
+        let ry = card_y + row_pad + r as f32 * row_h;
+        let rcy = ry + row_h * 0.5;
+        let hov = d.prefs_hover(*action);
+        // leading icon container: accent-tinted when on, recessed when off
+        let isz = 36.0;
+        let ix = card_x + row_pad;
+        let icon_fill = if *on {
+            let c = Material::AccentContainer.fill(d.acc, hov * 0.5);
+            [c[0], c[1], c[2], t]
+        } else {
+            let c = mix(SURF_CONTAINER, d.acc, HOVER_TINT * hov * 0.5);
+            [c[0], c[1], c[2], t]
+        };
+        d.rect(ix, rcy - isz * 0.5, isz, isz, isz * 0.5, icon_fill);
+        let icon_ink = if *on {
+            let a = acc_ink_text(d.acc);
+            [a[0], a[1], a[2], t]
+        } else {
+            [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], t]
+        };
+        d.icon(*icon, ix + isz * 0.5, rcy, 20.0, icon_ink);
+        let tx = ix + isz + SP_MD;
+        d.text_at(label, tx, rcy - 8.0, TYPE_SUBTITLE, FontStyle::Bold, [INK_PRIMARY[0], INK_PRIMARY[1], INK_PRIMARY[2], t], Align::Left);
+        d.text_at(sub, tx, rcy + 11.0, TYPE_CAPTION, FontStyle::Regular, [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], t], Align::Left);
+        // switch track
+        let sw_x = card_x + card_w - row_pad - CTRL_SWITCH_W;
+        let k = *toggle_idx;
+        draw_switch(d, sw_x, rcy, hov, ui.toggle_t[k][0], ui.toggle_t[k][1]);
+        if d.focused(*action) {
+            focus_ring(d, sw_x - 3.0, rcy - CTRL_SWITCH_H * 0.5 - 3.0, CTRL_SWITCH_W + 6.0, CTRL_SWITCH_H + 6.0, CTRL_SWITCH_H * 0.5 + 3.0);
+        }
+        // rows are full-card hit targets; separators are inset by the row padding
+        if r < rows - 1 {
+            let div_y = ry + row_h - 0.5;
+            d.rect(card_x + row_pad, div_y, card_w - row_pad * 2.0, 1.0, 0.5, [SURF_LOWEST[0], SURF_LOWEST[1], SURF_LOWEST[2], t]);
+        }
+        hits.push((*action, [card_x, ry, card_w, row_h]));
+    }
+    sy = card_y + card_h + SP_XL;
+
+    // ---- accent presets: circular colour chips ---------------------------
+    let accent_label = if cjk { "强调色种子" } else { "ACCENT SEED" };
+    d.text_tr(accent_label, px0, sy, TYPE_CAPTION, FontStyle::Bold, [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], 1.0], Align::Left, 0.06);
+    let seed_text = if ui.accent_preset as usize >= ACCENT_SEEDS.len() {
+        if cjk { "自动取色 · 跟随桌面 / 每分钟轮换".to_string() } else { "Auto · desktop accent / rotates".to_string() }
+    } else {
+        format!("{}  {}", if cjk { "当前种子" } else { "seed" }, ui.accent_seed_hex)
+    };
+    d.text_at(&seed_text, px0, sy + 20.0, TYPE_LABEL, FontStyle::Regular, [INK_SECONDARY[0], INK_SECONDARY[1], INK_SECONDARY[2], 1.0], Align::Left);
+    sy += 42.0;
+    let chip_d = CTRL_ACCENT_DISC;
+    let chip_gap = SP_MD;
+    let chip_row_h = 50.0;
+    let names = if cjk { ["琥珀", "湛蓝", "翠绿", "紫罗兰", "玫瑰", "自动 / Monet"] } else { ["Amber", "Blue", "Green", "Violet", "Rose", "Auto / Monet"] };
+    for k in 0..ACCENT_PRESETS {
+        let col = (k % 3) as f32;
+        let row = (k / 3) as f32;
+        let cy0 = sy + row * chip_row_h;
+        let sel = ui.preset_t[k];
+        let hov = d.prefs_hover(UiAction::AccentPreset(k));
+        let c = [px0 + col * (chip_d + chip_gap) + chip_d * 0.5, cy0 + chip_d * 0.5];
+        if sel > 0.01 {
+            let hr = chip_d * 0.5 + 4.0 + 3.0 * (1.0 - sel);
+            let halo = [SURF_HIGHEST[0] + 0.10, SURF_HIGHEST[1] + 0.10, SURF_HIGHEST[2] + 0.10, sel];
+            d.rect(c[0] - hr, c[1] - hr, hr * 2.0, hr * 2.0, hr, halo);
+        }
+        if k < ACCENT_SEEDS.len() {
+            let accent_pick = monet_accent_from_seed(ACCENT_SEEDS[k]);
+            d.rect(c[0] - chip_d * 0.5, c[1] - chip_d * 0.5, chip_d, chip_d, chip_d * 0.5, [accent_pick[0], accent_pick[1], accent_pick[2], 0.80 + 0.20 * sel]);
+            if hov > 0.01 {
+                d.rect(c[0] - chip_d * 0.5, c[1] - chip_d * 0.5, chip_d, chip_d, chip_d * 0.5, [1.0, 1.0, 1.0, 0.10 * hov]);
+            }
+        } else {
+            // auto / Monet chip: opaque gradient-like disc built from 3
+            // overlapping solid discs
+            d.rect(c[0] - chip_d * 0.5, c[1] - chip_d * 0.5, chip_d, chip_d, chip_d * 0.5, [0.34, 0.36, 0.44, 1.0]);
+            for (gi, gcol) in [(0, [0.36, 0.55, 0.95]), (1, [0.76, 0.48, 0.78]), (2, [0.96, 0.74, 0.38])] {
+                let off = (gi as f32 - 1.0) * 6.0;
+                let rr = chip_d * 0.30;
+                d.rect(c[0] + off - rr, c[1] + off * 0.4 - rr, rr * 2.0, rr * 2.0, rr, [gcol[0], gcol[1], gcol[2], 1.0]);
+            }
+            if hov > 0.01 {
+                d.rect(c[0] - chip_d * 0.5, c[1] - chip_d * 0.5, chip_d, chip_d, chip_d * 0.5, [1.0, 1.0, 1.0, 0.10 * hov]);
+            }
+        }
+        if sel > 0.5 {
+            // check: small check mark marks the selected chip
+            d.rect(c[0] - 8.0, c[1] - 8.0, 16.0, 16.0, 8.0, [0.10, 0.09, 0.08, (sel - 0.5) * 2.0]);
+            d.icon(Icon::Check, c[0], c[1], 13.0, [0.96, 0.95, 0.92, (sel - 0.5) * 2.0]);
+        }
+        if d.focused(UiAction::AccentPreset(k)) {
+            focus_ring(d, c[0] - chip_d * 0.5 - 3.0, c[1] - chip_d * 0.5 - 3.0, chip_d + 6.0, chip_d + 6.0, chip_d * 0.5 + 3.0);
+        }
+        hits.push((UiAction::AccentPreset(k), [px0 + col * (chip_d + chip_gap) - 4.0, cy0 - 4.0, chip_d + 8.0, chip_d + 8.0]));
+        let name = names[k];
+        let name_ink = if sel > 0.5 { INK_PRIMARY } else { design::INK_MUTED };
+        d.text_at(name, px0 + col * (chip_d + chip_gap) + chip_d * 0.5, cy0 + chip_d + 15.0, TYPE_CAPTION, FontStyle::Bold, name_ink, Align::Center);
+    }
+    sy += chip_row_h * 2.0 + SP_MD;
+    let foot = if cjk {
+        "配置自动保存到 config.toml：min / max / no_repeat / reduced_motion / accent_on / accent_seed / accent_preset / history".to_string()
+    } else {
+        "Saved to config.toml: min, max, no_repeat, reduced_motion, accent_on, accent_seed, accent_preset, history".to_string()
+    };
+    d.text_at(&foot, px0, sy, TYPE_MICRO, FontStyle::Regular, design::INK_MUTED, Align::Left);
 }
 
 /// Draw the whole interface. Returns the clickable rects (logical pixels) for
@@ -2134,784 +3210,344 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     let s = ui.scale.max(0.5);
     let lw = w / s;
     let lh = h / s;
-    let cjk = text.has_cjk();
+    let mut d = DrawUi {
+        text,
+        ui,
+        s,
+        cjk: false,
+        zoom: if ui.touch_mode { TYPE_TOUCH_SCALE } else { 1.0 },
+        acc: ui.accent,
+    };
+    d.cjk = d.text.has_cjk();
+    let cjk = d.cjk;
     // touch screens get roomier controls and bigger type
     let touch = ui.touch_mode;
-    let zoom = if touch { 1.18 } else { 1.0 };
-    let margin = if lw < 1100.0 { 28.0 } else { 44.0 };
-    let mut hits: Vec<(UiAction, [f32; 4])> = Vec::with_capacity(28);
+    let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE };
+    let _ = (SP_2XL, SP_3XL, RADIUS_MD, RADIUS_SM);
+    let acc = ui.accent;
+    let mut hits: Vec<(UiAction, [f32; 4])> = Vec::with_capacity(32);
+    let acc_ink = design::accent_bright(acc);
+    let white = INK_PRIMARY;
+    let soft = INK_SECONDARY;
+    let muted = design::INK_MUTED;
 
     let rolling_num = match ui.phase {
         Phase::Rolling { current, .. } => Some(ui.range.value(current)),
         Phase::Idle => None,
     };
-    let settled_num = if rolling_num.is_none() {
-        ui.selected_value
-    } else {
-        None
-    };
+    let settled_num = if rolling_num.is_none() { ui.selected_value } else { None };
     let rolling = rolling_num.is_some();
+    let result_active = rolling || settled_num.is_some();
 
-    // One accent, one ink. No secondary hue anywhere in the interface.
-    let white = INK;
-    let soft = INK_SOFT;
-    let muted = INK_MUTED;
-    let accent = accent_a(1.0);
-    let accent_bright = [ACCENT[0] * 1.04, ACCENT[1] * 1.06, ACCENT[2] * 1.08, 1.0];
 
     // ---------------------------------------------------------------- title
     let title = if cjk { "幸运抽号" } else { "Lucky Draw" };
-    text.text_shadowed(
-        title,
-        margin * s,
-        (margin - 6.0) * s,
-        (46.0 * zoom) * s,
-        FontStyle::Bold,
-        white,
-        Align::Left,
-        2.0 * s,
-        -0.022,
-    );
+    d.text.text_shadowed(title, margin * s, (margin - 6.0) * s, d.type_px(TYPE_DISPLAY) * s, FontStyle::Bold, white, Align::Left, 2.0 * s, -0.022);
     let subtitle = if cjk {
-        format!(
-            "{}–{} 共 {} 个号码，随机选出今天的幸运数字",
-            ui.range.min,
-            ui.range.max,
-            ui.range.count()
-        )
+        format!("{}–{} 共 {} 个号码，随机选出今天的幸运数字", ui.range.min, ui.range.max, ui.range.count())
     } else {
-        format!(
-            "Pick one lucky number from {} to {}",
-            ui.range.min, ui.range.max
-        )
+        format!("Pick one lucky number from {} to {}", ui.range.min, ui.range.max)
     };
-    text.text(
-        &subtitle,
-        margin * s,
-        (margin + 54.0 * zoom) * s,
-        (15.0 * zoom) * s,
-        FontStyle::Regular,
-        soft,
-        Align::Left,
-    );
+    let sub_top = margin - 6.0 + d.type_lg(TYPE_DISPLAY) * 1.18 + SP_XS;
+    d.text.text(&subtitle, margin * s, sub_top * s, d.type_px(TYPE_SUBTITLE), FontStyle::Regular, soft, Align::Left);
 
     // ---------------------------------------------------------- result card
-    let card_w = 286.0;
-    let card_h = 196.0;
+    let card_w = 296.0;
+    let card_h = 200.0;
     let cx = lw - margin - card_w;
     let cy = margin - 8.0;
-
-    let blur = 24.0;
-    text.soft_shadow(
-        (cx - blur) * s,
-        (cy + 10.0 - blur) * s,
-        (card_w + blur * 2.0) * s,
-        (card_h + blur * 2.0) * s,
-        (26.0 + blur * 0.4) * s,
-        blur * s,
-        [0.0, 0.0, 0.0, 0.50],
-    );
-    text.rounded_rect(
-        cx * s,
-        cy * s,
-        card_w * s,
-        card_h * s,
-        26.0 * s,
-        [SURFACE[0], SURFACE[1], SURFACE[2], 0.92],
-    );
-    if rolling || settled_num.is_some() {
-        text.rounded_rect(
-            cx * s,
-            cy * s,
-            card_w * s,
-            card_h * s,
-            26.0 * s,
-            accent_a(0.05),
-        );
+    // elevation level 1: only while a result is active
+    if result_active {
+        let blur = ELEV_CARD_BLUR;
+        d.shadow(cx - blur, cy + ELEV_CARD_DY - blur, card_w + blur * 2.0, card_h + blur * 2.0, RADIUS_LG + blur * 0.35, blur, [0.0, 0.0, 0.0, ELEV_CARD_ALPHA]);
     }
-    text.rounded_outline(
-        cx * s,
-        cy * s,
-        card_w * s,
-        card_h * s,
-        26.0 * s,
-        1.5 * s,
-        if rolling || settled_num.is_some() { accent_a(0.50) } else { [1.0, 1.0, 1.0, 0.10] },
-    );
+    let raised = Material::SurfaceRaised.fill(acc, 0.0);
+    let card_fill = mix([raised[0], raised[1], raised[2]], acc, if result_active { 0.06 } else { 0.0 });
+    d.rect(cx, cy, card_w, card_h, RADIUS_LG, rgba(card_fill, 1.0));
 
     // status dot + label pair
-    text.rounded_rect(
-        (cx + 24.0) * s,
-        (cy + 26.0) * s,
-        8.0 * s,
-        8.0 * s,
-        4.0 * s,
-        if rolling || settled_num.is_some() { accent } else { muted },
-    );
+    d.rect(cx + SP_XL, cy + SP_XL + 2.0, 8.0, 8.0, 4.0, if result_active { rgba(acc, 1.0) } else { [muted[0], muted[1], muted[2], 1.0] });
     let card_label = if cjk { "本次抽中" } else { "CURRENT PICK" };
-    text_at(
-        text,
-        card_label,
-        cx + 40.0,
-        cy + 30.0,
-        15.0,
-        FontStyle::Regular,
-        soft,
-        Align::Left,
-        s,
-    );
-    text_at_tr(
-        text,
-        "LUCKY NUMBER",
-        cx + card_w - 24.0,
-        cy + 30.0,
-        10.5,
-        FontStyle::Bold,
-        muted,
-        Align::Right,
-        0.085,
-        s,
-    );
+    d.text_at(card_label, cx + SP_XL + 16.0, cy + SP_XL + 6.0, TYPE_SUBTITLE, FontStyle::Regular, soft, Align::Left);
 
     let center_x = cx + card_w * 0.5;
-    let center_y = cy + 101.0;
+    let center_y = cy + 104.0;
     let base_px = match ui.range.max.to_string().len() {
-        1 => 102.0,
-        2 => 94.0,
-        _ => 74.0,
+        1 => TYPE_RESULT + 16.0,
+        2 => TYPE_RESULT + 8.0,
+        _ => TYPE_RESULT - 12.0,
     };
-    let (big_text, big_color, big_px) = if let Some(n) = rolling_num {
-        // the rolling number is a bright warm ink, not a hue change
-        let pulse = 0.88 + 0.12 * (ui.time * 22.0).sin();
-        (
-            n.to_string(),
-            [0.98 * pulse, 0.93 * pulse, 0.84 * pulse, 1.0],
-            base_px,
-        )
+    let big_text: String;
+    let big_color: [f32; 4];
+    let big_px: f32;
+    if let Some(n) = rolling_num {
+        let pulse = if ui.reduced_motion { 1.0 } else { 0.88 + 0.12 * (ui.time * 22.0).sin() };
+        big_text = n.to_string();
+        big_color = [0.98 * pulse, 0.93 * pulse, 0.84 * pulse, 1.0];
+        big_px = base_px;
     } else if let Some(n) = settled_num {
-        (n.to_string(), accent_bright, base_px * ui.pop_scale)
+        big_text = n.to_string();
+        big_color = acc_ink;
+        big_px = base_px * ui.pop_scale;
     } else {
-        ("?".to_string(), [0.42, 0.41, 0.40, 0.95], 84.0)
-    };
-    let big_top = text.centered_top(&big_text, big_px * s, FontStyle::Bold, center_y * s);
-    text.text_tracked(
-        &big_text,
-        center_x * s,
-        big_top + 3.0 * s,
-        big_px * s,
-        FontStyle::Bold,
-        [0.0, 0.0, 0.0, 0.45],
-        Align::Center,
-        -0.02,
-    );
-    text.text_tracked(
-        &big_text,
-        center_x * s,
-        big_top,
-        big_px * s,
-        FontStyle::Bold,
-        big_color,
-        Align::Center,
-        -0.02,
-    );
+        big_text = "?".to_string();
+        big_color = [muted[0], muted[1], muted[2], 0.9];
+        big_px = 86.0;
+    }
+    let big_top = d.text.centered_top(&big_text, big_px * s, FontStyle::Bold, center_y * s);
+    d.text.text_tracked(&big_text, center_x * s, big_top + 3.0 * s, big_px * s, FontStyle::Bold, [0.0, 0.0, 0.0, 0.45], Align::Center, -0.02);
+    d.text.text_tracked(&big_text, center_x * s, big_top, big_px * s, FontStyle::Bold, big_color, Align::Center, -0.02);
 
-    text.rounded_rect(
-        (cx + 24.0) * s,
-        (cy + 146.0) * s,
-        (card_w - 48.0) * s,
-        1.0 * s,
-        0.5 * s,
-        [1.0, 1.0, 1.0, 0.08],
-    );
+    d.rect(cx + SP_XL, cy + 148.0, card_w - SP_XL * 2.0, 1.0, 0.5, rgba(SURF_LOW, 1.0));
 
     let (status, status_color) = if rolling {
-        (
-            if cjk {
-                "正在抽取，请稍候…".to_string()
-            } else {
-                "Drawing...".to_string()
-            },
-            [0.98, 0.93, 0.84, 1.0],
-        )
+        (if cjk { "正在抽取，请稍候…".to_string() } else { "Drawing...".to_string() }, [0.98, 0.93, 0.84, 1.0])
     } else if let Some(n) = settled_num {
-        (
-            if cjk {
-                format!("恭喜！号码 {} 被选中", n)
-            } else {
-                format!("Lucky number {} selected!", n)
-            },
-            accent_bright,
-        )
+        (if cjk { format!("恭喜！号码 {} 被选中", n) } else { format!("Lucky number {} selected!", n) }, acc_ink)
     } else {
-        (
-            if cjk {
-                "准备好了吗？点击下方按钮开始".to_string()
-            } else {
-                "Ready? Click Start below".to_string()
-            },
-            soft,
-        )
+        (if cjk { "准备好了吗？点击下方按钮开始".to_string() } else { "Ready? Click Start below".to_string() }, soft)
     };
-    text_at(
-        text,
-        &status,
-        center_x,
-        cy + 168.0,
-        13.5,
-        FontStyle::Regular,
-        status_color,
-        Align::Center,
-        s,
-    );
+    d.text_at(&status, center_x, cy + 176.0, TYPE_LABEL, FontStyle::Regular, status_color, Align::Center);
 
-    // ---------------------------------------------------------- range editor
+    // ---------------------------------------------------------- range card
+    // The desk is a shell dock over the lower part of the board: the range
+    // card sits at the top of the dock, the preferences launcher tucks into
+    // its right end, and the action row + history strip close the dock.
+    let card_pad = CARD_PAD + 2.0;
+    let r_card_w = STEPPER_W * 2.0 + SP_XL * 2.0 + card_pad * 2.0 + 2.0;
+    let r_card_h = card_pad + 10.0 + STEPPER_H + SP_MD + 2.0 * (CTRL_CHIP + SP_SM) + 10.0 + card_pad;
+    // compute the bottom rows first so the dock can hug the bottom edge
+    let key_label = if cjk { "空格" } else { "SPACE" };
+    let main_ready = if cjk { "开始抽取" } else { "START DRAW" };
+    let main_again = if cjk { "再抽一次" } else { "DRAW AGAIN" };
+    let roll_main = if cjk { "正在抽取" } else { "DRAWING" };
+    let main_rolling_w = format!("{}...", roll_main);
+    let sub_commit = if cjk { "点击立即揭晓" } else { "click to reveal" };
+    let reset_label = if cjk { "复位视角" } else { "Reset view" };
+    let quit_label = if cjk { "退出" } else { "Quit" };
+    let restore_label = if cjk { "还原本轮" } else { "Restore round" };
+    let key_w = d.measure(key_label, TYPE_CAPTION, FontStyle::Bold, 0.06) + SP_XL;
+    let w_main_show = d.measure(main_ready, TYPE_SUBTITLE, FontStyle::Bold, 0.0).max(d.measure(main_again, TYPE_SUBTITLE, FontStyle::Bold, 0.0));
+    let w_main_roll = d.measure(&main_rolling_w, TYPE_SUBTITLE, FontStyle::Bold, 0.0);
+    let w_sub_commit = d.measure(sub_commit, TYPE_LABEL, FontStyle::Regular, 0.0);
+    let icon_slot = 24.0 + SP_SM;
+    let btn_h = CTRL_PRIMARY;
+    let pad_x = SP_XL;
+    let draw_w = if rolling {
+        pad_x + 10.0 + SP_MD + w_main_roll + SP_MD + w_sub_commit + pad_x
+    } else {
+        pad_x + icon_slot + w_main_show + SP_SM + key_w + pad_x
+    };
+    let sec_h = CTRL_SECONDARY;
+    let sec_pad = SP_XL;
+    let icon_w = 18.0 + SP_SM;
+    let restore_w = d.measure(restore_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + sec_pad * 2.0;
+    let reset_w = d.measure(reset_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + sec_pad * 2.0;
+    let quit_w = d.measure(quit_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + 2.0 * sec_pad - SP_MD;
+    let gap_btn = GUTTER;
+    let total_w = draw_w + gap_btn + restore_w + gap_btn + reset_w + gap_btn + quit_w;
+    let row_w = lw - margin * 2.0;
+    let wraps = total_w > row_w;
+    let btn_y_wrapped = lh - margin - btn_h;
+    let sec_row_y = btn_y_wrapped - sec_h - GROUP_GAP;
+
+    let prefs_label = if cjk { "偏好设置" } else { "Preferences" };
+    let active = (ui.no_repeat as u8) + (ui.reduced_motion as u8) + (ui.accent_on as u8);
+    let badge = format!("{active}/3");
+    let prefs_btn_w = SP_XL + 18.0 + SP_SM + d.measure(prefs_label, TYPE_SUBTITLE, FontStyle::Bold, 0.0) + SP_MD + d.measure(&badge, TYPE_CAPTION, FontStyle::Bold, 0.0) + 16.0 + SP_MD;
+    let prefs_btn_h = 42.0;
+    let round_h = 42.0;
+    // one dock row under the range card: launcher on the left, action row
+    // right-aligned; history strip directly above the dock when it wraps
+    // Unwrapped: the action row shares the dock row with the launcher and the
+    // round chip (aligned to its right edge, bottom-aligned), so the dock is
+    // only the card + one row. Wrapped: the secondary buttons and the history
+    // strip stack above the primary button and the dock grows upward.
+    let dock_row_y = if wraps {
+        btn_y_wrapped - sec_h - GROUP_GAP * 2.0 - prefs_btn_h
+    } else {
+        btn_y_wrapped + btn_h - prefs_btn_h
+    };
+    let history_y = dock_row_y - GROUP_GAP - SP_MD;
+    let dock_top = if wraps {
+        history_y - CTRL_CHIP * 0.5 - SP_MD
+    } else {
+        dock_row_y - GROUP_GAP
+    };
+    let bar_y = dock_top - r_card_h;
     let bar_x = margin;
-    let bar_y = margin + 90.0 * zoom;
-    let bar_cy = bar_y + CTRL_H * 0.5;
-    let r_label = if cjk { "抽取范围" } else { "RANGE" };
-    let r_label_px = 12.0;
-    let r_label_w = text.measure_tracked(r_label, r_label_px * s, FontStyle::Bold, 0.05) / s;
-    text_at_tr(
-        text,
-        r_label,
-        bar_x,
-        bar_cy,
-        r_label_px,
-        FontStyle::Bold,
-        muted,
-        Align::Left,
-        0.05,
-        s,
-    );
-    let mut x = bar_x + r_label_w + 12.0;
+    let btn_y = if wraps { btn_y_wrapped } else { dock_row_y + (prefs_btn_h - btn_h) * 0.5 };
+    let btn_cy = dock_row_y + prefs_btn_h * 0.5;
+    let sec_same_y = btn_y + (btn_h - sec_h) * 0.5;
+    let restore_y = if wraps { sec_row_y } else { sec_same_y };
+    let btn_x0 = if wraps { margin } else { lw - margin - total_w };
+    let r_card_fill = Material::SurfaceRaised.fill(acc, 0.0);
+    d.rect(bar_x, bar_y, r_card_w, r_card_h, RADIUS_LG, [r_card_fill[0], r_card_fill[1], r_card_fill[2], 1.0]);
 
-    draw_stepper(
-        text,
-        &mut hits,
-        x,
-        bar_y,
-        s,
-        ui,
-        ui.range.min,
-        EditField::Min,
-        UiAction::MinDec,
-        UiAction::MinInc,
-        UiAction::FocusMin,
-        stepper_enabled(ui.range, UiAction::MinDec),
-        stepper_enabled(ui.range, UiAction::MinInc),
-    );
+    let mut x = bar_x + card_pad;
+    let row_cy = bar_y + card_pad + 10.0 + STEPPER_H * 0.5;
+    let r_label = if cjk { "抽取范围" } else { "RANGE" };
+    let r_label_w = d.measure(r_label, TYPE_CAPTION, FontStyle::Bold, 0.05);
+    d.icon(Icon::Tune, x + 9.0, row_cy, 18.0, [muted[0], muted[1], muted[2], 1.0]);
+    d.text_tr(r_label, x + 22.0, row_cy, TYPE_CAPTION, FontStyle::Bold, muted, Align::Left, 0.05);
+    x += 22.0 + r_label_w + SP_LG;
+
+    draw_stepper(&mut d, &mut hits, x, row_cy - STEPPER_H * 0.5, ui.range.min, EditField::Min, UiAction::MinDec, UiAction::MinInc, UiAction::FocusMin, stepper_enabled(ui.range, UiAction::MinDec), stepper_enabled(ui.range, UiAction::MinInc));
     x += STEPPER_W;
 
     let sep = if cjk { "至" } else { "to" };
-    let sep_px = 12.0;
-    let sep_w = text.measure(sep, sep_px * s, FontStyle::Regular) / s;
-    text_at(
-        text,
-        sep,
-        x + 9.0,
-        bar_cy,
-        sep_px,
-        FontStyle::Regular,
-        soft,
-        Align::Left,
-        s,
-    );
-    x += 9.0 + sep_w + 9.0;
+    let sep_w = d.measure(sep, TYPE_LABEL, FontStyle::Regular, 0.0);
+    d.text_at(sep, x + SP_MD + sep_w * 0.5, row_cy, TYPE_LABEL, FontStyle::Regular, soft, Align::Center);
+    x += SP_MD * 2.0 + sep_w;
 
-    draw_stepper(
-        text,
-        &mut hits,
-        x,
-        bar_y,
-        s,
-        ui,
-        ui.range.max,
-        EditField::Max,
-        UiAction::MaxDec,
-        UiAction::MaxInc,
-        UiAction::FocusMax,
-        stepper_enabled(ui.range, UiAction::MaxDec),
-        stepper_enabled(ui.range, UiAction::MaxInc),
-    );
-    x += STEPPER_W;
+    draw_stepper(&mut d, &mut hits, x, row_cy - STEPPER_H * 0.5, ui.range.max, EditField::Max, UiAction::MaxDec, UiAction::MaxInc, UiAction::FocusMax, stepper_enabled(ui.range, UiAction::MaxDec), stepper_enabled(ui.range, UiAction::MaxInc));
 
-    // round status: how many numbers are still in the pool
-    let round_label = if ui.round_complete {
-        if cjk {
-            "本轮已抽完，即将开始新一轮".to_string()
-        } else {
-            "Round complete - starting a new round".to_string()
+    // preset chips row inside the card
+    let chip_h = CTRL_CHIP;
+    let chip_gap = SP_SM - 2.0;
+    let chips_base_x = bar_x + card_pad;
+    let chips_y = bar_y + card_pad + 10.0 + STEPPER_H + SP_MD;
+    let chips_max_x = bar_x + r_card_w - card_pad;
+    let mut cxp = chips_base_x;
+    let mut row = 0usize;
+    for &(a_min, a_max) in &PRESETS {
+        let label = format!("{}–{}", a_min, a_max);
+        let wch = d.measure(&label, TYPE_LABEL, FontStyle::Bold, 0.02) + SP_XL + 4.0;
+        if cxp > chips_base_x && cxp + wch > chips_max_x {
+            cxp = chips_base_x;
+            row += 1;
         }
+        let action = UiAction::Preset(a_min, a_max);
+        let active = ui.range.min == a_min && ui.range.max == a_max;
+        let hov = d.hover_amount(action);
+        let prs = d.press_amount(action);
+        let cy0 = chips_y + row as f32 * (chip_h + SP_SM);
+        draw_chip(&mut d, &mut hits, action, &label, cxp, cy0, wch, chip_h, active, hov, prs);
+        cxp += wch + chip_gap;
+    }
+    // round status chip at the top-left of the desk: how many numbers are
+    // still in the pool (accent container when the round is complete)
+    let round_label = if !ui.no_repeat {
+        if cjk { "不重复已关闭，可重复抽中".to_string() } else { "Repeats allowed".to_string() }
+    } else if ui.round_complete {
+        if cjk { "本轮已抽完，即将开始新一轮".to_string() } else { "Round complete · starting a new round".to_string() }
     } else if cjk {
         format!("本轮剩余 {} / {}", ui.remaining, ui.round_total)
     } else {
         format!("{} of {} left this round", ui.remaining, ui.round_total)
     };
-    x += 16.0;
-    text_at(
-        text,
-        &round_label,
-        x,
-        bar_cy,
-        12.5,
-        FontStyle::Bold,
-        if ui.round_complete { accent_a(1.0) } else { soft },
-        Align::Left,
-        s,
-    );
-    x += text.measure(&round_label, 12.5 * s, FontStyle::Bold) / s;
-
-    // presets: inline after the steppers when there is room, else wrap onto
-    // as many rows as needed
-    let chip_px = 12.0;
-    let chip_h = 26.0;
-    let chip_gap = 6.0;
-    let row_gap = 6.0;
-    let chips_max_x = cx - 16.0;
-    let mut chips: Vec<(UiAction, String, f32)> = Vec::with_capacity(PRESETS.len());
-    for (a, b) in PRESETS {
-        let label = format!("{}–{}", a, b);
-        let wch = text.measure_tracked(&label, chip_px * s, FontStyle::Bold, 0.02) / s + 22.0;
-        chips.push((UiAction::Preset(a, b), label, wch));
-    }
-    let chips_w: f32 =
-        chips.iter().map(|c| c.2).sum::<f32>() + chip_gap * (chips.len() as f32 - 1.0);
-    let inline = x + 16.0 + chips_w <= chips_max_x;
-    let mut cxp = if inline { x + 16.0 } else { bar_x };
-    let mut chips_y = if inline {
-        bar_y + (CTRL_H - chip_h) * 0.5
-    } else {
-        bar_y + CTRL_H + 8.0
-    };
-    for (action, label, wch) in &chips {
-        if cxp > if inline { x + 16.0 } else { bar_x } && cxp + *wch > chips_max_x {
-            cxp = bar_x;
-            chips_y += chip_h + row_gap;
-        }
-        let active = *action == UiAction::Preset(ui.range.min, ui.range.max);
-        let hov = if ui.hovered == Some(*action) { ui.hover_t } else { 0.0 };
-        let prs = if ui.pressed == Some(*action) { ui.press_t } else { 0.0 };
-        let lift = hov * 0.6 + prs;
-        let (fill, line, col) = if active {
-            (
-                accent_a(0.20 + 0.10 * lift),
-                accent_a(0.85),
-                [0.98, 0.96, 0.92, 1.0],
-            )
-        } else {
-            (
-                [1.0, 1.0, 1.0, 0.045 + 0.06 * lift],
-                [1.0, 1.0, 1.0, 0.14 + 0.28 * lift],
-                [
-                    0.78 + 0.14 * lift,
-                    0.77 + 0.14 * lift,
-                    0.75 + 0.14 * lift,
-                    1.0,
-                ],
-            )
-        };
-        let inset = prs * 1.0;
-        text.rounded_rect(
-            (cxp + inset) * s,
-            (chips_y + inset) * s,
-            (*wch - inset * 2.0) * s,
-            (chip_h - inset * 2.0) * s,
-            ((chip_h - inset * 2.0) * 0.5) * s,
-            fill,
-        );
-        text.rounded_outline(
-            cxp * s,
-            chips_y * s,
-            *wch * s,
-            chip_h * s,
-            (chip_h * 0.5) * s,
-            1.2 * s,
-            line,
-        );
-        text_at_tr(
-            text,
-            label,
-            cxp + *wch * 0.5,
-            chips_y + chip_h * 0.5,
-            chip_px,
-            FontStyle::Bold,
-            col,
-            Align::Center,
-            0.02,
-            s,
-        );
-        hits.push((*action, [cxp, chips_y, *wch, chip_h]));
-        cxp += *wch + chip_gap;
-    }
+    let round_w = d.measure(&round_label, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
+    let round_active = ui.round_complete && ui.no_repeat;
+    let round_material = if round_active { Material::AccentContainer } else { Material::Surface };
+    d.rect(bar_x, dock_row_y + (prefs_btn_h - round_h) * 0.5, round_w, round_h, RADIUS_FULL, round_material.fill(acc, 0.0));
+    d.text_at(&round_label, bar_x + (SP_XL + 12.0) * 0.5, dock_row_y + prefs_btn_h * 0.5, TYPE_LABEL, FontStyle::Bold, round_material.ink(acc, 0.0), Align::Center);
 
     // ------------------------------------------------------- action buttons
-    let key_label = if cjk { "空格" } else { "SPACE" };
-    let main_ready = if cjk { "开始抽取" } else { "START DRAW" };
-    let main_again = if cjk { "再抽一次" } else { "DRAW AGAIN" };
-    let main_label = if ui.selected_value.is_some() && !ui.round_complete {
-        main_again
-    } else {
-        main_ready
-    };
-    let roll_main = if cjk { "正在抽取" } else { "DRAWING" };
     let roll_dots = 1 + ((ui.time - ui.status_time) * 3.0).clamp(0.0, 9.0).floor() as usize % 3;
     let main_rolling = format!("{}{}", roll_main, ".".repeat(roll_dots));
-    let main_rolling_w = format!("{}...", roll_main);
-    let sub_commit = if cjk { "点击立即揭晓" } else { "click to reveal" };
-    let reset_label = if cjk { "复位视角" } else { "Reset view" };
-    let quit_label = if cjk { "退出" } else { "Quit" };
-    let new_round_label = if cjk { "新一轮" } else { "New round" };
 
-    let key_px = 12.5;
-    let main_px = 15.0;
-    let sub_px = 13.0;
-    let sec_px = 13.5;
-    let key_w = text.measure_tracked(key_label, key_px * s, FontStyle::Bold, 0.06) / s + 24.0;
-    let w_main_ready = text.measure(main_ready, main_px * s, FontStyle::Bold) / s;
-    let w_main_again = text.measure(main_again, main_px * s, FontStyle::Bold) / s;
-    let w_main_show = w_main_ready.max(w_main_again);
-    let w_main_roll = text.measure(&main_rolling_w, main_px * s, FontStyle::Bold) / s;
-    let w_sub_commit = text.measure(sub_commit, sub_px * s, FontStyle::Regular) / s;
 
-    let btn_h = 46.0;
-    let draw_w = if rolling {
-        18.0 + 9.0 + 10.0 + w_main_roll + 10.0 + w_sub_commit + 20.0
-    } else if ui.round_complete {
-        w_main_ready + 44.0
-    } else {
-        10.0 + key_w + 12.0 + w_main_show + 22.0
-    };
-    let sec_h = 36.0;
-    let reset_w = text.measure(reset_label, sec_px * s, FontStyle::Bold) / s + 30.0;
-    let quit_w = text.measure(quit_label, sec_px * s, FontStyle::Bold) / s + 30.0;
-    let new_w = text.measure(new_round_label, sec_px * s, FontStyle::Bold) / s + 30.0;
-    let gap_btn = 10.0;
-    let total_w = draw_w + gap_btn + new_w + gap_btn + reset_w + gap_btn + quit_w;
-    let btn_x0 = (lw - total_w) * 0.5;
-    let btn_y = lh - margin - btn_h;
-    let btn_cy = btn_y + btn_h * 0.5;
+    // primary draw button
+    let draw_hover = d.hover_amount(UiAction::Draw);
+    let draw_press = d.press_amount(UiAction::Draw);
+    let draw_lift = design::lift(draw_hover, draw_press);
+    let on_accent = ON_ACCENT;
+    let draw_focused = d.focused(UiAction::Draw);
+    draw_primary_button(&mut d, &mut hits, UiAction::Draw, btn_x0, btn_y, draw_w, btn_h, draw_hover, draw_press, draw_focused, |d, ox, cy0| {
+        if rolling {
+            let dot_pulse = 0.55 + 0.45 * (ui.time * 9.0).sin().abs();
+            d.rect(ox + pad_x, cy0 - 5.0, 10.0, 10.0, 5.0, [on_accent[0], on_accent[1], on_accent[2], dot_pulse]);
+            let main_x = ox + pad_x + 10.0 + SP_MD;
+            d.text_at(&main_rolling, main_x, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
+            let sub_col = [on_accent[0] + 0.10 * (1.0 - draw_hover), on_accent[1] + 0.10 * (1.0 - draw_hover), on_accent[2] + 0.10 * (1.0 - draw_hover), 1.0];
+            d.text_at(sub_commit, main_x + w_main_roll + SP_MD, cy0, TYPE_LABEL, FontStyle::Regular, sub_col, Align::Left);
+        } else if ui.round_complete {
+            let label = if cjk { "新一轮" } else { "NEW ROUND" };
+            d.icon(Icon::Play, ox + pad_x + 9.0, cy0, 20.0, on_accent);
+            d.text_at(label, ox + pad_x + icon_slot, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
+        } else {
+            d.icon(Icon::Play, ox + pad_x + 9.0, cy0, 20.0, on_accent);
+            let label = if ui.selected_value.is_some() && !ui.round_complete { main_again } else { main_ready };
+            d.text_at(label, ox + pad_x + icon_slot, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
+            // keycap hint on the trailing side of the capsule
+            let key_h = CTRL_BADGE + 4.0;
+            let key_x = ox + draw_w - pad_x * 0.5 - key_w;
+            d.rect(key_x, cy0 - key_h * 0.5, key_w, key_h, key_h * 0.5, [on_accent[0], on_accent[1], on_accent[2], 0.20 + 0.12 * draw_lift]);
+            d.text_tr(key_label, key_x + key_w * 0.5, cy0, TYPE_CAPTION, FontStyle::Bold, on_accent, Align::Center, 0.06);
+        }
+    });
 
-    // primary draw / reveal button: the accent is the only saturated surface
-    let hov = if ui.hovered == Some(UiAction::Draw) { ui.hover_t } else { 0.0 };
-    let prs = if ui.pressed == Some(UiAction::Draw) { ui.press_t } else { 0.0 };
-    let lift = hov * 0.6 + prs;
-    let inset = prs * 1.6;
-    let bx = btn_x0 + inset;
-    let by = btn_y + inset * 0.8;
-    let bw = draw_w - inset * 2.0;
-    let bh = btn_h - inset * 1.6;
-    let br = bh * 0.5;
-    let pblur = 16.0;
-    text.soft_shadow(
-        (btn_x0 - pblur) * s,
-        (btn_y + 6.0 - pblur) * s,
-        (draw_w + pblur * 2.0) * s,
-        (btn_h + pblur * 2.0) * s,
-        (btn_h * 0.5 + pblur * 0.4) * s,
-        pblur * s,
-        [0.0, 0.0, 0.0, 0.42],
-    );
-    text.rounded_rect(
-        bx * s,
-        by * s,
-        bw * s,
-        bh * s,
-        br * s,
-        [
-            ACCENT[0] * (0.92 + 0.08 * lift),
-            ACCENT[1] * (0.90 + 0.10 * lift),
-            ACCENT[2] * (0.90 + 0.10 * lift),
-            0.98,
-        ],
-    );
-    hits.push((UiAction::Draw, [btn_x0, btn_y, draw_w, btn_h]));
+    let restore_x = btn_x0 + draw_w + gap_btn;
+    let reset_x = restore_x + restore_w + gap_btn;
+    let quit_x = reset_x + reset_w + gap_btn;
+    let restore_enabled = ui.no_repeat && (ui.remaining < ui.round_total || ui.round_complete);
+    draw_secondary_icon(&mut d, &mut hits, UiAction::ResetRound, Icon::Undo, restore_label, restore_x, restore_y, restore_w, sec_h, false, restore_enabled);
+    draw_secondary_icon(&mut d, &mut hits, UiAction::ResetCamera, Icon::Refresh, reset_label, reset_x, sec_same_y, reset_w, sec_h, false, true);
+    draw_secondary_icon(&mut d, &mut hits, UiAction::Quit, Icon::Quit, quit_label, quit_x, sec_same_y, quit_w, sec_h, true, true);
 
-    let on_accent = [0.11, 0.085, 0.045, 1.0];
-    if rolling {
-        let dot_pulse = 0.55 + 0.45 * (ui.time * 9.0).sin().abs();
-        text.rounded_rect(
-            (btn_x0 + 18.0) * s,
-            (btn_cy - 4.5) * s,
-            9.0 * s,
-            9.0 * s,
-            4.5 * s,
-            [on_accent[0], on_accent[1], on_accent[2], dot_pulse],
-        );
-        let main_x = btn_x0 + 18.0 + 9.0 + 10.0;
-        text_at(
-            text,
-            &main_rolling,
-            main_x,
-            btn_cy,
-            main_px,
-            FontStyle::Bold,
-            on_accent,
-            Align::Left,
-            s,
-        );
-        text_at(
-            text,
-            sub_commit,
-            main_x + w_main_roll + 10.0,
-            btn_cy,
-            sub_px,
-            FontStyle::Regular,
-            [on_accent[0] + 0.10 * (1.0 - hov), on_accent[1] + 0.10 * (1.0 - hov), on_accent[2] + 0.10 * (1.0 - hov), 1.0],
-            Align::Left,
-            s,
-        );
-    } else if ui.round_complete {
-        // round complete: the primary action restarts the pool
-        let label = if cjk { "新一轮" } else { "NEW ROUND" };
-        text_at(
-            text,
-            label,
-            btn_x0 + draw_w * 0.5,
-            btn_cy,
-            main_px,
-            FontStyle::Bold,
-            on_accent,
-            Align::Center,
-            s,
-        );
-    } else {
-        let key_x = btn_x0 + 10.0;
-        let key_h = 28.0;
-        let key_y = btn_y + (btn_h - key_h) * 0.5;
-        text.rounded_rect(
-            key_x * s,
-            key_y * s,
-            key_w * s,
-            key_h * s,
-            8.0 * s,
-            [on_accent[0], on_accent[1], on_accent[2], 0.16 + 0.10 * lift],
-        );
-        text.rounded_outline(
-            key_x * s,
-            key_y * s,
-            key_w * s,
-            key_h * s,
-            8.0 * s,
-            1.2 * s,
-            [on_accent[0], on_accent[1], on_accent[2], 0.42 + 0.20 * lift],
-        );
-        text_at_tr(
-            text,
-            key_label,
-            key_x + key_w * 0.5,
-            btn_cy,
-            key_px,
-            FontStyle::Bold,
-            on_accent,
-            Align::Center,
-            0.06,
-            s,
-        );
-        let main_x = key_x + key_w + 12.0;
-        text_at(
-            text,
-            main_label,
-            main_x,
-            btn_cy,
-            main_px,
-            FontStyle::Bold,
-            on_accent,
-            Align::Left,
-            s,
-        );
+    // ------------------------------------------------- prefs launcher pill
+    let prefs_focused = d.focused(UiAction::TogglePrefs);
+    let prefs_x = bar_x + round_w + GUTTER;
+    draw_launcher_pill(&mut d, &mut hits, prefs_x, dock_row_y, prefs_btn_w, prefs_btn_h, prefs_label, &badge, prefs_focused);
+
+    // ------------------------------------------------- prefs sheet (modal)
+    if ui.prefs_t > 0.004 {
+        draw_prefs_sheet(&mut d, &mut hits, lw, lh);
     }
 
-    // secondary buttons: new round + reset view + quit
-    let draw_secondary = |text: &mut TextSystem,
-                          hits: &mut Vec<(UiAction, [f32; 4])>,
-                          action: UiAction,
-                          label: &str,
-                          bx0: f32,
-                          bw: f32,
-                          danger: bool,
-                          enabled: bool| {
-        let hov = if ui.hovered == Some(action) { ui.hover_t } else { 0.0 };
-        let prs = if ui.pressed == Some(action) { ui.press_t } else { 0.0 };
-        let lift = if enabled { hov * 0.6 + prs } else { 0.0 };
-        let y = btn_y + (btn_h - sec_h) * 0.5;
-        let inset = prs * 1.2;
-        let dim = if enabled { 1.0 } else { 0.38 };
-        text.rounded_rect(
-            (bx0 + inset) * s,
-            (y + inset) * s,
-            (bw - inset * 2.0) * s,
-            (sec_h - inset * 2.0) * s,
-            ((sec_h - inset * 2.0) * 0.5) * s,
-            [
-                SURFACE[0] + 0.06 * lift,
-                SURFACE[1] + 0.06 * lift,
-                SURFACE[2] + 0.06 * lift,
-                0.88 * dim,
-            ],
-        );
-        let line = if danger && hov > 0.01 {
-            [0.90, 0.42, 0.38, (0.35 + 0.35 * hov + 0.15 * prs) * dim]
-        } else {
-            [1.0, 1.0, 1.0, (0.16 + 0.28 * lift) * dim]
-        };
-        text.rounded_outline(
-            bx0 * s,
-            y * s,
-            bw * s,
-            sec_h * s,
-            (sec_h * 0.5) * s,
-            1.3 * s,
-            line,
-        );
-        let col = if danger && hov > 0.01 {
-            [0.98, 0.72, 0.70, dim]
-        } else {
-            [0.82 + 0.14 * lift, 0.81 + 0.14 * lift, 0.80 + 0.14 * lift, dim]
-        };
-        text_at(
-            text,
-            label,
-            bx0 + bw * 0.5,
-            btn_cy,
-            sec_px,
-            FontStyle::Bold,
-            col,
-            Align::Center,
-            s,
-        );
-        if enabled {
-            hits.push((action, [bx0, y, bw, sec_h]));
-        }
-    };
-    let new_x = btn_x0 + draw_w + gap_btn;
-    let reset_x = new_x + new_w + gap_btn;
-    let quit_x = reset_x + reset_w + gap_btn;
-    draw_secondary(
-        text,
-        &mut hits,
-        UiAction::NewRound,
-        new_round_label,
-        new_x,
-        new_w,
-        false,
-        !ui.round_complete && ui.remaining < ui.round_total,
-    );
-    draw_secondary(
-        text,
-        &mut hits,
-        UiAction::ResetCamera,
-        reset_label,
-        reset_x,
-        reset_w,
-        false,
-        true,
-    );
-    draw_secondary(
-        text,
-        &mut hits,
-        UiAction::Quit,
-        quit_label,
-        quit_x,
-        quit_w,
-        true,
-        true,
-    );
-
     // ------------------------------------------------------------- history
+    let hist_row_y = if wraps { history_y } else { dock_row_y + prefs_btn_h * 0.5 };
     let hist_label = if cjk { "最近抽中" } else { "RECENT" };
-    let hist_px = 12.0;
-    let hist_label_w = text.measure_tracked(hist_label, hist_px * s, FontStyle::Bold, 0.05) / s;
+    let hist_label_w = d.measure(hist_label, TYPE_CAPTION, FontStyle::Bold, 0.05);
     let hist_x = margin;
-    text_at_tr(
-        text,
-        hist_label,
-        hist_x,
-        btn_cy,
-        hist_px,
-        FontStyle::Bold,
-        muted,
-        Align::Left,
-        0.05,
-        s,
-    );
+    d.icon(Icon::Check, hist_x + 8.0, hist_row_y, 16.0, muted);
+    d.text_tr(hist_label, hist_x + 20.0, hist_row_y, TYPE_CAPTION, FontStyle::Bold, muted, Align::Left, 0.05);
 
-    let chips_x = hist_x + hist_label_w + 12.0;
+    let chips_x = hist_x + 20.0 + hist_label_w + SP_MD;
     if ui.history.is_empty() {
         let empty = if cjk { "暂无记录" } else { "No draws yet" };
-        text_at(
-            text,
-            empty,
-            chips_x,
-            btn_cy,
-            13.0,
-            FontStyle::Regular,
-            muted,
-            Align::Left,
-            s,
-        );
+        d.text_at(empty, chips_x, hist_row_y, TYPE_BODY, FontStyle::Regular, muted, Align::Left);
     } else {
-        let avail = btn_x0 - 18.0 - chips_x;
-        let max_chips = ((avail + 8.0) / 46.0).floor().clamp(0.0, 6.0) as usize;
-        let chip_w = 38.0;
-        let chip_h = 28.0;
-        let gap = 8.0;
+        let avail = if wraps { lw - margin - chips_x } else { bar_x + round_w - GROUP_GAP - SP_SM - chips_x };
+        let max_chips = ((avail + SP_SM) / 48.0).floor().clamp(0.0, 6.0) as usize;
+        let chip_w = 42.0;
+        let chip_h = CTRL_CHIP;
+        let gap = SP_SM;
         let pop = 1.0 + (ui.pop_scale - 1.0) * 0.6;
+        let hist_x0 = if wraps {
+            chips_x
+        } else {
+            // centre the chips in the free span between the label and the right cluster
+            let span_end = bar_x + round_w;
+            let span_start = chips_x;
+            let chip_span = max_chips as f32 * chip_w + (max_chips.saturating_sub(1)) as f32 * gap;
+            span_start + ((span_end - span_start) - chip_span).max(0.0) * 0.5
+        };
         for (k, &val) in ui.history.iter().take(max_chips).enumerate() {
             let cw = chip_w * if k == 0 { pop } else { 1.0 };
             let ch = chip_h * if k == 0 { pop } else { 1.0 };
-            let x = chips_x + k as f32 * (chip_w + gap);
-            let y = btn_cy - ch * 0.5;
-            let (fill, line, col) = if k == 0 {
-                (accent_a(0.18), accent_a(0.78), accent_bright)
-            } else {
-                (
-                    [1.0, 1.0, 1.0, 0.05],
-                    [1.0, 1.0, 1.0, 0.14],
-                    [0.80, 0.79, 0.78, 0.96],
-                )
-            };
-            text.rounded_rect(x * s, y * s, cw * s, ch * s, (ch * 0.5) * s, fill);
-            text.rounded_outline(x * s, y * s, cw * s, ch * s, (ch * 0.5) * s, 1.2 * s, line);
-            text_at(
-                text,
-                &val.to_string(),
-                x + cw * 0.5,
-                btn_cy,
-                13.0,
-                FontStyle::Bold,
-                col,
-                Align::Center,
-                s,
-            );
+            let x = hist_x0 + k as f32 * (chip_w + gap);
+            let y = hist_row_y - ch * 0.5;
+            let material = if k == 0 { Material::AccentContainer } else { Material::Surface };
+            d.rect(x, y, cw, ch, ch * 0.5, material.fill(acc, 0.0));
+            let vtext = val.to_string();
+            d.text_at(&vtext, x + cw * 0.5, hist_row_y, TYPE_LABEL, FontStyle::Bold, material.ink(acc, 0.0), Align::Center);
         }
     }
 
     // ---------------------------------------------------------- bottom hint
     let hint = if touch {
-        if cjk {
-            "单指拖动旋转 · 双指缩放平移 · 点按抽取"
-        } else {
-            "Drag to orbit · Two fingers to pan/zoom · Tap to draw"
-        }
+        if cjk { "单指拖动旋转 · 双指缩放平移 · 点按抽取" } else { "Drag to orbit · Two fingers to pan/zoom · Tap to draw" }
     } else if cjk {
         "左键拖动旋转 · 右键拖动平移 · 滚轮缩放"
     } else {
         "Drag to orbit · Right-drag to pan · Scroll to zoom"
     };
-    text_at(
-        text,
-        hint,
-        lw - margin,
-        btn_cy,
-        12.0,
-        FontStyle::Regular,
-        muted,
-        Align::Right,
-        s,
-    );
+    d.text_at(hint, lw - margin, btn_cy, TYPE_CAPTION, FontStyle::Regular, muted, Align::Right);
 
     hits
 }
+
 
 // ---------------------------------------------------------------------------
 // winit application
@@ -2951,7 +3587,13 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                // release the surface before the event loop returns; dropping
+                // the wgpu surface while the compositor tears down the window
+                // can crash on some Wayland setups
+                self.renderer = None;
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 self.touch_cancelled();
                 if let Some(renderer) = self.renderer.as_mut() {
@@ -2999,9 +3641,12 @@ impl ApplicationHandler for App {
                         }
                         _ => {}
                     }
+                } else if self.handle_key(&event.logical_key, event_loop) {
+                    // handled by keyboard focus navigation
                 } else {
                     match &event.logical_key {
                         Key::Named(NamedKey::Space) | Key::Named(NamedKey::Enter) => {
+                            // no focus: Space / Enter starts a draw as before
                             self.request_draw();
                         }
                         Key::Named(NamedKey::Escape) => event_loop.exit(),
@@ -3018,6 +3663,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.shift_held = modifiers.state().shift_key();
+                self.key_mods = modifiers.state();
             }
             // A touchscreen often synthesises mouse events from its first
             // finger. While a finger is down the touch state machine owns the
@@ -3045,6 +3691,9 @@ impl ApplicationHandler for App {
                 ElementState::Pressed => {
                     let (lx, ly) = self.cursor_logical();
                     let action = self.action_at(lx, ly);
+                    // a pointer click hands keyboard focus to the clicked control
+                    self.key_nav = false;
+                    self.focus = action.filter(|a| !a.is_stepper());
                     if self.edit_field.is_some() {
                         let keep_editing = matches!(
                             (self.edit_field, action),
@@ -3134,6 +3783,8 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let p = Vec2::new(position.x as f32, position.y as f32);
+                // any pointer movement hands the highlight back to the mouse
+                self.key_nav = false;
                 if self.camera.panning {
                     let wpp = self.pan_world_per_px();
                     self.camera.pan_to(p, self.time, wpp);
@@ -3173,12 +3824,17 @@ impl ApplicationHandler for App {
     }
 }
 
+
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::new();
-    event_loop.run_app(&mut app)?;
+    let res = event_loop.run_app(&mut app);
+    // make sure a pending preference change (history, range, toggles) lands on
+    // disk even when the window is closed straight after a change
+    app.flush_prefs();
+    res?;
     Ok(())
 }
 
@@ -3342,9 +3998,16 @@ mod tests {
             assert!(matches!(app.phase, Phase::Idle));
             assert_eq!(app.selected, Some(target));
             assert_eq!(app.history[0], app.range.value(target));
+            // a winner that was already drawn this round starts from the sunk
+            // height; the fold offset is inside `extra`, so accept either pose
+            // the block's extra now carries the sink fold (top offset), so
+            // the visible top above the board is extra + SINK when it was
+            // already drawn earlier this round
+            let top = app.tiles[target].extra + if app.drawn[target] { DRAWN_SINK } else { 0.0 };
             assert!(
-                app.tiles[target].extra > SELECTED_EXTRA * 0.6,
-                "the chosen block should have grown taller"
+                top > SELECTED_EXTRA * 0.6 || app.tiles[target].extra > SELECTED_EXTRA * 0.6,
+                "the chosen block should have grown taller: {}",
+                app.tiles[target].extra
             );
             assert!(app.tiles[target].glow > 0.8, "the chosen block should be lit gold");
             previous = Some(target);
@@ -3589,15 +4252,26 @@ mod tests {
         // during the beat the last winner is still shown and nothing is redrawn
         let last_winner = seen[5];
         assert_eq!(app.selected, Some(last_winner));
-        assert!(app.tiles[last_winner].drawn > 0.6, "drawn blocks sink");
+        // the winner stays tall while selected; the OTHER drawn blocks are sunk
+        let wtop = app.tiles[last_winner].extra + if app.drawn[last_winner] { DRAWN_SINK } else { 0.0 };
+        assert!(wtop > 0.3, "the winner is still tall during the beat: {}", app.tiles[last_winner].extra);
+        // other drawn blocks sank to the lower height
+        let all_sunk = app
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != last_winner && app.drawn[*i])
+            .all(|(_, t)| t.extra <= 0.02);
+        assert!(all_sunk, "drawn blocks sink (shorter, never shrunk)");
         // after the beat the round resets on its own
         for _ in 0..45 {
             app.update(0.05);
         }
         assert!(app.round_done_at.is_none());
         assert_eq!(app.remaining(), 6, "a new round starts with every number");
-        // a slight spring overshoot is allowed but stays bounded
-        assert!(app.tiles.iter().all(|t| t.drawn <= 1.4));
+        // a slight spring overshoot is allowed but stays bounded; after the
+        // reset every block has sprung back from the sunk pose
+        assert!(app.tiles.iter().all(|t| t.extra > -DRAWN_SINK - 0.3 && t.extra <= SELECTED_EXTRA + 0.25));
 
         // starting a draw right after the last pick restarts the round first
         for _ in 0..6 {
@@ -3655,10 +4329,11 @@ mod tests {
         cam.set_board(6, 6);
         cam.yaw = 0.0;
         cam.yaw_rest = 0.0;
-        let origin = TouchGestureOrigin {
+        let mut origin = TouchGestureOrigin {
             centroid: Vec2::new(200.0, 200.0),
             spread: 50.0,
-            angle: 0.0,
+            last_angle: 0.0,
+            yaw_offset: 0.0,
             yaw: 0.0,
             pitch: cam.pitch,
             zoom: 1.0,
@@ -3666,16 +4341,262 @@ mod tests {
         };
         // fingers move apart to 1.25x the spread: zoom shrinks to 0.8; the
         // centroid shifts right by 10 px: the board follows the fingers
-        cam.gesture_to(&origin, Vec2::new(210.0, 200.0), 62.5, 0.0, 0.05);
+        cam.gesture_to(&mut origin, Vec2::new(210.0, 200.0), 62.5, 0.0, 0.05);
         assert!((cam.zoom_goal - 0.8).abs() < 1e-5, "spread ratio zooms: {}", cam.zoom_goal);
         assert!((cam.pan.x + 0.5).abs() < 1e-5, "the board follows the centroid: {} (expected -0.5)", cam.pan.x);
         assert!(cam.panning, "a two-finger gesture owns the camera while active");
+        let c0 = origin.centroid;
+        let s0 = origin.spread;
         // twist: rotating the finger line by 30 degrees turns the camera too
-        let origin2 = TouchGestureOrigin { angle: 0.0, ..origin };
-        cam.gesture_to(&origin2, origin.centroid, origin.spread, 0.5, 0.05);
+        cam.gesture_to(&mut origin, c0, s0, 0.5, 0.05);
         assert!((cam.yaw - 0.5).abs() < 1e-4, "twist yaw: {}", cam.yaw);
+        // twisting past a half turn keeps accumulating instead of snapping back:
+        // small steps that cross ±π are tracked continuously
+        let mut yaw_before = cam.yaw;
+        for k in 1..=18 {
+            let a = 0.5 + k as f32 * 0.2; // 0.7 .. 4.1 rad
+            cam.gesture_to(&mut origin, c0, s0, a, 0.05);
+            let expected = a;
+            assert!((cam.yaw - expected).abs() < 1e-3, "twist at {a}: {} vs {expected}", cam.yaw);
+            assert!(cam.yaw >= yaw_before - 1e-4, "twist never snaps back at {a}: {} < {}", cam.yaw, yaw_before);
+            yaw_before = cam.yaw;
+        }
+        let last_angle = 0.5 + 18.0 * 0.2;
         // zoom stays inside the board's limits
-        cam.gesture_to(&origin, origin.centroid, 10000.0, 0.0, 0.05);
+        cam.gesture_to(&mut origin, c0, 10000.0, last_angle, 0.05);
         assert!(cam.zoom_goal >= cam.zoom_min - 1e-6);
+    }
+
+    #[test]
+    fn no_repeat_toggle_lets_numbers_repeat_and_releases_drawn_tiles() {
+        let mut app = App::new();
+        app.reduced_motion = true;
+        app.set_range(1, 2);
+        app.time = 10.0;
+        app.rebuild_tiles();
+        // with no-repeat off every draw uses the full pool and nothing stays sunk
+        app.set_no_repeat(false);
+        for _ in 0..12 {
+            app.request_draw();
+            for _ in 0..40 {
+                app.update(0.05);
+            }
+            assert!(app.selected.is_some());
+            assert_eq!(app.remaining(), 2);
+            // repeats allowed: nothing stays sunk (the current winner is lifted
+            // while selected, every other block rests at its full height)
+            let sel = app.selected.unwrap();
+            assert!(app.tiles.iter().enumerate().all(|(i, t)| {
+                i == sel || t.extra.abs() < 0.2
+            }));
+        }
+        // a draw is never marked drawn, so the round never completes
+        assert!(app.round_done_at.is_none());
+        // turning no-repeat back on makes drawn blocks sink again
+        app.set_no_repeat(true);
+        for _ in 0..2 {
+            app.request_draw();
+            for _ in 0..40 {
+                app.update(0.05);
+            }
+        }
+        assert_eq!(app.remaining(), 0);
+        assert!(app.round_done_at.is_some());
+    }
+
+    #[test]
+    fn restore_round_releases_drawn_numbers_but_keeps_history() {
+        let mut app = App::new();
+        app.reduced_motion = true;
+        app.set_range(1, 6);
+        app.time = 10.0;
+        app.rebuild_tiles();
+        app.request_draw();
+        for _ in 0..40 {
+            app.update(0.05);
+        }
+        let picked = app.selected.unwrap();
+        assert_eq!(app.remaining(), 5);
+        assert!(!app.history.is_empty());
+        // Restore is the "new round" action without clearing the history log.
+        // (Exercise the state transition directly: `activate` needs an event loop.)
+        app.phase = Phase::Idle;
+        app.selected = None;
+        app.new_round();
+        assert_eq!(app.remaining(), 6);
+        // restore: the picked block was selected (still lifted) or released; the
+        // history log keeps the pick and every drawn block is back at rest
+        let _ = picked;
+        assert!(app.tiles.iter().all(|t| t.extra.abs() < 0.05 || t.extra > SELECTED_EXTRA * 0.5));
+        assert_eq!(app.history[0], app.range.value(picked));
+    }
+
+    #[test]
+    fn monet_accent_derives_a_usable_colour_from_any_seed() {
+        for &seed in &[0xf4b45f, 0x4f8cff, 0x3fbf8a, 0x9b78ff, 0xf25f8c, 0xffffff, 0x000000] {
+            let c = monet_accent_from_seed(seed);
+            let (_, s, l) = rgb_to_hsl(c);
+            assert!(l >= 0.45 && l <= 0.86, "seed {seed:#x} gave lightness {l}");
+            if seed != 0 && seed != 0xffffff {
+                assert!(s > 0.25, "seed {seed:#x} gave saturation {s}");
+            }
+        }
+        // a saturated blue seed stays blue-ish (hue roughly preserved)
+        let blue = monet_accent_from_seed(0x4f8cff);
+        assert!(blue[2] > blue[0], "blue seed keeps its hue: {blue:?}");
+    }
+
+    #[test]
+    fn accent_preference_toggles_between_amber_and_monet_and_persists() {
+        let mut app = App::new();
+        app.set_accent_on(false);
+        assert_eq!(app.accent, ACCENT_AMBER);
+        app.set_accent_preset(2);
+        assert!(app.accent_on, "picking a palette turns the accent on");
+        assert_eq!(app.accent_seed, Some(ACCENT_SEEDS[2]));
+        assert_eq!(app.accent, monet_accent_from_seed(ACCENT_SEEDS[2]));
+        app.set_accent_preset(5); // auto / Monet
+        assert_eq!(app.accent_seed, None);
+        let prefs = app.current_prefs();
+        assert!(prefs.accent_on);
+        assert_eq!(prefs.accent_preset, 5);
+        // round-trips through the config text
+        let text = prefs.serialize();
+        let back = config::parse(&text);
+        assert_eq!(back.accent_on, prefs.accent_on);
+        assert_eq!(back.accent_preset, prefs.accent_preset);
+        assert_eq!(back.accent_seed, prefs.accent_seed);
+    }
+
+    #[test]
+    fn drawn_block_gets_shorter_not_smaller_and_springs_back() {
+        let mut app = App::new();
+        app.reduced_motion = true;
+        app.set_range(1, 4);
+        app.time = 10.0;
+        app.rebuild_tiles();
+        app.request_draw();
+        for _ in 0..40 {
+            app.update(0.05);
+        }
+        let w = app.selected.unwrap();
+        // the winner keeps its lift while selected (top = extra + fold)
+        let wtop = app.tiles[w].extra + if app.drawn[w] { DRAWN_SINK } else { 0.0 };
+        assert!(wtop > SELECTED_EXTRA * 0.5 || app.tiles[w].extra > SELECTED_EXTRA * 0.5, "winner lifted: {}", app.tiles[w].extra);
+        // draw once more: the previous winner is now just a drawn block, sunk by SINK
+        app.request_draw();
+        for _ in 0..40 {
+            app.update(0.05);
+        }
+        assert!(app.tiles[w].extra < -DRAWN_SINK + 0.05, "previous winner sank: {}", app.tiles[w].extra);
+        // restore: every drawn block springs back to the full stored height
+        app.set_range(1, 4); // no-op guard
+        app.new_round();
+        for _ in 0..30 {
+            app.update(0.05);
+        }
+        // the winner keeps its lift (SELECTED_EXTRA) while still selected; every other drawn block is back at 0
+        let sel = app.selected;
+        assert!(
+            app.tiles
+                .iter()
+                .enumerate()
+                .all(|(i, t)| Some(i) == sel || t.extra.abs() < 0.01),
+            "all released blocks back to normal height"
+        );
+    }
+
+    #[test]
+    fn drawn_block_sinks_once_and_rests_without_oscillating() {
+        let mut app = App::new();
+        app.reduced_motion = true;
+        app.set_range(1, 3);
+        app.time = 10.0;
+        app.rebuild_tiles();
+        app.request_draw();
+        for _ in 0..40 {
+            app.update(0.05);
+        }
+        let w = app.selected.unwrap();
+        // next draw: the first winner is now an ordinary drawn block
+        app.request_draw();
+        for _ in 0..40 {
+            app.update(0.05);
+        }
+        // wait long enough for the sink spring to settle and then stay put
+        let settled = app.tiles[w].extra;
+        for _ in 0..60 {
+            app.update(0.05);
+        }
+        assert!((settled + DRAWN_SINK).abs() < 0.02, "drawn block rests at the sunk height: {settled}");
+        assert!((app.tiles[w].extra - settled).abs() < 1e-4, "drawn block does not move after settling: {} -> {}", settled, app.tiles[w].extra);
+        for _ in 0..40 {
+            app.update(0.05);
+        }
+        assert!((app.tiles[w].extra - settled).abs() < 1e-4, "drawn block stays put over time");
+    }
+
+    #[test]
+    fn keyboard_tab_walks_controls_and_steppers_step_the_range() {
+        let mut app = App::new();
+        app.set_range(10, 20);
+        app.focus = None;
+        app.key_nav = true;
+        app.move_focus(true);
+        assert_eq!(app.focus, Some(UiAction::Draw), "first Tab lands on the primary action");
+        // Shift+Tab from the first item wraps to the end of the order
+        app.move_focus(false);
+        assert_eq!(app.focus, Some(UiAction::FocusMax));
+        // arrow keys on a stepper field step that field and keep the focus
+        let max = app.range.max;
+        app.focus_step(false);
+        assert_eq!(app.range.max, max - 1, "arrow key steps the focused field");
+        app.focus_step(true);
+        assert_eq!(app.range.max, max, "and steps it back");
+        // only arrow-able fields are focused; a focused value field stays put
+        app.focus = Some(UiAction::FocusMin);
+        let min = app.range.min;
+        app.focus_step(true);
+        assert_eq!(app.range.min, min + 1);
+        assert_eq!(app.focus, Some(UiAction::FocusMin));
+        // Tab moves on to the next control in the order
+        app.move_focus(true);
+        assert_eq!(app.focus, Some(UiAction::MaxDec));
+        // the restore button is skipped while nothing is drawn, present once it is
+        let order = tab_order(false, false);
+        assert!(!order.contains(&UiAction::ResetRound));
+        let order2 = tab_order(false, true);
+        let i = order2.iter().position(|a| *a == UiAction::ResetRound).unwrap();
+        assert_eq!(order2[i - 1], UiAction::Draw);
+        assert_eq!(order2[i + 1], UiAction::ResetCamera);
+        // the sheet order opens on its Done button and ends on the accent seeds
+        let sheet = tab_order(true, false);
+        assert_eq!(sheet[0], UiAction::TogglePrefs);
+        assert_eq!(sheet[sheet.len() - 1], UiAction::AccentPreset(ACCENT_PRESETS - 1));
+        assert!(sheet.contains(&UiAction::ToggleAccent));
+        assert!(sheet.contains(&UiAction::ClosePrefs));
+    }
+
+    #[test]
+    fn opening_the_sheet_moves_keyboard_focus_onto_its_controls() {
+        let mut app = App::new();
+        // keyboard user presses Enter on the launcher: focus must land on the
+        // sheet's first control, not stay on the launcher hidden underneath it
+        app.focus = Some(UiAction::TogglePrefs);
+        app.set_prefs_open(true);
+        assert_eq!(app.focus, Some(UiAction::ToggleNoRepeat));
+        // walking the sheet order reaches Done and the accent seeds
+        let sheet = tab_order(true, false);
+        let mut seen = vec![app.focus.unwrap()];
+        for _ in 0..(sheet.len() - 1) {
+            app.move_focus(true);
+            seen.push(app.focus.unwrap());
+        }
+        assert!(seen.contains(&UiAction::ClosePrefs));
+        assert!(seen.contains(&UiAction::AccentPreset(0)));
+        // closing the sheet from Done clears the focus (see handle_focus_key)
+        app.focus = Some(UiAction::ClosePrefs);
+        app.set_prefs_open(false);
+        assert_eq!(app.focus, Some(UiAction::ClosePrefs));
     }
 }

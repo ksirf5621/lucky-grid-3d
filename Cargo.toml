@@ -1,6 +1,6 @@
 [package]
 name = "lucky-grid-3d"
-version = "0.3.0"
+version = "0.7.0"
 edition = "2021"
 description = "A 3D lucky-number draw board rendered with wgpu"
 

@@ -20,12 +20,30 @@ import kotlin.random.Random
 class LuckyState(
     initialRange: NumberRange = NumberRange(1, 36),
     initialHistory: List<Int> = emptyList(),
-    val reducedMotion: Boolean = false,
+    initialNoRepeat: Boolean = true,
+    val systemReducedMotion: Boolean = false,
+    initialReducedMotionPref: Boolean = false,
+    initialAccentOn: Boolean = true,
+    initialAccentPreset: Int = 5,
     seed: Long = System.nanoTime(),
 ) {
     private val rng = Random(seed)
 
     var range by mutableStateOf(initialRange)
+        private set
+    /** Never draw the same number twice in one round (user preference, persisted). */
+    var noRepeat by mutableStateOf(initialNoRepeat)
+        private set
+    /** User-facing reduced-motion switch (the system setting can also force it on). */
+    var reducedMotionPref by mutableStateOf(initialReducedMotionPref)
+        private set
+    /** Whether animations are calm: user switch OR system "Remove animations". */
+    val reducedMotion: Boolean get() = reducedMotionPref || systemReducedMotion
+    /** Material You / Monet accent master switch. */
+    var accentOn by mutableStateOf(initialAccentOn)
+        private set
+    /** Accent preset index (0..4 seeds, 5 = auto / Monet follows the wallpaper). */
+    var accentPreset by mutableStateOf(initialAccentPreset.coerceIn(0, ACCENT_PRESET_SEEDS.size - 1))
         private set
     var rolling by mutableStateOf(false)
         private set
@@ -86,6 +104,13 @@ class LuckyState(
     val roundComplete: Boolean get() = roundDoneAt >= 0f
     /** Bumped whenever drawn flags change, so the renderer can refresh cached batch colours. */
     var drawnVersion = 0
+        private set
+    /**
+     * Bumped whenever a tile's sink/rise animation starts, stops or changes
+     * direction, so the renderer knows when the batch vertices must follow the
+     * animated sink height (without scanning every tile every frame).
+     */
+    var drawnAnimVersion = 0
         private set
 
     // Halo over the highlighted block
@@ -171,6 +196,37 @@ class LuckyState(
         history = saved.filter { range.contains(it) }.distinct().take(8)
     }
 
+    /** Toggle no-repeat drawing. Turning it off releases every sunk block. */
+    fun applyNoRepeat(on: Boolean) {
+        if (noRepeat == on) return
+        noRepeat = on
+        if (!on) newRound()
+        frame++
+    }
+
+    /** Toggle the user's reduced-motion preference (the system setting ORs in). */
+    fun toggleReducedMotionPref(on: Boolean) {
+        if (reducedMotionPref == on) return
+        reducedMotionPref = on
+        frame++
+    }
+
+    /** Toggle the Material You / Monet accent. */
+    fun applyAccentOn(on: Boolean) {
+        if (accentOn == on) return
+        accentOn = on
+        frame++
+    }
+
+    /** Pick an accent preset; choosing one turns the accent on if it was off. */
+    fun applyAccentPreset(idx: Int) {
+        val c = idx.coerceIn(0, ACCENT_PRESET_SEEDS.size - 1)
+        if (accentPreset == c) return
+        accentPreset = c
+        if (!accentOn) accentOn = true
+        frame++
+    }
+
     /** Starts a fresh round: every number is available again and the sunk tiles spring back. */
     fun newRound() {
         if (!drawnFlags.any { it } && roundDoneAt < 0f) return
@@ -251,7 +307,13 @@ class LuckyState(
         if (count < 2) return
         // A round never draws a number twice. Once every number was drawn the
         // round restarts first, so there is always a free tile to land on.
-        if (remaining == 0) newRound()
+        // With repeats allowed every number is always fair game and nothing
+        // stays sunk from an earlier round.
+        if (noRepeat) {
+            if (remaining == 0) newRound()
+        } else if (drawnFlags.any { it } || roundDoneAt >= 0f) {
+            newRound()
+        }
         rolling = true
         selected = null
         rollStart = time
@@ -270,12 +332,12 @@ class LuckyState(
         // Rolling candidates only visit numbers still in the round's pool (and
         // never the previous highlight), so a roll can only land on a free tile.
         var free = 0
-        for (i in 0 until count) if (!drawnFlags[i] && i != rollCurrent) free++
+        for (i in 0 until count) if ((!noRepeat || !drawnFlags[i]) && i != rollCurrent) free++
         var next = -1
         if (free > 0) {
             var pick = rng.nextInt(free)
             for (i in 0 until count) {
-                if (drawnFlags[i] || i == rollCurrent) continue
+                if ((noRepeat && drawnFlags[i]) || i == rollCurrent) continue
                 if (pick == 0) {
                     next = i
                     break
@@ -339,14 +401,13 @@ class LuckyState(
                     history = (listOf(v) + history).take(8)
                     popVel = 4.6f
                     haloPulseUntil = time + 3.5f
-                    if (!drawnFlags[winner]) {
+                    if (noRepeat && !drawnFlags[winner]) {
                         drawnFlags[winner] = true
                         remaining = (remaining - 1).coerceAtLeast(0)
                         if (remaining == 0) roundDoneAt = time
                         drawnVersion++
                     }
-                    frame++
-                    // Large boards: at zoom 1 a block is only a few pixels
+                    frame++                    // Large boards: at zoom 1 a block is only a few pixels
                     // wide, so fly the camera to the winner and zoom in until
                     // its number reads.
                     val fit = viewFit.coerceAtLeast(0.05f)
@@ -439,7 +500,7 @@ class LuckyState(
         }
 
         // --- Round: a completed round restarts on its own after a short beat --
-        if (roundDoneAt >= 0f && time >= roundDoneAt + 1.6f) {
+        if (roundDoneAt >= 0f && time >= roundDoneAt + 1.6f && noRepeat) {
             roundDoneAt = -1f
             drawnFlags.fill(false)
             remaining = count
@@ -448,20 +509,23 @@ class LuckyState(
         }
         val selIdxNow = if (!rolling && selected != null) selected!! - range.min else -1
         val beatActive = roundDoneAt >= 0f
+        var anyDrawnMoving = false
         for (i in 0 until count) {
             val isSelected = i == selIdxNow
             val isRolling = rolling && i == rollCurrent
-            val target = if (drawnFlags[i] && !isSelected && !isRolling) 1f else 0f
+            val target = if (noRepeat && drawnFlags[i] && !isSelected && !isRolling) 1f else 0f
             if (abs(drawn[i] - target) > 0.0006f) {
                 // ease with a slight overshoot when a new round releases the block
                 val rate = if (target > drawn[i]) 9f else 12f
                 val next = drawn[i] + (target - drawn[i]) * (1f - exp(-d * rate))
                 drawn[i] = if (abs(next - target) < 0.0008f) target else next.coerceIn(0f, 1.02f)
                 active = true
+                anyDrawnMoving = true
             } else if (drawn[i] != target) {
                 drawn[i] = target
             }
         }
+        if (anyDrawnMoving) drawnAnimVersion++
         if (beatActive) active = true
 
         // --- Halo ----------------------------------------------------------

@@ -8,6 +8,7 @@ struct Globals {
     cam_pos: vec4<f32>,  // xyz = eye position, w = time (seconds)
     viewport: vec4<f32>, // w, h, 1/w, 1/h (physical pixels)
     key_dir: vec4<f32>,  // xyz = direction towards the key light
+    accent: vec4<f32>,   // sRGB accent colour for winner / rolling / background tint
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -47,15 +48,17 @@ fn fs_background(in: BgOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
     let aspect = g.viewport.x * g.viewport.w;
 
-    // neutral charcoal: the blocks provide the only chroma on the stage
-    let top = srgb_to_linear(vec3<f32>(0.050, 0.050, 0.056));
-    let bottom = srgb_to_linear(vec3<f32>(0.112, 0.110, 0.118));
+    // neutral charcoal tinted (a few percent) toward the accent colour
+    let tint = g.accent.rgb;
+    let top = srgb_to_linear(vec3<f32>(0.050, 0.050, 0.056)) + srgb_to_linear(tint) * 0.014;
+    let bottom = srgb_to_linear(vec3<f32>(0.112, 0.110, 0.118)) + srgb_to_linear(tint) * 0.040;
     var col = mix(bottom, top, smoothstep(0.0, 1.0, uv.y));
 
-    // soft neutral light pool behind the board
+    // soft light pool behind the board, gently coloured by the accent
     let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.47);
     let d = length(p);
-    col += srgb_to_linear(vec3<f32>(0.26, 0.25, 0.25)) * exp(-d * d * 3.4) * 0.40;
+    let pool = mix(vec3<f32>(0.26, 0.25, 0.25), srgb_to_linear(tint) * 0.85 + vec3<f32>(0.06), 0.38);
+    col += srgb_to_linear(pool) * exp(-d * d * 3.4) * 0.40;
 
     // vignette
     let vq = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
@@ -79,8 +82,8 @@ struct VertexIn {
 
 struct InstanceIn {
     @location(3) pos_h: vec4<f32>,   // x, base y, z, base height
-    @location(4) dims: vec4<f32>,    // width, depth, extra height, drawn (0..1)
-    @location(5) num: vec4<f32>,     // printed value, digit count, unused, unused
+    @location(4) dims: vec4<f32>,    // width, depth, extra height, unused (kept 0)
+    @location(5) num: vec4<f32>,     // printed value, digit count, drawn-dim (0..1), unused
     @location(6) color: vec4<f32>,   // sRGB tint, a = kind (0 tile, 1 board)
     @location(7) extra: vec4<f32>,   // flash, has_number, phase, gold glow
 };
@@ -99,17 +102,16 @@ struct SceneOut {
 
 @vertex
 fn vs_scene(v: VertexIn, inst: InstanceIn) -> SceneOut {
-    // Already-drawn blocks (dims.w = 1) sink lower than the resting blocks and
-    // shrink a little, so the free numbers stand proud of them. The base stays
-    // on the board; highlighting extrudes the block upward.
-    let sink = 0.25 * clamp(inst.dims.w, 0.0, 1.0);
-    let shrink = 1.0 - 0.30 * clamp(inst.dims.w, 0.0, 1.0);
-    let width_s = inst.dims.x * shrink;
-    let depth_s = inst.dims.y * shrink;
-    let height = max(inst.pos_h.w + inst.dims.z - sink, 0.002);
+    // Already-drawn blocks get shorter through dims.z (the animated height
+    // offset, already carrying the sink), never through a shrink: the
+    // footprint (dims.x / dims.y) is always the full block size. dims.w is kept
+    // at 0 by the host; the dimming factor travels in num.z.
+    let width_s = inst.dims.x;
+    let depth_s = inst.dims.y;
+    let height = max(inst.pos_h.w + inst.dims.z, 0.002);
     let base = vec3<f32>(inst.pos_h.x, inst.pos_h.y, inst.pos_h.z);
     let world = base + vec3<f32>(v.pos.x * width_s, v.pos.y * height, v.pos.z * depth_s);
-    let n = normalize(vec3<f32>(v.normal.x / width_s, v.normal.y / height, v.normal.z / depth_s));
+    let n = normalize(v.normal);
 
     var out: SceneOut;
     out.clip = g.view_proj * vec4<f32>(world, 1.0);
@@ -120,7 +122,8 @@ fn vs_scene(v: VertexIn, inst: InstanceIn) -> SceneOut {
     out.local_pos = v.pos;
     out.color = inst.color;
     out.extra = inst.extra;
-    out.drawn = inst.dims.w;
+    // dimming factor comes from num.z (dims.w stays 0: no shrinking)
+    out.drawn = inst.num.z;
     return out;
 }
 
@@ -143,8 +146,8 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
 
     // ---- albedo (linear)
     var albedo = srgb_to_linear(in.color.rgb);
-    // drawn blocks are shrunk in the vertex shader (drawn_w): their printed
-    // number's face is proportionally larger, so the glyph box grows to match
+    // drawn blocks keep their footprint and only lose height, so the printed
+    // number keeps its regular size
     var num_albedo = srgb_to_linear(vec3<f32>(0.94, 0.92, 0.88));
     // already drawn this round: darker, flatter, no speculars
     let drawn = clamp(in.drawn, 0.0, 1.0);
@@ -168,10 +171,11 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
         albedo *= mix(1.0, 0.42, drawn);
     }
 
-    // single-theme accent: the winner is the saturated accent body, the
-    // rolling candidate warms toward the ink color instead of flashing neon.
-    let accent_body = srgb_to_linear(vec3<f32>(1.0, 0.66, 0.20));
-    let roll_body = srgb_to_linear(vec3<f32>(0.98, 0.90, 0.72));
+    // accent: the winner is the saturated accent body (the accent comes from
+    // the UI palette), the rolling candidate is a lighter wash of the same hue.
+    let acc = g.accent.rgb;
+    let accent_body = srgb_to_linear(acc);
+    let roll_body = mix(srgb_to_linear(acc), vec3<f32>(0.98, 0.95, 0.88), 0.62);
     albedo = mix(albedo, accent_body, clamp(gold, 0.0, 1.0) * 0.88);
     albedo = mix(albedo, roll_body, clamp(flash, 0.0, 1.0) * 0.55);
     num_albedo = mix(num_albedo, vec3<f32>(0.99, 0.96, 0.88), clamp(gold, 0.0, 1.0) * 0.9);
@@ -206,17 +210,12 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
     if (has_num > 0.5) {
         let value = in.num.x;
         let digits = i32(clamp(in.num.y, 1.0, 5.0));
-        // face-space width of one digit cell: longer numbers use smaller
-        // digits. `local_uv` runs across the *shrunk* face of drawn blocks,
-        // so the glyph box is scaled by the inverse shrink to keep the printed
-        // number centred and readable on the smaller top.
+        // face-space width of one digit cell: longer numbers use smaller digits.
         var gw = 0.14;
         if (digits == 1) { gw = 0.36; }
         else if (digits == 2) { gw = 0.27; }
         else if (digits == 3) { gw = 0.20; }
         else if (digits == 4) { gw = 0.165; }
-        let grow = 1.0 / (1.0 - 0.30 * drawn);
-        gw *= grow;
         let gh = gw * (352.0 / 256.0);
         let total_w = gw * f32(digits);
         let fx = (in.local_uv.x - (0.5 - total_w * 0.5)) / gw;
@@ -252,8 +251,8 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
 
         // the printed number: warm when lit, cool-ink for a rolling candidate,
         // and visibly dimmer on blocks that were already drawn this round
-        num_albedo *= mix(1.0, 0.55, drawn * (1.0 - max(clamp(gold, 0.0, 1.0), clamp(flash, 0.0, 1.0))));
-        let glow_col = mix(vec3<f32>(1.0, 0.93, 0.78), vec3<f32>(1.0, 0.76, 0.36), clamp(gold, 0.0, 1.0));
+        num_albedo *= mix(1.0, 0.50, drawn * (1.0 - max(clamp(gold, 0.0, 1.0), clamp(flash, 0.0, 1.0))));
+        let glow_col = mix(vec3<f32>(1.0, 0.93, 0.78), mix(acc, vec3<f32>(1.0, 0.95, 0.8), 0.35), clamp(gold, 0.0, 1.0));
         let glow_amt = gold * (1.30 + 0.28 * pulse) + flash * 1.05;
         emissive += glow_col * glow_amt * a * top_mask;
     }
@@ -262,8 +261,8 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
     if (!is_board) {
         // the highlight itself: the accent body glows softly when settled, the
         // rolling candidate is a bright warm wash (no neon hue change)
-        let accent_em = srgb_to_linear(vec3<f32>(1.0, 0.60, 0.16));
-        let roll_em = srgb_to_linear(vec3<f32>(1.0, 0.88, 0.66));
+        let accent_em = srgb_to_linear(acc) * 0.92;
+        let roll_em = mix(srgb_to_linear(acc), vec3<f32>(1.0, 0.90, 0.70), 0.55);
         col += accent_em * gold * (0.52 + 0.20 * pulse) * (0.35 + 0.65 * topness);
         col += roll_em * flash * 0.80 * (0.35 + 0.65 * topness);
     }

@@ -17,6 +17,8 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
 
+        // All Android preferences live in one private SharedPreferences file.
+        // Uninstalling the app clears it (expected on Android).
         val prefs = getSharedPreferences("lucky", Context.MODE_PRIVATE)
         val savedRange = NumberRange.normalized(
             prefs.getInt("min", 1),
@@ -26,22 +28,36 @@ class MainActivity : ComponentActivity() {
             ?.split(',')
             ?.mapNotNull { it.trim().toIntOrNull() }
             .orEmpty()
-        // Follow the system "Remove animations" accessibility setting.
+        val savedNoRepeat = prefs.getBoolean("no_repeat", true)
+        // Follow the system "Remove animations" accessibility setting (a
+        // reduced-motion preference in the app can only add to it).
         val animatorScale = Settings.Global.getFloat(
             contentResolver,
             Settings.Global.ANIMATOR_DURATION_SCALE,
             1f,
         )
-        val reducedMotion = animatorScale == 0f
+        val systemReducedMotion = animatorScale == 0f
+        val reducedMotionPref = prefs.getBoolean("reduced_motion", false)
+        val accentOn = prefs.getBoolean("accent_on", true)
+        val accentPreset = prefs.getInt("accent_preset", 5)
 
         val state = LuckyState(
             initialRange = savedRange,
             initialHistory = savedHistory,
-            reducedMotion = reducedMotion,
+            initialNoRepeat = savedNoRepeat,
+            systemReducedMotion = systemReducedMotion,
+            initialReducedMotionPref = reducedMotionPref,
+            initialAccentOn = accentOn,
+            initialAccentPreset = accentPreset,
         )
 
         setContent {
-            LuckyTheme {
+            // Theme follows the accent switches (Monet / preset seed / amber)
+            LuckyTheme(
+                accentOn = state.accentOn,
+                accentPreset = state.accentPreset,
+                reducedMotion = state.reducedMotion,
+            ) {
                 LuckyScreen(
                     state = state,
                     onRangeChanged = { r ->
@@ -49,6 +65,15 @@ class MainActivity : ComponentActivity() {
                     },
                     onHistoryChanged = { h ->
                         prefs.edit().putString("history", h.joinToString(",")).apply()
+                    },
+                    onNoRepeatChanged = { on ->
+                        prefs.edit().putBoolean("no_repeat", on).apply()
+                    },
+                    onReducedMotionChanged = { on ->
+                        prefs.edit().putBoolean("reduced_motion", on).apply()
+                    },
+                    onAccentChanged = { on, preset ->
+                        prefs.edit().putBoolean("accent_on", on).putInt("accent_preset", preset).apply()
                     },
                 )
             }

@@ -354,7 +354,7 @@ class ModelTest {
 
     @Test
     fun reducedMotionUsesShortCalmRoll() {
-        val st = LuckyState(NumberRange(1, 36), reducedMotion = true, seed = 6L)
+        val st = LuckyState(NumberRange(1, 36), systemReducedMotion = true, seed = 6L)
         st.requestDraw()
         var steps = 0
         while (st.rolling && steps < 400) {
@@ -369,7 +369,7 @@ class ModelTest {
 
     @Test
     fun roundNeverDrawsTheSameNumberTwiceAndRestarts() {
-        val st = LuckyState(NumberRange(1, 6), reducedMotion = true, seed = 21L)
+        val st = LuckyState(NumberRange(1, 6), systemReducedMotion = true, seed = 21L)
         val seen = mutableSetOf<Int>()
         repeat(6) {
             st.requestDraw()
@@ -391,7 +391,7 @@ class ModelTest {
 
     @Test
     fun drawnTilesSinkAndDimWhileTheWinnerStaysFullSize() {
-        val st = LuckyState(NumberRange(1, 3), reducedMotion = true, seed = 4L)
+        val st = LuckyState(NumberRange(1, 3), systemReducedMotion = true, seed = 4L)
         st.requestDraw()
         var guard = 0
         while (st.rolling && guard++ < 400) st.step(1f / 60f)
@@ -410,8 +410,90 @@ class ModelTest {
     }
 
     @Test
+    fun noRepeatToggleAllowsRepeatsAndReleasesDrawnTiles() {
+        val st = LuckyState(NumberRange(1, 2), systemReducedMotion = true, seed = 3L)
+        st.applyNoRepeat(false)
+        assertFalse(st.noRepeat)
+        repeat(10) {
+            st.requestDraw()
+            var guard = 0
+            while (st.rolling && guard++ < 400) st.step(1f / 60f)
+            assertEquals(2, st.remaining)
+            repeat(40) { st.step(1f / 60f) }
+            assertTrue(st.drawn.all { it < 0.01f })
+            assertFalse(st.roundComplete)
+        }
+        // turning it back on restores the no-repeat round: the new winner is
+        // marked drawn (it stays tall while selected); drawing the remaining
+        // number sinks the first winner
+        st.applyNoRepeat(true)
+        st.requestDraw()
+        var guard = 0
+        while (st.rolling && guard++ < 400) st.step(1f / 60f)
+        assertEquals(1, st.remaining)
+        val first = st.selected!! - st.range.min
+        assertTrue("the winner is marked drawn", st.drawnFlags[first])
+        repeat(60) { st.step(1f / 60f) }
+        assertEquals("the current winner keeps its height while selected", 0f, st.drawn[first], 0.02f)
+        // the other draw lands on the remaining number and the first winner sinks
+        st.requestDraw()
+        guard = 0
+        while (st.rolling && guard++ < 400) st.step(1f / 60f)
+        repeat(60) { st.step(1f / 60f) }
+        assertEquals(1f, st.drawn[first], 0.05f)
+    }
+
+    @Test
+    fun restoreRoundReleasesNumbersButKeepsHistory() {
+        val st = LuckyState(NumberRange(1, 6), systemReducedMotion = true, seed = 8L)
+        repeat(2) {
+            st.requestDraw()
+            var guard = 0
+            while (st.rolling && guard++ < 400) st.step(1f / 60f)
+        }
+        assertEquals(4, st.remaining)
+        assertEquals(2, st.history.size)
+        st.newRound()
+        assertEquals(6, st.remaining)
+        assertTrue(st.drawnFlags.none { it })
+        assertEquals(2, st.history.size)
+        repeat(120) { st.step(1f / 60f) }
+        assertTrue(st.drawn.all { it < 0.02f })
+    }
+
+    @Test
+    fun twoFingerGestureTwistsContinuouslyAndPansAnchored() {
+        val cam = CameraState()
+        cam.setBoard(6, 6)
+        cam.yaw = 0f
+        cam.yawRest = 0f
+        cam.pitch = 0.7f
+        cam.pitchRest = 0.7f
+        cam.beginGesture(100f, 100f, 50f, 0f, 0.1f)
+        // fingers rotate by 30 degrees -> yaw turns 30 degrees
+        cam.gestureTo(100f, 100f, 50f, 0.5f)
+        assertEquals(0.5f, cam.yaw, 1e-4f)
+        // twisting past half a turn keeps accumulating (no wrap snap)
+        cam.gestureTo(100f, 100f, 50f, 2.5f)
+        assertEquals(2.5f, cam.yaw, 1e-4f)
+        cam.gestureTo(100f, 100f, 50f, 3.7f)
+        assertEquals(3.7f, cam.yaw, 1e-4f)
+        // pitch stays exactly where the gesture started
+        assertEquals(0.7f, cam.pitch, 1e-6f)
+        cam.endGesture()
+        // pinching apart zooms in (smaller distance), soft limited
+        cam.yaw = 0f
+        cam.yawRest = 0f
+        cam.beginGesture(100f, 100f, 50f, 0f, 0.1f)
+        cam.gestureTo(100f, 100f, 100f, 0f)
+        // 2x pinch on a 6x6 board asks for 0.5 but the board's zoom-in limit is 0.625
+        assertEquals(cam.zoomMin, cam.zoomGoal, 1e-4f)
+        cam.endGesture()
+    }
+
+    @Test
     fun requestingDrawAfterRoundEndsStartsANewRoundFirst() {
-        val st = LuckyState(NumberRange(1, 3), reducedMotion = true, seed = 9L)
+        val st = LuckyState(NumberRange(1, 3), systemReducedMotion = true, seed = 9L)
         repeat(3) {
             st.requestDraw()
             var guard = 0
@@ -421,5 +503,34 @@ class ModelTest {
         st.requestDraw()
         assertTrue(st.rolling)
         assertEquals(3, st.remaining)
+    }
+
+    @Test
+    fun accentPresetsTurnTheAccentOnAndReducedMotionPrefIsSeparateFromSystem() {
+        val st = LuckyState(NumberRange(1, 6), systemReducedMotion = false, seed = 5L)
+        assertTrue(st.accentOn)
+        st.applyAccentOn(false)
+        assertFalse(st.accentOn)
+        st.applyAccentPreset(2)
+        assertTrue("picking a preset enables the accent", st.accentOn)
+        assertEquals(2, st.accentPreset)
+        // user switch OR system setting
+        assertFalse(st.reducedMotion)
+        st.toggleReducedMotionPref(true)
+        assertTrue(st.reducedMotion)
+        st.toggleReducedMotionPref(false)
+        assertFalse(st.reducedMotion)
+    }
+
+    @Test
+    fun monetAccentFromSeedIsUsableAndKeepsHue() {
+        for (seed in ACCENT_PRESET_SEEDS) {
+            if (seed < 0) continue
+            val c = monetAccentFromSeed(seed)
+            val hsl = rgbToHsl(floatArrayOf(c.red, c.green, c.blue))
+            assertTrue("lightness usable for seed $seed: ${hsl[2]}", hsl[2] in 0.45f..0.86f)
+        }
+        val blue = monetAccentFromSeed(0x4f8cffL)
+        assertTrue("blue seed stays blue", blue.blue > blue.red)
     }
 }

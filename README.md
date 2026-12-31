@@ -5,6 +5,45 @@
 棋盘布局、底板尺寸与相机距离都会随号码数量自动调整。
 每次抽取随机选出一个号码——被抽中的方块会**原地向上生长变高并亮起金色**，抽取过程中只需高亮某个方块（青色）即可。
 
+**0.7.0 新增**：
+- **设计系统**：新增 `DESIGN.md`（色调表面 / 单一强调色 / 圆角与间距阶梯 / 字体阶梯 / 五种材质 / 组件规范 / 动效与无障碍），桌面端（`src/design.rs`、`src/icons/`、Noto Sans 内置字体）与 Android 端（`Theme.kt` 的 `DesignTokens`）共用同一套令牌；参照 Dux Modular Shell 与 Material 3 Expressive 的视觉语言，为抽号盘独立定义。
+- **修复 3D 方块数字镜像/倒置**：顶面纹理坐标与相机方向相反导致数字颠倒，现按相机方向采样，并有回归测试。
+- **修复桌面端关闭窗口时的段错误**：退出前先释放 wgpu 表面。
+
+**0.6.0 新增**：
+- **已抽号码只降高、不缩小**：开启不重复后，抽过的号码保持完整占地（不再缩小），只把高度降低（约 0.32）并变暗；桌面与 Android 一致，数字保持原尺寸。放回（还原本轮）时平滑弹回原高度。
+- **棋盘加高**：方块高度 0.42 → 0.46，底板厚 0.34 → 0.46，边框 0.42 → 0.46，棋盘整体更厚实，比例保持协调。
+- **偏好聚合面板（FLClash / Prism 风格）**：
+  - 桌面端：底部新增「偏好设置」胶囊按钮与状态标签，点击打开右侧滑入面板；面板内为三枚大号胶囊开关（不重复抽取 / 减弱动效 / 强调色 · Material You）和一个分组卡片 + 强调色种子色片。开关滑块带缓动与按压回弹，背景变暗且下方界面不透传点击。
+  - Android 端：标题栏新增设置按钮，打开 FLClash / Prism 风格的 `ModalBottomSheet` 底部面板；三枚大号 `Switch` 行 + 一排强调色圆形色片（自动/Monet 为渐变色片）。「不重复抽取」从抽取范围卡片移入面板，范围卡片仍显示本轮状态。
+- **强调色 · Material You（Monet 种子取色）**：
+  - 由一个种子色经 HSL 推导强调色（保留色相并微移、饱和度收敛到 0.42–0.72、亮度提到 0.62–0.85），同时驱动 UI 强调色、桌面着色器的赢家/滚动/背景氛围、光晕与尘埃，以及 Android Material 主题色板。
+  - 预设：琥珀、湛蓝、翠绿、紫罗兰、玫瑰、自动 / Monet。桌面端「自动」优先读取 Linux GNOME `accent-color` 偏好，否则按分钟轮换；Android 端「自动」在 12+ 跟随壁纸动态取色，旧版本按预设种子回退。
+  - 关闭强调色回到经典暖琥珀。
+  - 配置新增键：`accent_on`（布尔）、`accent_seed`（`0xRRGGBB` 或 `auto`）、`accent_preset`（0–5）；Android 端保存为 `accent_on` / `accent_preset`。选任一种子会自动开启强调色。
+- **减弱动效**：偏好面板内的独立大号开关；桌面端 `reduced_motion` 配置与 `LUCKY_REDUCED_MOTION` 环境变量仍有效；Android 端系统「移除动画」仍会强制减弱。
+
+**0.5.0 新增**：
+- **配置文件**：桌面端（Windows / Linux）把全部偏好写入系统标准用户配置目录
+  - Linux：`$XDG_CONFIG_HOME/lucky-grid-3d/config.toml`（默认 `~/.config/lucky-grid-3d/config.toml`）
+  - Windows：`%APPDATA%\lucky-grid-3d\config.toml`
+  - 可用环境变量 `LUCKY_GRID_CONFIG` 指定其他路径；启动时读取，偏好变化时自动写回（原子写入）。
+  - 内容：`min` / `max`（抽取范围）、`no_repeat`（是否不重复抽取）、`reduced_motion`（减弱动效，仍可被 `LUCKY_REDUCED_MOTION` 环境变量强制开启）、`history`（最近抽中记录）。格式为简单的 `key = value` 文本，可手工编辑。
+  - Android 端偏好存于应用私有 `SharedPreferences`（`lucky`），卸载后清除是 Android 的自然行为；新增 `no_repeat` 项。
+- **不重复抽取开关**：三端都新增开关，可随时自由决定是否启用不重复抽取。关闭时所有号码都可重复抽中、已下沉方块立即弹回，剩余计数隐藏。
+- **还原本轮按钮**：Android 主操作行新增「还原本轮」（桌面端原有的「新一轮」改为「还原本轮」）——无需抽完即可把所有已抽号码复位，方块弹回，最近抽中记录保留。
+- **Android 渲染修复与提速**：
+  - 近裁剪面裁剪：所有多边形与方块顶面在裁切空间做 Sutherland–Hodgman 近平面裁剪，相机贴近棋盘边角或被方块遮挡时不再出现巨大的拉伸/错位多边形；
+  - 批量网格只提交视锥内（按屏幕四角射线求与棋盘的可见区间）且在屏幕范围内的方块，不再每帧绘制全部 3 万块；
+  - 顶面数字与动态方块只在可见区间内遍历；静止数字在不可读时直接跳过；背景渐变与光晕资源缓存，不再每帧分配；
+  - 下沉动画版本号驱动批量顶点重建，不再每帧全表扫描 `drawn` 数组。
+- **相机平滑**：
+  - 三端去掉静止时的自动摆动（sway），视角真正停稳；拖拽时先按住当前视角再开始，松开/双指切换不再跳变；
+  - 双指扭转改为逐事件累计角度（±π 处连续），扭过半圈也不会突然反向；Android 双指新增与桌面一致的「捏合 + 平移 + 扭转」锚定手势；
+  - 俯仰接近正上方时上方向向量平滑过渡到「远离相机」方向并限制最大俯仰，任何角度都不会翻滚/翻转；平移/缩放加入软化边界与平滑过渡，棋盘边角不再sudden偏转；
+  - 大棋盘抽中后飞向赢家时始终围绕赢家自身缩放，靠近边角的赢家不会被「拉」向棋盘中心。
+- **桌面端空闲时不再持续渲染**：事件等待模式 + 仅在动画进行时请求下一帧，静止时 CPU / GPU 占用大幅下降。
+
 **0.4.0 新增**：
 - **Android 发布签名完全可自定义**（密钥文件、库口令、别名、密钥口令；环境变量 / Gradle `-P` 属性 / 属性文件 / base64，CI 支持 Secrets 或同名 Variables），默认仍使用原发布密钥，可直接覆盖升级。
 - CI 与文档完善；新增 `CHANGELOG.md`。
@@ -167,6 +206,9 @@ src/main.rs          应用状态、范围/网格布局、抽取逻辑、相机�
 src/gfx.rs           wgpu 初始化、管线、缓冲与渲染流程（数字字集纹理 + mip 链、实例缓冲按需上传）
 src/mesh.rs          程序化网格：直角方块（slab）
 src/text.rs          字体加载、字形图集、数字字集（10 个数字）、UI 图元构建
+src/design.rs        设计令牌（间距、圆角、字号、控件高度、材质、动效）与 DESIGN.md 锁定值校验
+src/icons.rs         图标集（24 网格 Material Rounded 几何，栅格化进 UI 字形图集）
+DESIGN.md            设计系统文档（视觉语言、令牌、组件、动效、无障碍）
 src/shaders/scene.wgsl  背景、方块着色、1–5 位数字拼合与浮雕 / LOD 淡出、增高挤出、辉光与信标
 src/shaders/ui.wgsl     2D 界面（字形、圆角矩形、描边、阴影）
 android/             Android 版（Kotlin + Jetpack Compose，Material 3 Expressive）
@@ -175,7 +217,8 @@ android/             Android 版（Kotlin + Jetpack Compose，Material 3 Express
     LuckyState.kt     抽取状态机、方块动画通道、光晕、相机适配（Compose 快照状态）
     BoardCanvas.kt    混合 3D 棋盘渲染（小棋盘逐块深度排序；大棋盘批量 drawVertices + 数字字集位图缓存）
     Theme.kt          Material 3 Expressive 主题 + Material You 动态取色 + 棋盘配色
-    LuckyScreen.kt    Compose 界面（按钮行、切换按钮、步进器、编辑对话框、单指 / 双指手势）
+    LuckyScreen.kt    Compose 界面（胶囊按钮行、分组开关卡片、胶囊步进器、编辑对话框、单指 / 双指手势）
+    UiIcons.kt        与桌面端一致的图标集（Material Rounded 路径）
     MainActivity.kt   边到边显示、状态持久化、减弱动态检测
   app/src/test/java/com/ksirf/luckygrid/ModelTest.kt   19 个 JVM 单元测试
 ```

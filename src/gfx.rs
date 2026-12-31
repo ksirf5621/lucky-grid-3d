@@ -21,6 +21,7 @@ pub struct Globals {
     pub cam_pos: [f32; 4],
     pub viewport: [f32; 4],
     pub key_dir: [f32; 4],
+    pub accent: [f32; 4],
 }
 
 /// One tile or the board. Keep in sync with `InstanceIn` in scene.wgsl.
