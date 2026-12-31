@@ -2,18 +2,17 @@
 
 每次有用户可感知的变化都记在这里；涉及签名变更时会单独说明。
 
-## 未发布（fe67b15）
+## 0.4.0
 
-**Android 发布签名参数可自定义（含密钥）**
-- 密钥文件、库口令、密钥别名、密钥口令均可覆盖，优先级：环境变量 → Gradle `-P` 属性 → 属性文件 → 默认密钥 → 调试密钥。
-  - 环境变量：`ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；另有 `ANDROID_KEYSTORE_PROPERTIES`（指定属性文件路径）与 `ANDROID_KEYSTORE_BASE64`（密钥文件 base64，CI 用）。
-  - Gradle 属性：`-PandroidKeystorePath=... -PandroidKeyStorePassword=... -PandroidKeyAlias=... -PandroidKeyPassword=...`；另有 `androidV1Signing`～`androidV4Signing` 开关签名方案。
-  - 属性文件：默认 `~/.android/lucky-grid-3d-release.properties`，键名 `storeFile` / `storePassword` / `keyAlias` / `keyPassword`（或 `android*` 形式）。
-- CI 改为 Secrets 优先、同名 Variables 兜底。
-- **签名变更说明**：
-  - 不提供任何覆盖时，签名与 0.3.0 完全相同（默认发布密钥 `CN=Lucky Grid 3D, OU=Android, O=ksirf, C=CN`），可直接覆盖升级。
-  - 一旦改用自定义密钥（或其他自定义口令/别名），APK 签名即与原版不同；Android 不允许不同签名的包覆盖安装，用户需先卸载旧版。换用新密钥后，后续版本必须一直用同一把密钥，否则又要卸载。
-  - 同一密钥下只改 v1～v4 开关不会改变证书指纹，但可能影响旧系统或较新系统的安装校验。
+- Android 版本号 0.4.0（versionCode 4）；桌面端同步为 0.3.0。
+- Android 发布签名参数可自定义（含密钥）
+  - 密钥文件、库口令、密钥别名、密钥口令均可覆盖，优先级：环境变量 → Gradle `-P` 属性 → 属性文件 → 默认密钥 → 调试密钥。
+    - 环境变量：`ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；另有 `ANDROID_KEYSTORE_PROPERTIES`（指定属性文件路径）与 `ANDROID_KEYSTORE_BASE64`（密钥文件 base64，CI 用）。
+    - Gradle 属性：`-PandroidKeystorePath=... -PandroidKeyStorePassword=... -PandroidKeyAlias=... -PandroidKeyPassword=...`；另有 `androidV1Signing`～`androidV4Signing` 开关签名方案。
+    - 属性文件：默认 `~/.android/lucky-grid-3d-release.properties`，键名 `storeFile` / `storePassword` / `keyAlias` / `keyPassword`（或 `android*` 形式）。
+  - CI 改为 Secrets 优先、同名 Variables 兜底。
+  - **签名说明**：未提供任何覆盖时签名与 0.3.0 相同（默认发布密钥 `CN=Lucky Grid 3D, OU=Android, O=ksirf, C=CN`，SHA-256 `4B:97:3E:...:3B:08:75`），可直接覆盖升级；改用其他密钥签出的 APK 签名不同，设备需先卸载旧版。
+- Waydroid 闪退复查：0.1.0 的闪退源于 Material3 `ButtonGroup` 测量策略抛 `IllegalArgumentException`，0.2.0 起已改为普通 `Row` 布局；0.4.0 未改动该处。
 
 ## 0.3.0（b9bb901）
 
