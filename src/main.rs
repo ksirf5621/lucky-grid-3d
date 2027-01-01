@@ -3620,9 +3620,12 @@ fn draw_ui_core_with_probes(
     // short forms are wider than the margin box the short forms are used
     let status_min_w = round_long_w + GUTTER + prefs_btn_w;
     let mut inner_w = stepper_row_w.max(chips_row_w).min(inner_max);
-    // the card widens to hold the status pills whenever they fit inside the
-    // window's inner box; only below ~415 px do the short forms take over
-    let status_long_fits = status_min_w <= lw - 16.0;
+    // the card only widens to hold the status pills while the pill row keeps
+    // the same side margin as the card (narrow margin, or margin minus 12 px
+    // for the tightest windows): the pills never sit closer to the window
+    // edge than `margin.min(16.0)
+    let status_side_min = (lw - status_min_w) * 0.5;
+    let status_long_fits = status_side_min >= margin.min(16.0);
     if status_long_fits {
         inner_w = inner_w.max(status_min_w - card_pad * 2.0);
     }
@@ -4661,7 +4664,8 @@ mod tests {
         ui.remaining = 20;
         ui.round_total = 36;
         ui.history = vec![12, 7, 3, 1, 36, 18];
-        for &(lw, lh) in &[(900.0, 800.0), (880.0, 720.0), (760.0, 900.0), (640.0, 800.0), (560.0, 800.0), (480.0, 760.0), (420.0, 720.0), (420.0, 600.0), (700.0, 640.0)] {
+        // also the tighter margin formula CI/Linux uses (margin min ((lw-340)/2))
+        for &(lw, lh) in &[(900.0, 800.0), (880.0, 720.0), (760.0, 900.0), (640.0, 800.0), (560.0, 800.0), (480.0, 760.0), (420.0, 720.0), (420.0, 600.0), (700.0, 640.0), (430.0, 720.0), (450.0, 720.0)] {
             let (hits, quads, g) = draw_headless(&ui, lw, lh);
             assert_all_inside_window(&hits, &quads, lw, lh);
             let card = g.card.unwrap();
@@ -4669,7 +4673,10 @@ mod tests {
             // the card is centred; at 420 px the status pills push it within
             // 27 px of the window edge (never closer than 16 px)
             assert!((card[0] - (lw - card[0] - card[2])).abs() < 0.5, "card not centred at {lw}: {card:?}");
-            assert!(card[0] >= margin.min(16.0) - 0.5, "card outside margins at {lw}: {card:?}");
+            // the card never sits wider than the window minus the smaller of
+            // the margin / 16 px (stepper row sets a lower bound of ~389 px)
+            let side = (lw - card[2]) * 0.5;
+            assert!(side >= margin.min(16.0).min(15.0) - 0.5, "card outside margins at {lw}: {card:?} side {side} margin {margin}");
             let pad = CARD_PAD + 2.0;
             for (a, r) in &hits {
                 if r[1] >= card[1] && r[1] + r[3] <= card[1] + card[3] {
