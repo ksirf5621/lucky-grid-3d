@@ -2,6 +2,18 @@
 
 每次有用户可感知的变化都记在这里；涉及签名变更时会单独说明。
 
+## 0.7.2
+
+- 版本号：桌面端 0.7.2；Android 0.7.2（versionCode 11）。签名参数未变，可覆盖安装。
+- 去掉全部界面投影（桌面端 + Android 端），深度改由色调表面与遮罩表达（DESIGN.md §1 原则 2、§6、§9）：
+  - 桌面端移除 `ui.wgsl` 的柔和阴影模式（第 3 模式）及 `TextSystem::soft_shadow` / `DrawUi::shadow` / `text_shadowed`；结果卡片（激活时）、偏好设置面板、主按钮悬停 / 按压的强调色辉光与接触阴影、步进器按压阴影全部不再绘制。
+  - 结果卡片的大号号码去掉 3 px 偏移的深色副本；标题改为普通带字距文本（不再叠 2 px 偏移的黑色副本）。
+  - 修复：原阴影着色器在预扩展四边形边界处 alpha 仍约为 0.83（`smoothstep(-0.35·blur, blur, d)` 在 d = 0 处未归零），阴影 / 辉光因此呈现为硬边矩形色块（结果卡片周围的深色方框、主按钮悬停时的棕色方框光晕）；圆角半径增量（0.35·blur）也与模糊半径不匹配。
+  - 桌面端新增回归测试 `desktop_ui_draws_no_shadow_quads`：在结果激活、偏好面板打开、主按钮悬停 / 按压四种状态下断言不产生任何阴影图元（模式 3）；`cargo test` 40 项通过。
+  - Android 端：结果卡片去掉 `shadowElevation = 24.dp` 与 `ambientShadowColor` / `spotShadowColor`，改用 `clip(ShapeLg)`；编辑范围对话框的 `Surface` 去掉 `shadowElevation = 30.dp`。与桌面端一致：仅用色调容器（`surfaceContainerHigh` 等）+ 遮罩表达层级。
+  - 设计文档同步：`DESIGN.md` §6 由「两级阴影」改为「仅色调，无投影」，移除 `[24.0, 10.0, 0.45]` / `[30.0, 12.0, 0.55]` 锁定值及 `src/design.rs` 中对应常量与校验；§1 原则 2、§9 组件描述同步更新；`README` 的界面描述去掉阴影。
+  - 同时修正 0.7.1 条目中 Android 单元测试数量的笔误（实际 27 项）。
+
 ## 0.7.1
 
 - 版本号：桌面端 0.7.1；Android 0.7.1（versionCode 10）。签名参数未变，可覆盖安装。
@@ -22,7 +34,7 @@
   - 输入对话框「最大」字段的 IME 动作为「完成」并可直接确认；空值时显示占位符「0」；两个字段都有朗读标签。
   - 首次使用的手势提示移到舞台左上角、放入不透明色调胶囊，首次抽取后自动收起（不挡「点击下方按钮开始」与按钮）。
   - `colors.xml` 的 `window_bg` 由 `#0E1116` 改为 `#0F0E0F`，与 `Surface.lowest` 令牌一致，冷启动不再闪色。
-- 测试：桌面端 `cargo test` 39 项通过；Android `testDebugUnitTest` 49 项通过；Android `assembleRelease` 生成 0.7.1 APK。
+- 测试：桌面端 `cargo test` 39 项通过；Android `testDebugUnitTest` 27 项通过；Android `assembleRelease` 生成 0.7.1 APK。
 
 ## 0.7.0
 

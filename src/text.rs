@@ -9,7 +9,7 @@
 //!   texture; the 3D tile shader composes any 1-5 digit number on the fly, so
 //!   the draw range never needs a re-bake.
 //! * `TextSystem` rasterises arbitrary UI strings (Chinese + Latin) into a
-//!   dynamic glyph atlas and emits textured / rounded-rect / outline / shadow
+//!   dynamic glyph atlas and emits textured / rounded-rect / outline quads
 //!   quads that the UI pipeline draws in screen space. The design-system icon
 //!   set is pasted into the same atlas as small coverage bitmaps.
 
@@ -83,7 +83,7 @@ pub enum Align {
 }
 
 /// One screen-space quad. `params.x` selects the fragment mode:
-/// 0 = glyph/texture quad, 1 = rounded rect, 2 = rounded outline, 3 = soft shadow.
+/// 0 = glyph/texture quad, 1 = rounded rect, 2 = rounded outline.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
 pub struct UiQuad {
@@ -729,35 +729,6 @@ impl TextSystem {
         });
     }
 
-    /// Text with a soft dark drop shadow underneath (keeps labels legible over
-    /// the 3D scene).
-    #[allow(clippy::too_many_arguments)]
-    pub fn text_shadowed(
-        &mut self,
-        text: &str,
-        x: f32,
-        top: f32,
-        px: f32,
-        style: FontStyle,
-        color: [f32; 4],
-        align: Align,
-        shadow_offset: f32,
-        tracking_em: f32,
-    ) -> f32 {
-        let alpha = color[3];
-        self.text_tracked(
-            text,
-            x,
-            top + shadow_offset,
-            px,
-            style,
-            [0.0, 0.0, 0.0, 0.55 * alpha],
-            align,
-            tracking_em,
-        );
-        self.text_tracked(text, x, top, px, style, color, align, tracking_em)
-    }
-
     /// Filled rounded rectangle.
     pub fn rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: [f32; 4]) {
         self.quads.push(UiQuad {
@@ -786,17 +757,6 @@ impl TextSystem {
             uv: [0.0; 4],
             color,
             params: [2.0, radius, thickness, 0.0],
-        });
-    }
-
-    /// Soft drop shadow for a rounded rect; `blur` is the spread in pixels.
-    #[allow(clippy::too_many_arguments)]
-    pub fn soft_shadow(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, color: [f32; 4]) {
-        self.quads.push(UiQuad {
-            rect: [x, y, w, h],
-            uv: [0.0; 4],
-            color,
-            params: [3.0, radius, blur, 0.0],
         });
     }
 }

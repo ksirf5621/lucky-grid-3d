@@ -21,9 +21,11 @@ scale tables live in `src/design.rs`.
 
 1. **The board is the hero.** The 3D stage keeps the largest area; the chrome
    is a compact desk that never competes with it.
-2. **Tonal surfaces first, shadows second.** Depth comes from the surface
-   ladder (lowest → container → high → highest). A soft shadow appears only on
-   floating layers and on the primary action while it is lifted.
+2. **Tonal surfaces, no drop shadows.** Depth comes from the surface ladder
+   (lowest → container → high → highest). Material 3 expresses elevation with
+   surface colour, not shadows; nothing in the UI casts a drop shadow. A
+   floating layer separates with its tonal surface plus a scrim, and the
+   primary action lifts with a fill lift and a press inset.
 3. **One accent.** A single dynamic accent marks the primary action and the
    current result. Everything else is neutral ink on a tonal surface.
 4. **Capsules for actions, large radii for grouping.** Buttons, chips, badges
@@ -125,16 +127,19 @@ goes below `labelSmall` (11 sp).
 | `radius.xl` | `34.0` | Desktop preferences sheet; Android: dialogs, sheet corner fallback |
 | `radius.full` | pill | Buttons, chips, badges, switches, track |
 
-## 6. Elevation — restrained, two levels
+## 6. Elevation — tonal only, no drop shadows
 
-| Level | Token | Blur, offset Y, alpha (locked) | Use |
+Depth is carried by the surface ladder and the scrim; the desktop renderer
+draws no shadow quads, and Android sets no `shadowElevation`.
+
+| Level | Token | Depth cue | Use |
 |---|---|---|---|
-| 0 | `elevation.flat` | — | Everything resting on the desk |
-| 1 | `elevation.card` | `[24.0, 10.0, 0.45]` | Result card while a result is active |
-| 2 | `elevation.float` | `[30.0, 12.0, 0.55]` | Preferences sheet, dialogs |
+| 0 | `elevation.flat` | surface on the desk | Everything resting on the desk |
+| 1 | `elevation.card` | `surface.high` + 6 % accent tint | Result card while a result is active |
+| 2 | `elevation.float` | `surface.high` over a `scrim` 0.36 | Preferences sheet, dialogs |
 
-The primary button gets a soft accent glow (blur 16, offset 6, alpha 0.35) and
-a 30 % black contact shadow only while hovered or pressed.
+The primary button lifts with the fill lift and press inset only — no accent
+glow and no contact shadow. Text is drawn without drop shadows.
 
 Camera: orbit drag sensitivity is **`[0.0065, 0.005]`** yaw / pitch per
 logical pixel (1:1 follow). Keyboard focus ring: **`2 px`**, drawn 3 px outside
@@ -179,7 +184,7 @@ tint appears only through state layers (pressed, focus, selected).
 ## 9. Components
 
 - **Primary action** — capsule, `accent` material, leading icon, trailing
-  keycap badge ("空格"), accent glow on hover/press. Desktop: 48 px;
+  keycap badge ("空格"), fill lift on hover/press. Desktop: 48 px;
   Android: 56 dp `Button` with expressive shape morph and `LoadingIndicator`
   while rolling.
 - **Secondary action** — capsule, `surface` material, leading icon, 40 px /
@@ -204,9 +209,8 @@ tint appears only through state layers (pressed, focus, selected).
 - **Badge** — capsule, `surface.high` tinted toward the accent by 28 % when the
   sheet is open, micro type.
 - **Result card** — `raised`, radius 28: status dot + label + big result
-  number + caption. Gains a 6 % accent tint and elevation level 1 while a
-  result is active.
-- **Preferences sheet** — radius 34, `raised`, elevation level 2, scrim 0.36;
+  number + caption. Gains a 6 % accent tint while a result is active.
+- **Preferences sheet** — radius 34, `raised` over the 0.36 scrim;
   title + capsule "完成" button; grouped switches card; accent seeds; config
   key hint. Slides in from the right with the standard ease.
 - **History strip** — Check icon + label + newest-first capsule chips; newest

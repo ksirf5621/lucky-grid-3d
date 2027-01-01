@@ -432,8 +432,8 @@ private fun ResultCard(state: LuckyState, modifier: Modifier = Modifier) {
     }
     val active = state.rolling || state.selected != null
     val accent = colors.primary
-    // raised material; gains a 6 % accent tint and elevation level 1 (24 dp
-    // shadow, 0.45 alpha) while a result is active (DESIGN.md §6, §9)
+    // raised material; gains a 6 % accent tint while a result is active.
+    // Elevation is tonal only — no shadowElevation (DESIGN.md §6, §9)
     val fill = if (active) androidx.compose.ui.graphics.lerp(colors.surfaceContainerHigh, accent, 0.06f)
     else colors.surfaceContainerHigh
     val numberColor = when {
@@ -457,13 +457,7 @@ private fun ResultCard(state: LuckyState, modifier: Modifier = Modifier) {
         modifier = modifier
             .width(150.dp)
             .semantics(mergeDescendants = true) { contentDescription = status }
-            .graphicsLayer {
-                shape = ShapeLg
-                clip = true
-                shadowElevation = if (active) 24.dp.toPx() else 0f
-                ambientShadowColor = Color.Black.copy(alpha = 0.35f)
-                spotShadowColor = Color.Black.copy(alpha = 0.45f)
-            }
+            .clip(ShapeLg)
             .background(fill)
             .padding(horizontal = DesignTokens.Space.lg, vertical = DesignTokens.Space.md),
         horizontalAlignment = Alignment.End,
@@ -876,7 +870,6 @@ private fun EditRangeDialog(
             shape = ShapeLg,
             color = colors.surfaceContainerHigh,
             contentColor = DesignTokens.Ink.primary,
-            shadowElevation = 30.dp,
             modifier = Modifier.padding(horizontal = DesignTokens.Space.xl).fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(DesignTokens.Space.xl)) {

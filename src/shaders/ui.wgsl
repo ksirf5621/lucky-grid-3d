@@ -1,6 +1,7 @@
-// Screen-space UI: glyph quads from the dynamic text atlas, rounded panels,
-// outlines and soft shadows. Colours are authored in sRGB and converted to
-// linear here because the swapchain is an sRGB target.
+// Screen-space UI: glyph quads from the dynamic text atlas, rounded panels and
+// outlines. Elevation is tonal only (no drop shadows — DESIGN.md §6).
+// Colours are authored in sRGB and converted to linear here because the
+// swapchain is an sRGB target.
 
 struct UiGlobals {
     viewport: vec4<f32>, // w, h, 1/w, 1/h (physical pixels)
@@ -14,7 +15,7 @@ struct UiInstance {
     @location(0) rect: vec4<f32>,   // x, y, w, h (physical pixels, top-left origin)
     @location(1) uv: vec4<f32>,     // u0, v0, u1, v1
     @location(2) color: vec4<f32>,  // sRGB rgb, straight alpha
-    @location(3) params: vec4<f32>, // mode, corner radius, thickness / blur
+    @location(3) params: vec4<f32>, // mode, corner radius, thickness
 };
 
 struct UiOut {
@@ -78,15 +79,10 @@ fn fs_ui(in: UiOut) -> @location(0) vec4<f32> {
         // filled rounded rect
         let alpha = 1.0 - smoothstep(-0.6, 0.6, d);
         return vec4<f32>(lin, in.color.a * alpha);
-    } else if (mode < 2.5) {
+    } else {
         // rounded outline (inside the rect bounds)
         let w = max(in.params.z, 0.5);
         let alpha = 1.0 - smoothstep(-0.6, 0.6, abs(d + w * 0.5) - w * 0.5);
-        return vec4<f32>(lin, in.color.a * alpha);
-    } else {
-        // soft drop shadow; the quad is expected to be pre-expanded by `blur`
-        let blur = max(in.params.z, 1.0);
-        let alpha = 1.0 - smoothstep(-blur * 0.35, blur, d);
         return vec4<f32>(lin, in.color.a * alpha);
     }
 }

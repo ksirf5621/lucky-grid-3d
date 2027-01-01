@@ -2784,10 +2784,6 @@ impl<'a> DrawUi<'a> {
         let s = self.s;
         self.text.icon(icon, cx * s, cy * s, size * s, c);
     }
-    fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: [f32; 4]) {
-        let s = self.s;
-        self.text.soft_shadow(x * s, y * s, w * s, h * s, r * s, blur * s, c);
-    }
     fn outline(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, thick: f32, c: [f32; 4]) {
         let s = self.s;
         self.text.rounded_outline(x * s, y * s, w * s, h * s, r * s, thick * s, c);
@@ -2863,9 +2859,6 @@ fn draw_stepper(
     };
     let field_y = y + 4.0;
     let field_h = STEPPER_H - 8.0;
-    if vp > 0.02 {
-        d.shadow(vx - 3.0, field_y + 1.0, vw + 6.0, field_h + 6.0, radius, 5.0, [0.0, 0.0, 0.0, 0.25 * vp]);
-    }
     d.rect(vx, field_y, vw, field_h, radius, field_fill);
     if d.focused(focus) {
         focus_ring(d, vx, field_y, vw, field_h, radius);
@@ -2917,13 +2910,8 @@ fn draw_primary_button(
     let lift = design::lift(hover, press);
     let inset_x = press * 1.8;
     let inset_y = press * 1.2;
-    // elevation with a soft glow only while lifted (hovered / pressed)
-    if lift > 0.01 {
-        let blur = ELEV_GLOW_BLUR;
-        let glow = [d.acc[0], d.acc[1], d.acc[2], ELEV_GLOW_ALPHA * lift];
-        d.shadow(x - blur, y + ELEV_GLOW_DY - blur, w + blur * 2.0, h + blur * 2.0, h * 0.5 + blur * 0.3, blur, glow);
-        d.shadow(x - 8.0, y + 4.0 - 8.0, w + 16.0, h + 16.0, h * 0.5 + 4.0, 8.0, [0.0, 0.0, 0.0, 0.30 * lift]);
-    }
+    // lifted state is tonal only: fill lift + press inset, no shadow
+    // (DESIGN.md §6 — elevation is carried by surface colour, not drop shadows)
     let bx = x + inset_x;
     let by = y + inset_y;
     let bw = w - inset_x * 2.0;
@@ -3074,7 +3062,7 @@ fn acc_ink_text(accent: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// Modal preferences sheet: scrim, elevated raised card, grouped switch card,
+/// Modal preferences sheet: scrim, raised card, grouped switch card,
 /// accent seed chips with labels, config hint.
 fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f32, lh: f32) {
     let ui = d.ui;
@@ -3089,9 +3077,8 @@ fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f3
     hits.push((UiAction::ClosePrefs, [0.0, 0.0, lw, lh]));
     ui.sheet_rect.set(Some([sheet_x, sheet_y, sheet_w, sheet_h]));
 
-    // elevation level 2 on the floating sheet
-    let blur = ELEV_FLOAT_BLUR;
-    d.shadow(sheet_x - blur, sheet_y + ELEV_FLOAT_DY - blur, sheet_w + blur * 2.0, sheet_h + blur * 2.0, RADIUS_XL + blur * 0.35, blur, [0.0, 0.0, 0.0, ELEV_FLOAT_ALPHA * t]);
+    // floating sheet: tonal `raised` surface over the 0.36 scrim, no drop
+    // shadow (DESIGN.md §6)
     let sheet_fill = Material::SurfaceRaised.fill(d.acc, 0.0);
     d.rect(sheet_x, sheet_y, sheet_w, sheet_h, RADIUS_XL, [sheet_fill[0], sheet_fill[1], sheet_fill[2], t]);
     // the sheet body swallows clicks without closing; `action_at` filters
@@ -3401,7 +3388,7 @@ fn draw_ui_core_with_probes(
 
     // ---------------------------------------------------------------- title
     let title = if cjk { "幸运抽号" } else { "Lucky Draw" };
-    d.text.text_shadowed(title, margin * s, (margin - 6.0) * s, d.type_px(TYPE_DISPLAY) * s, FontStyle::Bold, white, Align::Left, 2.0 * s, -0.022);
+    d.text.text_tracked(title, margin * s, (margin - 6.0) * s, d.type_px(TYPE_DISPLAY) * s, FontStyle::Bold, white, Align::Left, -0.022);
     let subtitle = if cjk {
         format!("{}–{} 共 {} 个号码，随机选出今天的幸运数字", ui.range.min, ui.range.max, ui.range.count())
     } else {
@@ -3417,11 +3404,8 @@ fn draw_ui_core_with_probes(
     let card_h = 200.0;
     let cx = lw - margin - card_w;
     let cy = margin - 8.0;
-    // elevation level 1: only while a result is active
-    if result_active {
-        let blur = ELEV_CARD_BLUR;
-        d.shadow(cx - blur, cy + ELEV_CARD_DY - blur, card_w + blur * 2.0, card_h + blur * 2.0, RADIUS_LG + blur * 0.35, blur, [0.0, 0.0, 0.0, ELEV_CARD_ALPHA]);
-    }
+    // depth is tonal only: the card sits on `raised` and gains a 6 % accent
+    // tint while a result is active (DESIGN.md §6)
     let raised = Material::SurfaceRaised.fill(acc, 0.0);
     let card_fill = mix([raised[0], raised[1], raised[2]], acc, if result_active { 0.06 } else { 0.0 });
     d.rect(cx, cy, card_w, card_h, RADIUS_LG, rgba(card_fill, 1.0));
@@ -3456,7 +3440,6 @@ fn draw_ui_core_with_probes(
         big_px = 86.0;
     }
     let big_top = d.text.centered_top(&big_text, big_px * s, FontStyle::Bold, center_y * s);
-    d.text.text_tracked(&big_text, center_x * s, big_top + 3.0 * s, big_px * s, FontStyle::Bold, [0.0, 0.0, 0.0, 0.45], Align::Center, -0.02);
     d.text.text_tracked(&big_text, center_x * s, big_top, big_px * s, FontStyle::Bold, big_color, Align::Center, -0.02);
 
     // No divider here: the card separates the label, the number and the
@@ -4616,8 +4599,40 @@ mod tests {
         let _ = (band_top, card_w);
     }
 
-    /// No two text runs share space: no glyph overlaps another glyph unless it
-    /// is the number's own drop shadow (same glyph, offset 3 px).
+    /// Elevation is tonal only: the desktop renderer emits no soft-shadow
+    /// quads (mode 3) in any state — result active, preferences open, primary
+    /// hovered or pressed (DESIGN.md §6).
+    #[test]
+    fn desktop_ui_draws_no_shadow_quads() {
+        let mut states: Vec<(&str, UiSnapshot)> = Vec::new();
+        let mut active = test_snapshot();
+        active.selected_value = Some(12);
+        states.push(("result active", active));
+        let mut prefs = test_snapshot();
+        prefs.prefs_open = true;
+        prefs.prefs_t = 1.0;
+        states.push(("prefs open", prefs));
+        let mut hovered = test_snapshot();
+        hovered.hovered = Some(UiAction::Draw);
+        hovered.hover_t = 1.0;
+        states.push(("primary hovered", hovered));
+        let mut pressed = test_snapshot();
+        pressed.pressed = Some(UiAction::Draw);
+        pressed.press_t = 1.0;
+        states.push(("primary pressed", pressed));
+        for (name, ui) in &states {
+            let (_hits, quads, _g) = draw_headless(ui, 942.0, 1012.0);
+            for (r, _is_glyph, params) in &quads {
+                assert!(
+                    params[0] < 2.5,
+                    "a drop-shadow quad (mode {}) was drawn in state `{name}`: {r:?}",
+                    params[0]
+                );
+            }
+        }
+    }
+
+    /// No two text runs share space: no glyph overlaps another glyph.
     #[test]
     fn desktop_text_runs_never_overlap_each_other() {
         let mut ui = test_snapshot();
@@ -4632,8 +4647,7 @@ mod tests {
             // word can overlap by a pixel of side bearing. Compare the glyph
             // boxes' horizontal centres and baselines instead: two glyphs are
             // in collision when one's centre lies inside the other's box at
-            // the same line height (not its shadow pass, identical box just
-            // offset 3 px down).
+            // the same line height.
             let gs: Vec<Rect> = glyphs(&quads).into_iter().filter(|r| r[2] > 0.5 && r[3] > 0.5).collect();
             let mut real = Vec::new();
             for i in 0..gs.len() {
@@ -4642,8 +4656,8 @@ mod tests {
                     if !overlaps(a, b) {
                         continue;
                     }
-                    // identical glyph, or the number's shadow (same box, 3 px lower)
-                    let same_glyph = (a[2] - b[2]).abs() < 0.01 && (a[3] - b[3]).abs() < 0.01 && (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 3.5;
+                    // the same glyph re-stamped at the same spot
+                    let same_glyph = (a[2] - b[2]).abs() < 0.01 && (a[3] - b[3]).abs() < 0.01 && (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.5;
                     if same_glyph {
                         continue;
                     }

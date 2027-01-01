@@ -24,16 +24,7 @@ pub const RADIUS_LG: f32 = G_RADIUS[2]; // result card, grouped cards
 pub const RADIUS_XL: f32 = G_RADIUS[3]; // sheets, dialogs, board stage
 pub const RADIUS_FULL: f32 = 999.0;
 
-// ---- elevation (restrained: tonal first, two shadow levels) --------------
-pub const ELEV_CARD_BLUR: f32 = G_ELEV_CARD[0];
-pub const ELEV_CARD_DY: f32 = G_ELEV_CARD[1];
-pub const ELEV_CARD_ALPHA: f32 = G_ELEV_CARD[2];
-pub const ELEV_FLOAT_BLUR: f32 = G_ELEV_FLOAT[0];
-pub const ELEV_FLOAT_DY: f32 = G_ELEV_FLOAT[1];
-pub const ELEV_FLOAT_ALPHA: f32 = G_ELEV_FLOAT[2];
-pub const ELEV_GLOW_BLUR: f32 = 16.0;
-pub const ELEV_GLOW_DY: f32 = 6.0;
-pub const ELEV_GLOW_ALPHA: f32 = 0.35;
+// ---- elevation: tonal only (no drop shadows — DESIGN.md §6) ---------------
 
 // ---- type ladder (px at 1.0x; touch multiplies by TYPE_TOUCH_SCALE) --------
 pub const TYPE_TOUCH_SCALE: f32 = 1.18;
@@ -101,8 +92,6 @@ pub const G_SWITCH: [f32; 2] = [54.0, 32.0];
 pub const G_ROW_H: f32 = 58.0;
 #[cfg(test)]
 pub const G_SPACE: [f32; 4] = [8.0, 12.0, 16.0, 24.0];
-pub const G_ELEV_CARD: [f32; 3] = [24.0, 10.0, 0.45];
-pub const G_ELEV_FLOAT: [f32; 3] = [30.0, 12.0, 0.55];
 /// Orbit drag sensitivity: yaw per logical pixel, pitch per logical pixel.
 pub const G_CAMERA_DRAG: [f32; 2] = [0.0065, 0.005];
 /// Keyboard focus ring thickness and inset beyond the control bounds.
@@ -334,8 +323,6 @@ mod lock_tests {
             locked.push(format!("{c:.1}"));
         }
         locked.push(format!("{G_SWITCH:?}"));
-        locked.push(format!("{G_ELEV_CARD:?}"));
-        locked.push(format!("{G_ELEV_FLOAT:?}"));
         locked.push(format!("{G_CAMERA_DRAG:?}"));
         // The classic accent hex is written as text in the document.
         let amber = crate::ACCENT_AMBER;
