@@ -9,6 +9,7 @@ struct Globals {
     viewport: vec4<f32>, // w, h, 1/w, 1/h (physical pixels)
     key_dir: vec4<f32>,  // xyz = direction towards the key light
     accent: vec4<f32>,   // sRGB accent colour for winner / rolling / background tint
+    light: vec4<f32>,    // x = 1 for the light theme (light wash of the stage), 0 = dark
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -47,6 +48,24 @@ fn vs_background(@builtin(vertex_index) vi: u32) -> BgOut {
 fn fs_background(in: BgOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
     let aspect = g.viewport.x * g.viewport.w;
+    let is_light = g.light.x > 0.5;
+
+    if (is_light) {
+        // light theme: warm paper-white gradient with a soft accent pool
+        let uy = 1.0 - uv.y; // WebGPU target rows run top-down
+        let tint = srgb_to_linear(g.accent.rgb);
+        let top = srgb_to_linear(vec3<f32>(0.985, 0.975, 0.965));
+        let bottom = srgb_to_linear(vec3<f32>(0.945, 0.930, 0.915)) + tint * 0.015;
+        var col = mix(bottom, top, smoothstep(0.0, 1.0, uy));
+        let p = vec2<f32>((uv.x - 0.5) * aspect, uy - 0.47);
+        let d = length(p);
+        col = mix(col, col + tint * 0.10 + vec3<f32>(0.015), exp(-d * d * 2.6) * 0.65);
+        let vq = vec2<f32>((uv.x - 0.5) * aspect, uy - 0.5);
+        col *= mix(1.0, 0.90, smoothstep(0.35, 1.25, length(vq)));
+        let n = fract(sin(dot(in.pos.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+        col += (n - 0.5) * (0.8 / 255.0);
+        return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
 
     // neutral charcoal tinted (a few percent) toward the accent colour
     let tint = g.accent.rgb;
@@ -196,6 +215,9 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
     let ndl_fill = max(dot(N, Lf), 0.0);
     let hemi = mix(vec3<f32>(0.095, 0.095, 0.105), vec3<f32>(0.29, 0.28, 0.27), N.y * 0.5 + 0.5);
     var lighting = hemi + key_col * ndl_key + fill_col * ndl_fill;
+    // light theme: softer, flatter studio lighting so light tile albedos do not blow out
+    let light_k = clamp(g.light.x, 0.0, 1.0);
+    lighting = mix(lighting, vec3<f32>(0.80, 0.79, 0.77) + vec3<f32>(0.32, 0.31, 0.29) * ndl_key + vec3<f32>(0.08, 0.08, 0.09) * ndl_fill, light_k * 0.55);
 
     let Hk = normalize(Lk + V);
     let Hf = normalize(Lf + V);
@@ -270,7 +292,8 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
     }
 
     // exponential tonemap, then the sRGB target does the gamma encoding
-    col = vec3<f32>(1.0) - exp(-col * 1.35);
+    // (the light theme rolls off harder so bright tiles stay calm)
+    col = vec3<f32>(1.0) - exp(-col * mix(1.35, 0.98, clamp(g.light.x, 0.0, 1.0)));
     let n = fract(sin(dot(in.clip.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
     col += (n - 0.5) * (0.8 / 255.0);
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
@@ -492,7 +515,8 @@ fn fs_wheel(in: WheelOut) -> @location(0) vec4<f32> {
     col += accent_em * highlight * (0.22 + 0.06 * pulse) * label_mask;
 
     // exponential tonemap, then the sRGB target does the gamma encoding
-    col = vec3<f32>(1.0) - exp(-col * 1.35);
+    // (light theme rolls off harder so the vivid sectors stay calm on paper)
+    col = vec3<f32>(1.0) - exp(-col * mix(1.35, 1.05, clamp(g.light.x, 0.0, 1.0)));
     let nse = fract(sin(dot(in.clip.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
     col += (nse - 0.5) * (0.8 / 255.0);
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

@@ -88,6 +88,16 @@ object UiIcons {
         )
     }
 
+    /** Close: the collapsing bar's collapse toggle. */
+    val Close: ImageVector by lazy {
+        icon(
+            "Rounded.Close",
+            "M18.3,5.71c-0.39,-0.39 -1.02,-0.39 -1.41,0L12,10.59 7.11,5.7c-0.39,-0.39 -1.02,-0.39 -1.41,0" +
+                "s-0.39,1.02 0,1.41L10.59,12 5.7,16.89c-0.39,0.39 -0.39,1.02 0,1.41s1.02,0.39 1.41,0L12,13.41" +
+                "l4.89,4.89c0.39,0.39 1.02,0.39 1.41,0s0.39,-1.02 0,-1.41L13.41,12l4.89,-4.89C18.68,6.73 18.68,6.1 18.3,5.71z",
+        )
+    }
+
     /** Check: selected accent chip, history label. */
     val Check: ImageVector by lazy {
         icon(

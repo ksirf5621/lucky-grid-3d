@@ -37,6 +37,11 @@ const LIBERATION_BOLD: &[u8] = include_bytes!("../assets/LiberationSans-Bold.ttf
 /// Bold below.
 const SOURCE_HAN_REGULAR: &[u8] = include_bytes!("../assets/SourceHanSansCN-Regular.otf");
 const SOURCE_HAN_BOLD: &[u8] = include_bytes!("../assets/SourceHanSansCN-Bold.otf");
+/// JetBrains Mono (OFL), the monospace face FlClash uses for ticker-style
+/// numerals. It carries Latin digits only; CJK labels in a mono run fall back
+/// to Source Han Sans, so "选项 ×3" still renders.
+const JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../assets/JetBrainsMono-Regular.ttf");
+const JETBRAINS_MONO_BOLD: &[u8] = include_bytes!("../assets/JetBrainsMono-Bold.ttf");
 
 /// Noto Sans CJK collections ship JP, KR, SC, TC, HK ... in this order; index 2
 /// is Simplified Chinese.
@@ -78,6 +83,8 @@ fn cjk_candidates(regular: bool) -> Vec<(String, u32)> {
 pub enum FontStyle {
     Regular,
     Bold,
+    /// Monospace numerals (JetBrains Mono): counts, weights, history chips.
+    Mono,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,6 +132,8 @@ struct GlyphSlot {
 const FACE_DIGITS: usize = 0;
 const FACE_REGULAR: usize = 1;
 const FACE_BOLD: usize = 2;
+const FACE_MONO: usize = 3;
+const FACE_MONO_BOLD: usize = 4;
 
 struct Fonts {
     entries: Vec<Font>,
@@ -140,11 +149,15 @@ impl Fonts {
             .expect("bundled Source Han Sans CN Regular must be a valid font");
         let bold = Font::from_bytes(SOURCE_HAN_BOLD, FontSettings::default())
             .expect("bundled Source Han Sans CN Bold must be a valid font");
+        let mono = Font::from_bytes(JETBRAINS_MONO_REGULAR, FontSettings::default())
+            .expect("bundled JetBrains Mono Regular must be a valid font");
+        let mono_bold = Font::from_bytes(JETBRAINS_MONO_BOLD, FontSettings::default())
+            .expect("bundled JetBrains Mono Bold must be a valid font");
         // The bundled Source Han Sans covers Simplified Chinese (and common
         // Latin / punctuation), so CJK is always available; a system CJK
         // collection is still loaded as a last-resort fallback for rare
         // glyphs the subset lacks.
-        let mut entries = vec![digits, regular, bold];
+        let mut entries = vec![digits, regular, bold, mono, mono_bold];
 
         let mut cjk_regular = Some(FACE_REGULAR);
         let mut cjk_bold = Some(FACE_BOLD);
@@ -177,14 +190,17 @@ impl Fonts {
         let latin = match style {
             FontStyle::Bold => FACE_BOLD,
             FontStyle::Regular => FACE_REGULAR,
+            FontStyle::Mono => FACE_MONO,
         };
         // Every style is set in Source Han Sans CN (Regular = body, Bold =
-        // labels / titles / display). A character missing from the bundled
-        // subset first tries the system CJK collection, then the other
-        // weight, before giving up.
-        let order: [Option<usize>; 4] = match style {
-            FontStyle::Bold => [Some(FACE_BOLD), self.cjk_bold, self.cjk_regular, Some(FACE_REGULAR)],
-            FontStyle::Regular => [Some(FACE_REGULAR), self.cjk_regular, self.cjk_bold, Some(FACE_BOLD)],
+        // labels / titles / display); Mono is JetBrains Mono for Latin and
+        // digits, falling through to Source Han Sans for CJK. A character
+        // missing from the bundled subset first tries the system CJK
+        // collection, then the other weight, before giving up.
+        let order: [Option<usize>; 5] = match style {
+            FontStyle::Bold => [Some(FACE_BOLD), self.cjk_bold, self.cjk_regular, Some(FACE_REGULAR), None],
+            FontStyle::Regular => [Some(FACE_REGULAR), self.cjk_regular, self.cjk_bold, Some(FACE_BOLD), None],
+            FontStyle::Mono => [Some(FACE_MONO_BOLD), Some(FACE_BOLD), self.cjk_bold, self.cjk_regular, Some(FACE_REGULAR)],
         };
         for idx in order.into_iter().flatten() {
             let font = &self.entries[idx];
@@ -204,6 +220,7 @@ impl Fonts {
             .unwrap_or(match style {
                 FontStyle::Bold => FACE_BOLD,
                 FontStyle::Regular => FACE_REGULAR,
+                FontStyle::Mono => FACE_MONO_BOLD,
             })
     }
 }

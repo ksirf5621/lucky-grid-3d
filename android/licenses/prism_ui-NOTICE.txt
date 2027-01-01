@@ -1,0 +1,12 @@
+Portions of this application are ported from prism_ui
+(https://github.com/chen08209/prism_ui), Copyright chen08209, licensed under
+the GNU General Public License v3.0 (see prism_ui-GPL-3.0.txt):
+
+- android/app/src/main/java/com/ksirf/luckygrid/PrismColor.kt
+    lib/theme.dart, lib/color_style.dart, lib/hct/*
+    (HCT: material_color_utilities, Copyright 2021 Google LLC, Apache-2.0)
+- android/app/src/main/java/com/ksirf/luckygrid/Glass.kt
+    lib/liquid_glass.dart, lib/liquid_glass_capture.dart, shaders/liquid_glass.frag
+- android/app/src/main/java/com/ksirf/luckygrid/Theme.kt (prism_ui tokens and wiring)
+- src/hct.rs, src/prism.rs, src/glass.rs, src/shaders/prism_glass.wgsl
+    (the same port for the desktop build)

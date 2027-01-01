@@ -12,7 +12,14 @@
   - **手势**：按住圆盘转动 1:1 跟随手指 / 鼠标；快速甩动带惯性进入旋转并落在随机扇区；轻点开始旋转（旋转中轻点立即跳到最终窗口揭晓）；在盘外拖动 / 双指捏合和平移仍可环绕、缩放相机（轮盘有独立的俯仰下限与缩放下限）。
   - **桌面端**：按住空格 / 轻点开始，长按 0.18 秒自动开始；选中的扇区保持高亮 2.4 秒；「还原」清空本轮已抽扇区；指针样式（渐变 / 锥形）可切换并写入配置。
   - **Android 端**：新增 `Wheel.kt`（与桌面同规则的权重、扇区几何与着落计算 + 旋转 / 甩动 / 捕获手势）与 `WheelCanvas.kt`（透视相机软件渲染，读写共享相机状态，支持单指转动与双指捏合 / 平移）；`WheelScreen.kt` 复用同一套 DESIGN.md 令牌（头部切换条、结果卡、选项卡与色片、本轮状态与偏好入口、主按钮 / 还原 / 复位、最近抽中条、底部编辑面板）；轮盘选项、历史、指针样式与当前舞台写入 SharedPreferences（`wheel_options` / `wheel_history` / `pointer_style` / `mode`），重启后恢复。
-- 桌面端 `cargo test` 57 项通过；Android `testDebugUnitTest` 39 项通过（新增 12 项轮盘测试）。
+- **界面完整移植 prism_ui（FlClash 的设计系统，非模仿复刻）**：以 <https://github.com/chen08209/prism_ui> 为蓝本，按它的真实令牌与源码逐项移植到桌面端（Linux / Windows 共用代码）与 Android 端，源码与许可证说明见 `NOTICE.md` 与 `android/licenses/`（GPL-3.0）：
+  - **HCT 配色**：`src/hct.rs`（桌面）与 `PrismColor.kt`（Android）逐行转录 prism_ui 内置的 Material color-utilities HCT 求解器（CAM16 hue / chroma + CIE L* tone），数值与 Dart 原版一致。
+  - **`seededColorScheme`**：`src/prism.rs` / `PrismColor.kt` 移植 `seededColorScheme(seed, dark, style)`：`ColorStyle` 四种风格（vivid 鲜明 / tinted 着色 / soft 柔和 / monochrome 单色），Content / TonalSpot / Monochrome 调色板与角色音阶；深色 primary 取「种子 tone + 3 夹在 50..75」，浅色取 35..60 区间重解，`onPrimary` 在 60 分界处换墨；`SurfaceLevel`（page / card / block / inset）四级表面与 `floatingOf` / `chromeSurface`；`toPureBlack` 纯黑模式（仅深色）；成功 / 警告状态色、modalScrim 0.48 / 0.20、divider、glassCard / glassRaised / glassSheet / glassBorder 等角色。
+  - **令牌**：`AppCorner`（none 0 / xs 4 / sm 8 / md 16 / lg 20 / xl 24 / xxl 28 / listGroup 26 / alert 34 / full 1000）驱动自绘的 `RoundedSuperellipseShape`（`AppShape` 的连续超椭圆圆角，指数 5）用于 `Shapes` extraSmall…extraLarge、卡片、弹层；`AppText` 字阶；`Space` 4 / 8 / 12 / 16 / 24 / 32；`Motion` 使用 prism_ui 的 `dropletSpring`（165, 0.8）与 `popupOpenSpring`（400, 0.754）。
+  - **强调色预设**：默认预设 0 即 FlClash 的种子色 `#F44847`（FlClash 默认 `ColorStyle.vivid`），其余预设的色片显示「该种子在当前明暗下经 `seededColorScheme` 解出的 primary」；关闭强调色时回到经典暖琥珀种子 `#F4B45F`。
+  - **Liquid Glass**：`src/glass.rs` + `src/shaders/prism_glass.wgsl`（桌面，wgpu）与 `Glass.kt`（Android，Compose `GraphicsLayer` 捕获 + `RenderEffect` 模糊 / 饱和度亮度矩阵 + 超椭圆裁剪 + 发丝描边）移植 prism_ui 的 `LiquidGlassStyle.regular / menu / tinted`（暗色玻璃底色 = card 表面 +7 tone，亮色 `0x8AFDFDFD`；menu 模糊 32、饱和度 1.75 / 2、亮度 1.8 / 1.1、无边光；tinted 用强调色 α 0.82），`standard` / `ultra` 两档（标准档去掉边缘 rim 模糊）与 `none` 关闭。桌面端片元着色器按 Dart 原版排列的 191 个 float `_look` 与 227 个 uniform 打包，带背景捕获图集与每帧模糊。
+  - **偏好面板**：桌面右侧滑入面板与 Android 偏好面板都新增「色彩风格 · ColorStyle」与「液态玻璃 · Liquid Glass」分段条、「纯黑 · Pure black」开关（浅色时不可用）并与主题模式、强调色、色片并列；桌面配置新增 `theme_mode` / `color_style` / `pure_black` / `liquid_glass`，Android 写入同名 SharedPreferences 键。
+- 桌面端 `cargo test` 68 项通过；Android `testDebugUnitTest` 66 项通过（轮盘 12 项、prism_ui 配色 23 项、其余 31 项）。
 
 **0.7.3 新增**：
 - **Windows 正式版不再弹出终端窗口**：release 构造改为纯 GUI 子系统（`windows_subsystem = "windows"`），日志不再显示在黑色控制台里；调试构造与测试仍保留控制台。
@@ -141,7 +148,7 @@ chmod +x lucky-grid-3d-x86_64.AppImage
 
 `android/` 目录是同一玩法的原生 Android 应用（Kotlin + Jetpack Compose，minSdk 26 / targetSdk 35），
 界面使用 **Material 3 Expressive** 组件与动效（`MaterialExpressiveTheme` + `MotionScheme.expressive()`），
-并在 Android 12+ 通过 **Material You 动态取色**跟随壁纸主题；低版本回退到同角色的深色配色。
+配色、形状（超椭圆圆角）、字阶、间距与动效令牌全部移植自 **prism_ui**（FlClash 的设计系统），默认强调色为 FlClash 的种子色 `#F44847`；偏好面板可选 ColorStyle 四种风格、纯黑模式、Liquid Glass 三档（关闭 / 标准 / 极致）与主题模式，写入 SharedPreferences（`theme_mode` / `color_style` / `pure_black` / `liquid_glass`）。
 
 | 空闲 | 抽取中（第三色高亮） |
 | --- | --- |
@@ -167,7 +174,7 @@ cd android
 ./gradlew assembleRelease               # 默认 arm64-v8a；需要 JDK 17 与 Android SDK 35
 LUCKY_ABI=x64 ./gradlew assembleRelease # 或 -Pabi=x64：x86_64 版本
 # 产物：android/app/build/outputs/apk/release/app-release.apk
-./gradlew test                          # 22 个 JVM 单元测试
+./gradlew test                          # 66 个 JVM 单元测试
 ```
 
 GitHub Actions（`.github/workflows/android.yml`）会在推送到 `main` 时运行测试并构建两个 ABI 的 APK，
@@ -240,6 +247,11 @@ src/mesh.rs          程序化网格：直角方块（slab）
 src/text.rs          字体加载、字形图集、数字字集（10 个数字）、UI 图元构建
 src/design.rs        设计令牌（间距、圆角、字号、控件高度、材质、动效）与 DESIGN.md 锁定值校验
 src/icons.rs         图标集（24 网格 Material Rounded 几何，栅格化进 UI 字形图集）
+src/hct.rs           HCT 配色数学（移植自 prism_ui 内置的 material color-utilities）
+src/prism.rs         prism_ui 设计令牌移植：seededColorScheme / ColorStyle / SurfaceLevel / AppCorner / 动效
+src/glass.rs         prism_ui Liquid Glass 移植：LiquidGlassStyle 预设、uniform 打包、rim 参数
+src/shaders/prism_glass.wgsl  Liquid Glass 片元着色器（WGSL 移植自 prism_ui/Flutter 的 liquid_glass.frag）
+NOTICE.md            第三方许可证说明（prism_ui GPL-3.0、HCT、字体）
 DESIGN.md            设计系统文档（视觉语言、令牌、组件、动效、无障碍）
 src/shaders/scene.wgsl  背景、方块着色、1–5 位数字拼合与浮雕 / LOD 淡出、增高挤出、辉光与信标
 src/shaders/ui.wgsl     2D 界面（字形、圆角矩形、描边）
@@ -248,11 +260,17 @@ android/             Android 版（Kotlin + Jetpack Compose，Material 3 Express
     Model.kt          布局常量、范围归一化、网格/方块位置、弹簧、橡皮筋、相机（自由偏航、平移、飞近赢家）
     LuckyState.kt     抽取状态机、方块动画通道、光晕、相机适配（Compose 快照状态）
     BoardCanvas.kt    混合 3D 棋盘渲染（小棋盘逐块深度排序；大棋盘批量 drawVertices + 数字字集位图缓存）
-    Theme.kt          Material 3 Expressive 主题 + Material You 动态取色 + 棋盘配色
+    Theme.kt          prism_ui 令牌与主题接线（ColorStyle / 纯黑 / Liquid Glass 模式、超椭圆 Shape、字阶、动效）
+    PrismColor.kt     prism_ui 配色移植（HCT、seededColorScheme、SurfaceLevel、状态色、glass 角色）
+    Glass.kt          prism_ui Liquid Glass 移植（LiquidGlassHost 捕获层、RenderEffect 磨砂 + 着色 + 发丝边、超椭圆）
     LuckyScreen.kt    Compose 界面（胶囊按钮行、分组开关卡片、胶囊步进器、编辑对话框、单指 / 双指手势）
+    WheelScreen.kt    轮盘界面（开关板、结果卡、选项卡、编辑面板）
     UiIcons.kt        与桌面端一致的图标集（Material Rounded 路径）
     MainActivity.kt   边到边显示、状态持久化、减弱动态检测
-  app/src/test/java/com/ksirf/luckygrid/ModelTest.kt   19 个 JVM 单元测试
+  app/src/test/java/com/ksirf/luckygrid/ModelTest.kt   31 个 JVM 单元测试（含 prism_ui 预设 / Liquid Glass / 矩阵）
+  app/src/test/java/com/ksirf/luckygrid/PrismColorTest.kt   23 个 HCT / seededColorScheme 单元测试
+  app/src/test/java/com/ksirf/luckygrid/WheelTest.kt   12 个轮盘单元测试
+  licenses/          第三方许可证（prism_ui GPL-3.0 与 NOTICE、JetBrains Mono OFL）
 ```
 
 ## 测试

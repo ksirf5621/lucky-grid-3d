@@ -62,9 +62,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 private val WCapsule: Shape = RoundedCornerShape(percent = 50)
-private val WShapeLg: Shape = RoundedCornerShape(DesignTokens.Radius.lg)
-private val WShapeMd: Shape = RoundedCornerShape(DesignTokens.Radius.md)
-private val WShapeXs: Shape = RoundedCornerShape(DesignTokens.Radius.xs)
+// prism_ui AppShape: superellipse corners at the AppCorner tokens
+private val WShapeLg: Shape = AppShapeAll(AppCorner.LG)
+private val WShapeMd: Shape = AppShapeAll(AppCorner.MD)
+private val WShapeXs: Shape = AppShapeAll(AppCorner.XS)
 
 /**
  * Wheel (轮盘) screen: header with the board/wheel switch, the 3D wheel stage
@@ -81,13 +82,18 @@ fun WheelScreen(
     onNoRepeatChanged: (Boolean) -> Unit = {},
     onReducedMotionChanged: (Boolean) -> Unit = {},
     onAccentChanged: (Boolean, Int) -> Unit = { _, _ -> },
+    onThemeModeChanged: (Int) -> Unit = {},
+    onColorStyleChanged: (Int) -> Unit = {},
+    onPureBlackChanged: (Boolean) -> Unit = {},
+    onLiquidGlassChanged: (Int) -> Unit = {},
     onWheelPersist: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
     val ws = state.wheel
     var showEditor by remember { mutableStateOf(false) }
-    var showPrefs by remember { mutableStateOf(false) }
+    var prefsOpen by remember { mutableStateOf(false) }
+    val topBarState = rememberCollapsingBarState()
     LaunchedEffect(ws.winner) {
         if (ws.winner >= 0 && !ws.spinning) haptics.performHapticFeedback(HapticFeedbackType.Confirm)
     }
@@ -97,73 +103,67 @@ fun WheelScreen(
     LaunchedEffect(state.noRepeat) { onNoRepeatChanged(state.noRepeat) }
     LaunchedEffect(state.reducedMotionPref) { onReducedMotionChanged(state.reducedMotionPref) }
     LaunchedEffect(state.accentOn, state.accentPreset) { onAccentChanged(state.accentOn, state.accentPreset) }
+    LaunchedEffect(state.themeMode) { onThemeModeChanged(state.themeMode) }
+    LaunchedEffect(state.colorStyle) { onColorStyleChanged(state.colorStyle) }
+    LaunchedEffect(state.pureBlack) { onPureBlackChanged(state.pureBlack) }
+    LaunchedEffect(state.liquidGlass) { onLiquidGlassChanged(state.liquidGlass) }
+    LaunchedEffect(prefsOpen) { topBarState.update(prefsOpen) }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(DesignTokens.Surface.lowest),
+            .background(DesignTokens.surfaceLowest),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = DesignTokens.Space.lg)
-                .padding(top = DesignTokens.Space.sm, bottom = DesignTokens.Space.md),
+                .padding(horizontal = DesignTokens.Space.lg),
         ) {
-            // ---- header row: title + switch + prefs launcher ---------------
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+            CollapsingTopBar(
+                title = "幸运轮盘",
+                subtitle = "共 ${ws.count} 个选项 · 等分扇区，权重决定概率",
+                collapsed = topBarState.collapsed,
+                onToggle = { prefsOpen = !prefsOpen },
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "幸运轮盘",
-                        style = MaterialTheme.typography.headlineLarge,
-                        color = DesignTokens.Ink.primary,
-                        maxLines = 1,
-                    )
-                    Text(
-                        "共 ${ws.count} 个选项 · 等分扇区，权重决定概率",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = DesignTokens.Ink.secondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Surface(
-                    onClick = { state.switchStage(false) },
-                    shape = WCapsule,
-                    color = DesignTokens.Surface.high,
-                    contentColor = DesignTokens.Ink.primary,
-                    modifier = Modifier.semantics { contentDescription = "切换到数字格" },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        // numbers segment (tonal here: the wheel is the active table)
-                        Text(
-                            "数字格",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = DesignTokens.Ink.secondary,
-                            maxLines = 1,
-                            modifier = Modifier.padding(start = 4.dp, end = 4.dp),
-                        )
-                        // wheel segment (active): accent container capsule
-                        Surface(
-                            shape = WCapsule,
-                            color = colors.primary,
-                            contentColor = colors.onPrimary,
-                        ) {
-                            Text(
-                                "轮盘",
-                                style = MaterialTheme.typography.labelLarge,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
+                StageSwitch(wheel = true, onSwitch = { state.switchStage(false) })
+            }
+            if (prefsOpen) {
+                Spacer(Modifier.height(DesignTokens.Space.sm))
+                InlinePrefsPanel(
+                    state = state,
+                    onNoRepeat = { on ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyNoRepeat(on)
+                    },
+                    onReducedMotion = { on ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.toggleReducedMotionPref(on)
+                    },
+                    onAccentOn = { on ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyAccentOn(on)
+                    },
+                    onAccentPreset = { idx ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyAccentPreset(idx)
+                    },
+                    onThemeMode = { mode ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyThemeMode(mode)
+                    },
+                    onColorStyle = { idx ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyColorStyle(idx)
+                    },
+                    onPureBlack = { on ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyPureBlack(on)
+                    },
+                    onLiquidGlass = { idx ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyLiquidGlass(idx)
+                    },
+                )
             }
             Spacer(Modifier.height(DesignTokens.Space.md))
 
@@ -185,22 +185,25 @@ fun WheelScreen(
             }
             Spacer(Modifier.height(DesignTokens.Space.md))
 
-            // ---- options card -----------------------------------------------
-            Surface(
-                shape = WShapeLg,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            // ---- options card (prism_ui regular glass pane) -----------------
+            val optionsPane = rememberGlassPreset(GlassKind.regular)
+            LiquidGlassPane(
+                style = optionsPane.first,
+                host = LocalGlassHost.current,
                 modifier = Modifier.fillMaxWidth(),
+                corner = AppCorner.LG.dp,
+                fallback = optionsPane.second,
             ) {
                 Column(modifier = Modifier.padding(horizontal = DesignTokens.Space.lg, vertical = 12.dp)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(DesignTokens.Space.sm),
                     ) {
-                        Icon(UiIcons.Tune, contentDescription = null, tint = DesignTokens.Ink.muted, modifier = Modifier.size(18.dp))
+                        Icon(UiIcons.Tune, contentDescription = null, tint = DesignTokens.inkMuted, modifier = Modifier.size(18.dp))
                         Text(
                             "选项",
                             style = MaterialTheme.typography.labelMedium,
-                            color = DesignTokens.Ink.muted,
+                            color = DesignTokens.inkMuted,
                             modifier = Modifier.weight(1f),
                         )
                         Surface(
@@ -209,8 +212,8 @@ fun WheelScreen(
                                 showEditor = true
                             },
                             shape = WCapsule,
-                            color = DesignTokens.Surface.highest,
-                            contentColor = DesignTokens.Ink.primary,
+                            color = PrismColor.iconContainer(),
+                            contentColor = DesignTokens.inkPrimary,
                             modifier = Modifier.semantics { contentDescription = "编辑选项" },
                         ) {
                             Row(
@@ -229,8 +232,8 @@ fun WheelScreen(
                                 onWheelPersist()
                             },
                             shape = WCapsule,
-                            color = DesignTokens.Surface.highest,
-                            contentColor = DesignTokens.Ink.primary,
+                            color = PrismColor.iconContainer(),
+                            contentColor = DesignTokens.inkPrimary,
                             modifier = Modifier.semantics {
                                 contentDescription = if (ws.pointerStyle == 0) "指示样式：渐变指针，点按切换" else "指示样式：锥形指针，点按切换"
                             },
@@ -250,7 +253,7 @@ fun WheelScreen(
             Spacer(Modifier.height(DesignTokens.Space.sm))
 
             // ---- status row + prefs launcher ----------------------------------
-            WheelStatusRow(state, onPrefs = { showPrefs = true })
+            WheelStatusRow(state)
             Spacer(Modifier.height(DesignTokens.Space.sm))
 
             // ---- actions --------------------------------------------------------
@@ -297,8 +300,8 @@ fun WheelScreen(
                     enabled = ws.canRestoreRound,
                     shapes = ButtonDefaults.shapes(),
                     colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = DesignTokens.Surface.highest,
-                        contentColor = DesignTokens.Ink.primary,
+                        containerColor = PrismColor.iconContainer(),
+                        contentColor = DesignTokens.inkPrimary,
                     ),
                     contentPadding = PaddingValues(horizontal = 12.dp),
                     modifier = Modifier
@@ -313,8 +316,8 @@ fun WheelScreen(
                     onClick = { state.resetCamera() },
                     shapes = ButtonDefaults.shapes(),
                     colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = DesignTokens.Surface.highest,
-                        contentColor = DesignTokens.Ink.primary,
+                        containerColor = PrismColor.iconContainer(),
+                        contentColor = DesignTokens.inkPrimary,
                     ),
                     contentPadding = PaddingValues(horizontal = 12.dp),
                     modifier = Modifier
@@ -336,28 +339,6 @@ fun WheelScreen(
                 onDismiss = { showEditor = false },
                 onChanged = {
                     onWheelPersist()
-                },
-            )
-        }
-        if (showPrefs) {
-            PreferencesSheet(
-                state = state,
-                onDismiss = { showPrefs = false },
-                onNoRepeat = { on ->
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    state.applyNoRepeat(on)
-                },
-                onReducedMotion = { on ->
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    state.toggleReducedMotionPref(on)
-                },
-                onAccentOn = { on ->
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    state.applyAccentOn(on)
-                },
-                onAccentPreset = { idx ->
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    state.applyAccentPreset(idx)
                 },
             )
         }
@@ -388,10 +369,11 @@ private fun WheelResultCard(state: LuckyState, modifier: Modifier = Modifier) {
         ws.winner >= 0 -> "本次抽中"
         else -> "准备就绪"
     }
-    val fill = if (active) androidx.compose.ui.graphics.lerp(colors.surfaceContainerHigh, colors.primary, 0.06f)
-    else colors.surfaceContainerHigh
+    // prism_ui glass result card: `tinted` by the accent while a result is
+    // active, `regular` otherwise; flat tonal fill when Liquid Glass is off
+    val pane = rememberGlassPreset(GlassKind.tinted, if (active) accentToArgb(colors.primary) else 0)
     val bigColor = when {
-        sectorCol == null -> DesignTokens.Ink.muted.copy(alpha = 0.5f)
+        sectorCol == null -> DesignTokens.inkMuted.copy(alpha = 0.5f)
         else -> sectorCol
     }
     val digits = label?.length ?: 0
@@ -410,7 +392,7 @@ private fun WheelResultCard(state: LuckyState, modifier: Modifier = Modifier) {
         modifier = modifier
             .width(150.dp)
             .semantics(mergeDescendants = true) { contentDescription = status }
-            .background(fill, WShapeLg)
+            .liquidGlassFallback(pane.first, AppCorner.LG.dp, pane.second)
             .padding(horizontal = DesignTokens.Space.lg, vertical = DesignTokens.Space.md),
         horizontalAlignment = Alignment.End,
     ) {
@@ -421,10 +403,10 @@ private fun WheelResultCard(state: LuckyState, modifier: Modifier = Modifier) {
                 Box(
                     modifier = Modifier
                         .size(8.dp)
-                        .background(if (active) colors.primary else DesignTokens.Ink.muted.copy(alpha = 0.6f), WCapsule),
+                        .background(if (active) colors.primary else DesignTokens.inkMuted.copy(alpha = 0.6f), WCapsule),
                 )
             }
-            Text(title, style = MaterialTheme.typography.labelMedium, color = DesignTokens.Ink.secondary)
+            Text(title, style = MaterialTheme.typography.labelMedium, color = DesignTokens.inkSecondary)
         }
         Spacer(Modifier.height(2.dp))
         Text(
@@ -453,7 +435,7 @@ private fun WheelResultCard(state: LuckyState, modifier: Modifier = Modifier) {
                 else -> "点击开始按钮开始"
             },
             style = MaterialTheme.typography.labelMedium,
-            color = DesignTokens.Ink.secondary,
+            color = DesignTokens.inkSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -475,8 +457,8 @@ private fun WheelOptionChips(ws: WheelState) {
             val drawn = ws.drawnCount > 0 && ws.drawn.getOrElse(i) { false }
             Surface(
                 shape = WCapsule,
-                color = DesignTokens.Surface.highest,
-                contentColor = DesignTokens.Ink.primary.copy(alpha = if (drawn) 0.45f else 1f),
+                color = PrismColor.iconContainer(),
+                contentColor = DesignTokens.inkPrimary.copy(alpha = if (drawn) 0.45f else 1f),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
@@ -499,7 +481,7 @@ private fun WheelOptionChips(ws: WheelState) {
                     if (o.weight > 1) {
                         Text(
                             "×${o.weight}",
-                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            style = MaterialTheme.typography.labelMedium.mono(),
                             color = accentBright(MaterialTheme.colorScheme.primary),
                             maxLines = 1,
                         )
@@ -512,7 +494,7 @@ private fun WheelOptionChips(ws: WheelState) {
 
 /** Round status line ("本轮剩余 … · 已抽 …") with the prefs launcher capsule. */
 @Composable
-private fun WheelStatusRow(state: LuckyState, onPrefs: () -> Unit) {
+private fun WheelStatusRow(state: LuckyState) {
     val ws = state.wheel
     val colors = MaterialTheme.colorScheme
     val roundComplete = state.noRepeat && ws.roundComplete
@@ -528,8 +510,8 @@ private fun WheelStatusRow(state: LuckyState, onPrefs: () -> Unit) {
     ) {
         Surface(
             shape = WCapsule,
-            color = if (roundComplete) accentContainer(colors.primary, DesignTokens.Surface.highest) else DesignTokens.Surface.highest,
-            contentColor = if (roundComplete) accentBright(colors.primary) else DesignTokens.Ink.secondary,
+            color = if (roundComplete) accentContainer(colors.primary, PrismColor.iconContainer()) else PrismColor.iconContainer(),
+            contentColor = if (roundComplete) accentBright(colors.primary) else DesignTokens.inkSecondary,
             modifier = Modifier.weight(1f, fill = false),
         ) {
             Text(
@@ -539,29 +521,6 @@ private fun WheelStatusRow(state: LuckyState, onPrefs: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-        }
-        Surface(
-            onClick = onPrefs,
-            shape = WCapsule,
-            color = DesignTokens.Surface.highest,
-            contentColor = DesignTokens.Ink.primary,
-            modifier = Modifier
-                .height(DesignTokens.Size.secondaryHeight)
-                .semantics { contentDescription = "偏好设置" },
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = DesignTokens.Space.md, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(UiIcons.Tune, contentDescription = null, modifier = Modifier.size(20.dp))
-                Text(
-                    "${(if (state.noRepeat) 1 else 0) + (if (state.reducedMotion) 1 else 0) + (if (state.accentOn) 1 else 0)}/3",
-                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                    color = colors.primary,
-                    maxLines = 1,
-                )
-            }
         }
     }
 }
@@ -573,19 +532,19 @@ private fun WheelHistoryStrip(history: List<String>) {
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(UiIcons.Check, contentDescription = null, tint = DesignTokens.Ink.muted, modifier = Modifier.size(16.dp))
+        Icon(UiIcons.Check, contentDescription = null, tint = DesignTokens.inkMuted, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(6.dp))
         Text(
             "最近抽中",
             style = MaterialTheme.typography.labelLarge,
-            color = DesignTokens.Ink.secondary,
+            color = DesignTokens.inkSecondary,
             modifier = Modifier
                 .padding(end = 10.dp)
                 .semantics(mergeDescendants = true) { contentDescription = "最近抽中" },
             maxLines = 1,
         )
         if (history.isEmpty()) {
-            Text("还没有记录", style = MaterialTheme.typography.labelMedium, color = DesignTokens.Ink.muted, maxLines = 1)
+            Text("还没有记录", style = MaterialTheme.typography.labelMedium, color = DesignTokens.inkMuted, maxLines = 1)
         } else {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -596,17 +555,16 @@ private fun WheelHistoryStrip(history: List<String>) {
                     val newest = idx == 0
                     Surface(
                         shape = WCapsule,
-                        color = if (newest) accentContainer(MaterialTheme.colorScheme.primary, DesignTokens.Surface.highest)
-                        else DesignTokens.Surface.highest,
-                        contentColor = if (newest) accentBright(MaterialTheme.colorScheme.primary) else DesignTokens.Ink.primary,
+                        color = if (newest) accentContainer(MaterialTheme.colorScheme.primary, PrismColor.iconContainer())
+                        else PrismColor.iconContainer(),
+                        contentColor = if (newest) accentBright(MaterialTheme.colorScheme.primary) else DesignTokens.inkPrimary,
                         modifier = Modifier.semantics {
                             contentDescription = if (newest) "最近抽中 $v，最新" else "最近抽中 $v"
                         },
                     ) {
                         Text(
                             v,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (newest) FontWeight.Bold else FontWeight.Medium,
+                            style = MaterialTheme.typography.labelLarge.mono(if (newest) FontWeight.Bold else FontWeight.Medium),
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                             maxLines = 1,
                         )
@@ -631,10 +589,14 @@ private fun WheelEditorSheet(
 ) {
     val ws = state.wheel
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    // prism_ui glass menu pane / sheet
+    val sheetPane = rememberGlassPreset(GlassKind.menu)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        containerColor = sheetPane.second,
+        shape = AppShapeAll(AppCorner.ALERT),
+        scrimColor = Color.Black.copy(alpha = DesignTokens.Scrim.sheet),
     ) {
         Column(
             modifier = Modifier
@@ -649,13 +611,13 @@ private fun WheelEditorSheet(
                 Text(
                     "编辑选项",
                     style = MaterialTheme.typography.titleLarge,
-                    color = DesignTokens.Ink.primary,
+                    color = DesignTokens.inkPrimary,
                     modifier = Modifier.weight(1f),
                 )
                 Surface(
                     onClick = onDismiss,
                     shape = WCapsule,
-                    color = accentContainer(MaterialTheme.colorScheme.primary, DesignTokens.Surface.highest),
+                    color = accentContainer(MaterialTheme.colorScheme.primary, PrismColor.iconContainer()),
                     contentColor = accentBright(MaterialTheme.colorScheme.primary),
                 ) {
                     Text(
@@ -669,7 +631,7 @@ private fun WheelEditorSheet(
             Text(
                 "扇区等分；权重 1–${WHEEL_MAX_WEIGHT} 只改变命中概率",
                 style = MaterialTheme.typography.bodySmall,
-                color = DesignTokens.Ink.secondary,
+                color = DesignTokens.inkSecondary,
             )
             Spacer(Modifier.height(DesignTokens.Space.sm))
             LazyColumn(
@@ -705,8 +667,8 @@ private fun WheelEditorSheet(
                         },
                         enabled = ws.count < WHEEL_MAX_OPTIONS,
                         shape = WCapsule,
-                        color = DesignTokens.Surface.highest,
-                        contentColor = if (ws.count < WHEEL_MAX_OPTIONS) DesignTokens.Ink.primary else DesignTokens.Ink.muted,
+                        color = PrismColor.iconContainer(),
+                        contentColor = if (ws.count < WHEEL_MAX_OPTIONS) DesignTokens.inkPrimary else DesignTokens.inkMuted,
                         modifier = Modifier
                             .fillMaxWidth()
                             .semantics { contentDescription = "添加选项" },
@@ -747,7 +709,7 @@ private fun WheelEditorRow(
     val focus = remember { FocusRequester() }
     Surface(
         shape = WShapeMd,
-        color = DesignTokens.Surface.highest,
+        color = PrismColor.glassRaised(),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
@@ -770,7 +732,7 @@ private fun WheelEditorRow(
                 },
                 singleLine = true,
                 isError = text.isNotBlank() && normalizeWheelLabel(text).isEmpty(),
-                placeholder = { Text("选项 ${index + 1}", style = MaterialTheme.typography.bodyMedium, color = DesignTokens.Ink.muted) },
+                placeholder = { Text("选项 ${index + 1}", style = MaterialTheme.typography.bodyMedium, color = DesignTokens.inkMuted) },
                 textStyle = MaterialTheme.typography.bodyMedium,
                 shape = WShapeXs,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -782,12 +744,12 @@ private fun WheelEditorRow(
             )
             // weight stepper: - / xN / +
             IconButton(onClick = { onWeight(-1) }, enabled = option.weight > 1, modifier = Modifier.size(34.dp)) {
-                Text("−", style = MaterialTheme.typography.titleMedium, color = DesignTokens.Ink.primary)
+                Text("−", style = MaterialTheme.typography.titleMedium, color = DesignTokens.inkPrimary)
             }
             Text(
                 "×${option.weight}",
-                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                color = if (option.weight > 1) accentBright(MaterialTheme.colorScheme.primary) else DesignTokens.Ink.secondary,
+                style = MaterialTheme.typography.labelLarge.mono(),
+                color = if (option.weight > 1) accentBright(MaterialTheme.colorScheme.primary) else DesignTokens.inkSecondary,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.width(32.dp),
             )
@@ -801,7 +763,7 @@ private fun WheelEditorRow(
                     .size(34.dp)
                     .semantics { contentDescription = "删除第 ${index + 1} 项" },
             ) {
-                Text("×", style = MaterialTheme.typography.titleMedium, color = if (canDelete) DesignTokens.Ink.primary else DesignTokens.Ink.muted.copy(alpha = 0.4f))
+                Text("×", style = MaterialTheme.typography.titleMedium, color = if (canDelete) DesignTokens.inkPrimary else DesignTokens.inkMuted.copy(alpha = 0.4f))
             }
         }
     }

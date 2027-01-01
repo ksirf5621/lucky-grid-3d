@@ -32,6 +32,9 @@
 mod config;
 mod design;
 mod gfx;
+mod glass;
+mod hct;
+mod prism;
 mod icons;
 mod mesh;
 mod style;
@@ -56,7 +59,10 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 use config::Preferences;
 use design::*;
-use gfx::{FrameData, Globals, GlowInstance, Renderer, SceneInstance, SceneKind, WheelInstance};
+use gfx::{
+    glass_plan, FrameData, GlassPane, Globals, GlowInstance, Renderer, SceneInstance, SceneKind,
+    WheelInstance,
+};
 use icons::Icon;
 use text::{Align, FontStyle, TextSystem};
 
@@ -265,7 +271,7 @@ fn is_drawn_tile(drawn: &[bool], selected: Option<usize>, phase: Phase, i: usize
     drawn && !rolling
 }
 
-use style::{hash01, hex, rgb_hex, rgb_hex3, smooth01};
+use style::{hash01, hex, rgb_hex3, smooth01};
 
 // ---------------------------------------------------------------------------
 // Monet-style accent derivation (Material You / FLClash seed-colour approach)
@@ -280,6 +286,166 @@ use config::ACCENT_PRESETS;
 
 const ACCENT_SEEDS: [u32; 5] = [0xf4b45f, 0x4f8cff, 0x3fbf8a, 0x9b78ff, 0xf25f8c];
 const AUTO_SEEDS: [u32; 6] = [0x5b8cff, 0x38b6a0, 0xc777ff, 0xff7a5c, 0x4fa6ff, 0xe9b44c];
+
+/// FlClash's default seed (`defaultPrimaryColor`); the first accent preset.
+const FLCLASH_SEED: u32 = 0xFFF44847;
+
+/// The resolved prism_ui theme for one frame: the seeded HCT `ColorScheme`
+/// (with the pure-black and elevated transforms), the colour style, the
+/// accent seed and the Liquid Glass mode. Every UI colour reads this.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ResolvedPrism {
+    scheme: prism::Scheme,
+    style: prism::ColorStyle,
+    seed: u32,
+    liquid_glass: u8,
+}
+
+impl ResolvedPrism {
+    fn dark(&self) -> bool {
+        self.scheme.dark
+    }
+    /// Liquid Glass is on for the standard tier and above.
+    fn glass(&self) -> bool {
+        self.liquid_glass >= 1
+    }
+}
+
+/// Resolve the theme from the preferences: the seed (the `active_seed`),
+/// the style (`color_style`), the light/dark mode and the pure-black flag:
+/// `seeded_scheme(seed, dark, style).toPureBlack(pure_black)`, as FlClash's
+/// `genColorScheme` does.
+fn resolve_prism(
+    seed: u32,
+    light: bool,
+    style_u8: u8,
+    pure_black: bool,
+    liquid_glass: u8,
+) -> ResolvedPrism {
+    let style = prism::ColorStyle::from_u8(style_u8);
+    let dark = !light;
+    let mut scheme = prism::seeded_scheme(seed | 0xFF00_0000, dark, style);
+    if pure_black && dark {
+        scheme = scheme.pure_black();
+    }
+    ResolvedPrism { scheme, style, seed: seed | 0xFF00_0000, liquid_glass: liquid_glass.min(2) }
+}
+
+impl ResolvedPrism {
+    /// Build from the raw parts the UI snapshot carries.
+    fn from_snapshot(seed: u32, light: bool, style_u8: u8, pure_black: bool, liquid_glass: u8) -> ResolvedPrism {
+        resolve_prism(seed, light, style_u8, pure_black, liquid_glass)
+    }
+}
+
+/// sRGB triple of an ARGB role.
+fn rgb3(argb: u32) -> [f32; 3] {
+    prism::argb_rgb(argb)
+}
+/// Straight RGBA of an ARGB role at alpha `a`.
+fn rgba3(argb: u32, a: f32) -> [f32; 4] {
+    prism::with_alpha(argb, a)
+}
+/// Opaque RGBA of an ARGB role.
+fn rgba1(argb: u32) -> [f32; 4] {
+    prism::argb_rgba(argb | 0xFF00_0000)
+}
+
+impl ResolvedPrism {
+    pub fn surface_page(&self) -> [f32; 3] {
+        prism::argb_rgb(prism::SurfaceLevel::Page.color_of(&self.scheme))
+    }
+    pub fn surface_card(&self) -> [f32; 3] {
+        prism::argb_rgb(prism::SurfaceLevel::Card.color_of(&self.scheme))
+    }
+    pub fn surface_block(&self) -> [f32; 3] {
+        prism::argb_rgb(prism::SurfaceLevel::Block.color_of(&self.scheme))
+    }
+    pub fn surface_inset(&self) -> [f32; 3] {
+        prism::argb_rgb(prism::SurfaceLevel::Inset.color_of(&self.scheme))
+    }
+    pub fn surface_floating(&self) -> [f32; 3] {
+        prism::argb_rgb(prism::SurfaceLevel::floating_of(&self.scheme).color_of(&self.scheme))
+    }
+    pub fn chrome_surface(&self) -> [f32; 3] {
+        prism::argb_rgb(prism::SurfaceLevel::chrome_surface(&self.scheme))
+    }
+    /// Canvas behind the 3D stage: SurfaceLevel.page.
+    pub fn surface_lowest(&self) -> [f32; 3] {
+        self.surface_page()
+    }
+    pub fn surface_low(&self) -> [f32; 3] {
+        self.surface_page()
+    }
+    /// The desk card: SurfaceLevel.card.
+    pub fn surface_container(&self) -> [f32; 3] {
+        self.surface_card()
+    }
+    /// Raised grouped surface: SurfaceLevel.block.
+    pub fn surface_high(&self) -> [f32; 3] {
+        self.surface_block()
+    }
+    /// Inset / grouped row: SurfaceLevel.inset.
+    pub fn surface_highest(&self) -> [f32; 3] {
+        self.surface_inset()
+    }
+    pub fn surface_bright(&self) -> [f32; 3] {
+        prism::argb_rgb(self.scheme.surface_bright)
+    }
+    pub fn ink_primary(&self) -> [f32; 4] {
+        rgba1(self.scheme.on_surface)
+    }
+    pub fn ink_secondary(&self) -> [f32; 4] {
+        rgba1(self.scheme.on_surface_variant)
+    }
+    pub fn ink_muted(&self) -> [f32; 4] {
+        // outline reads as the muted third ink of prism_ui
+        rgba1(self.scheme.outline)
+    }
+    pub fn outline(&self) -> [f32; 4] {
+        rgba1(self.scheme.outline)
+    }
+    pub fn outline_variant(&self) -> [f32; 4] {
+        rgba1(self.scheme.outline_variant)
+    }
+    pub fn danger(&self) -> [f32; 4] {
+        rgba1(self.scheme.destructive())
+    }
+    pub fn on_accent(&self) -> [f32; 4] {
+        rgba1(self.scheme.on_primary)
+    }
+    pub fn scrim(&self) -> [f32; 4] {
+        rgba3(self.scheme.scrim, self.scheme.scrim_alpha())
+    }
+    pub fn glass_card(&self) -> [f32; 4] {
+        // prism_ui glass_fill: the tint the Liquid Glass styles use
+        glass::glass_fill(&self.scheme)
+    }
+    pub fn glass_raised(&self) -> [f32; 4] {
+        rgba1(self.scheme.surface_container_high)
+    }
+    pub fn glass_sheet(&self) -> [f32; 4] {
+        rgba1(self.scheme.surface_container_high)
+    }
+    pub fn glass_border(&self) -> [f32; 4] {
+        prism::with_alpha(self.scheme.outline_variant, 0.6)
+    }
+    pub fn divider(&self) -> [f32; 4] {
+        rgba3(self.scheme.outline_variant, if self.dark() { 0.5 } else { 0.35 })
+    }
+    pub fn segment_track(&self) -> [f32; 4] {
+        rgba1(self.scheme.surface_container_highest)
+    }
+    pub fn accent_container(&self, _accent: [f32; 3]) -> [f32; 3] {
+        prism::argb_rgb(self.scheme.primary_container)
+    }
+    pub fn accent_bright(&self, _accent: [f32; 3]) -> [f32; 4] {
+        rgba1(self.scheme.on_primary_container)
+    }
+}
+
+/// prism_ui `density` isn't used; layouts stay the project's own.
+fn _unused(_: f32) {}
 
 
 
@@ -323,22 +489,12 @@ pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
     [(r + m).clamp(0.0, 1.0), (g + m).clamp(0.0, 1.0), (b + m).clamp(0.0, 1.0)]
 }
 
-/// Material You style tonal derivation: take the seed colour, keep its hue
-/// (shifted a little toward a calm "primary" tone), clamp saturation into the
-/// soft range Material 3 uses for accents, and lift the tone so the accent
-/// works as a dark-theme primary: bright enough for fills, readable on ink.
+/// prism_ui accent of a seed: the `seededColorScheme` primary role in the
+/// dark theme, vivid style (the desktop accent is the dark-theme accent, as
+/// FlClash's default palette is). The chart/sector/gradient helpers that
+/// also take arbitrary signs and parse user hex strings use this.
 pub fn monet_accent_from_seed(seed: u32) -> [f32; 3] {
-    let (h, s, l) = rgb_to_hsl(rgb_hex(seed));
-    let sat = s.clamp(0.42, 0.72) * 0.92;
-    let light = if l < 0.5 { 0.66 } else { 0.74 };
-    let mut out = hsl_to_rgb(h + 0.012, sat, light);
-    // if the derived colour is too dark or too pale to read as a button fill,
-    // nudge it back into the usable band
-    let (_, s2, l2) = rgb_to_hsl(out);
-    if l2 < 0.50 || l2 > 0.86 {
-        out = hsl_to_rgb(h, s2.max(0.4), light.clamp(0.60, 0.78));
-    }
-    out
+    prism::argb_rgb(prism::seeded_scheme(seed | 0xFF00_0000, true, prism::ColorStyle::Vivid).primary)
 }
 
 /// Read the desktop's GNOME accent-color preference (Linux) if it exists.
@@ -545,6 +701,8 @@ enum UiAction {
     ResetRound,
     /// Opens / closes the aggregated preferences sheet.
     TogglePrefs,
+    /// FlClash-style light/dark switch in the preferences sheet.
+    ToggleTheme,
     /// Preferences sheet: the switch inside it.
     ToggleNoRepeat,
     ToggleReducedMotion,
@@ -552,6 +710,12 @@ enum UiAction {
     ToggleAccent,
     /// Preferences sheet: pick one of the accent presets.
     AccentPreset(usize),
+    /// Preferences sheet: prism_ui ColorStyle (vivid / tinted / soft / monochrome).
+    ColorStyle(usize),
+    /// Preferences sheet: prism_ui toPureBlack switch (dark mode only).
+    TogglePureBlack,
+    /// Preferences sheet: Liquid Glass tier (none / standard / ultra).
+    LiquidGlass(usize),
     /// Preferences sheet: close button / scrim.
     ClosePrefs,
     ResetCamera,
@@ -604,8 +768,15 @@ fn tab_order(prefs_open: bool, restore_ok: bool) -> Vec<UiAction> {
             UiAction::ToggleNoRepeat,
             UiAction::ToggleReducedMotion,
             UiAction::ToggleAccent,
+            UiAction::TogglePureBlack,
             UiAction::ClosePrefs,
         ];
+        for k in 0..4 {
+            v.push(UiAction::ColorStyle(k));
+        }
+        for k in 0..3 {
+            v.push(UiAction::LiquidGlass(k));
+        }
         for k in 0..config::ACCENT_PRESETS {
             v.push(UiAction::AccentPreset(k));
         }
@@ -1221,6 +1392,11 @@ impl WheelView {
 #[derive(Clone)]
 struct UiSnapshot {
     time: f32,
+    /// View size in device px (the renderer's target) and the scale used to
+    /// plan the Liquid Glass capture for this frame's panes.
+    view_w: u32,
+    view_h: u32,
+    glass_scale: f32,
     phase: Phase,
     range: Range,
     selected_value: Option<usize>,
@@ -1241,9 +1417,19 @@ struct UiSnapshot {
     prefs_hovered: Option<UiAction>,
     accent_on: bool,
     accent_preset: u8,
-    accent_seed_hex: String,
-    toggle_t: [[f32; 2]; 3], // per toggle: knob travel 0..1, press squash 0..1
+    /// The seed colour the prism scheme is seeded from (0xRRGGBB).
+    prism_seed: u32,
+    light_theme: bool,
+    /// prism_ui ColorStyle (0 vivid, 1 tinted, 2 soft, 3 monochrome).
+    color_style: u8,
+    pure_black: bool,
+    /// Liquid Glass mode: 0 none, 1 standard, 2 ultra.
+    liquid_glass: u8,
+    topbar_collapse: f32,
+    toggle_t: [[f32; 2]; 4], // per toggle: knob travel 0..1, press squash 0..1 (3 toggles + theme)
     preset_t: [f32; 6],      // per accent preset: selection ease 0..1
+    style_t: [f32; 4],       // per color style option: selection ease 0..1
+    glass_t: [f32; 3],       // per liquid glass option: selection ease 0..1
     /// Logical rect of the preferences sheet this frame (set by `draw_ui`,
     /// read back by `App::action_at` to swallow clicks on the sheet body).
     sheet_rect: std::cell::Cell<Option<[f32; 4]>>,
@@ -1415,6 +1601,8 @@ struct App {
     // the instance list only changes while something animates; upload only then
     scene_dirty: bool,
     instances_scratch: Vec<SceneInstance>,
+    /// Liquid Glass panes recorded by the last UI draw, handed to the frame.
+    glass_scratch: Vec<GlassPane>,
 
     shift_held: bool,
     reduced_motion: bool,
@@ -1434,6 +1622,17 @@ struct App {
     prefs_open: bool,
     prefs_t: f32,
     prefs_hovered: Option<UiAction>,
+    /// FlClash-style theme mode (0 system, 1 dark, 2 light) + resolved theme.
+    theme_mode: u8,
+    /// prism_ui ColorStyle (0 vivid, 1 tinted, 2 soft, 3 monochrome).
+    color_style: u8,
+    /// prism_ui toPureBlack (dark mode only).
+    pure_black: bool,
+    /// Liquid Glass mode (0 none, 1 standard, 2 ultra).
+    liquid_glass: u8,
+    theme: style::Theme,
+    /// Collapsing top bar progress 0 (expanded) .. 1 (compact).
+    topbar_collapse: f32,
     /// Logical rect of the preferences sheet drawn last frame.
     ui_snap_rect: std::cell::Cell<Option<[f32; 4]>>,
     /// Keyboard focus (Tab / arrow keys) — the focused control shows the 2 px ring.
@@ -1444,9 +1643,11 @@ struct App {
     key_nav: bool,
     /// Per-toggle animation channels (no-repeat, reduced motion, accent):
     /// knob travel 0..1 and press squash 0..1.
-    toggle_t: [[f32; 2]; 3],
+    toggle_t: [[f32; 2]; 4],
     /// Per-accent-preset selection ease 0..1.
     preset_t: [f32; 6],
+    style_t: [f32; 4],
+    glass_t: [f32; 3],
     /// GNOME accent seed cached at startup (Linux, auto preset only).
     gnome_seed: Option<u32>,
     /// Where preferences are loaded from / saved to (see `config.rs`).
@@ -1574,6 +1775,7 @@ impl App {
             view_dist: 0.0,
             scene_dirty: true,
             instances_scratch: Vec::new(),
+            glass_scratch: Vec::new(),
             shift_held: false,
             reduced_motion: reduced_motion_env || prefs.reduced_motion,
             reduced_motion_env,
@@ -1586,12 +1788,20 @@ impl App {
             prefs_open: false,
             prefs_t: 0.0,
             prefs_hovered: None,
+            theme_mode: prefs.theme_mode.min(2),
+            color_style: prefs.color_style.min(3),
+            pure_black: prefs.pure_black,
+            liquid_glass: prefs.liquid_glass.min(2),
+            theme: style::Theme::DARK,
+            topbar_collapse: 0.0,
             ui_snap_rect: std::cell::Cell::new(None),
             focus: None,
             key_mods: ModifiersState::empty(),
             key_nav: false,
-            toggle_t: [[0.0; 2]; 3],
+            toggle_t: [[0.0; 2]; 4],
             preset_t: [0.0; 6],
+            style_t: [0.0; 4],
+            glass_t: [0.0; 3],
             gnome_seed: if cfg!(target_os = "linux") { gnome_accent_seed() } else { None },
             config_path,
             prefs_dirty: false,
@@ -1618,6 +1828,13 @@ impl App {
             pop_scale: 1.0,
             pop_vel: 0.0,
         };
+        // Resolve the theme (0 system / 1 dark / 2 light). The desktop has no
+        // system theme hook beyond the LUCKY_THEME override; system defaults dark.
+        let system_light = std::env::var("LUCKY_THEME")
+            .map(|v| v.trim().eq_ignore_ascii_case("light"))
+            .unwrap_or(false);
+        app.theme = style::Theme::from_mode(app.theme_mode, system_light);
+        app.refresh_accent();
         app.rebuild_tiles();
         if app.mode == Mode::Wheel {
             app.apply_camera_table();
@@ -1633,10 +1850,14 @@ impl App {
         app.toggle_t[0][0] = if app.no_repeat { 1.0 } else { 0.0 };
         app.toggle_t[1][0] = if app.reduced_motion { 1.0 } else { 0.0 };
         app.toggle_t[2][0] = if app.accent_on { 1.0 } else { 0.0 };
+        app.toggle_t[3][0] = if app.theme.light { 1.0 } else { 0.0 };
         app
     }
 
-    /// The seed colour currently in effect for the accent.
+    /// The seed colour currently in effect for the accent. Preset 0 is the
+    /// FlClash default seed (#F44847); presets 1..4 are blue / green / violet
+    /// / rose; preset 5 is auto (the desktop accent when there is one, else a
+    /// seed rotating each minute).
     fn active_seed(&self) -> u32 {
         if self.accent_preset as usize >= ACCENT_SEEDS.len() {
             // auto / Monet: the desktop accent when there is one, else a
@@ -1647,17 +1868,82 @@ impl App {
             let m = (self.time / 60.0) as usize;
             return AUTO_SEEDS[m % AUTO_SEEDS.len()];
         }
-        self.accent_seed.unwrap_or(ACCENT_SEEDS[self.accent_preset as usize] & 0x00ff_ffff)
+        let base = if self.accent_preset == 0 {
+            FLCLASH_SEED & 0x00ff_ffff
+        } else {
+            ACCENT_SEEDS[self.accent_preset as usize] & 0x00ff_ffff
+        };
+        self.accent_seed.unwrap_or(base)
     }
 
-    /// Resolve the accent colour from the preferences (amber when the Monet
-    /// accent switch is off, else the Monet-derived accent of the seed).
+    /// The seed the prism scheme is seeded from: the active seed while the
+    /// accent switch is on, the classic amber seed when it is off.
+    fn prism_seed(&self) -> u32 {
+        if self.accent_on {
+            self.active_seed() & 0x00ff_ffff
+        } else {
+            0x00F4_B45F
+        }
+    }
+
+    /// Resolve the theme for the current preferences (the HCT seeded scheme
+    /// of prism_ui, shaped by the color style, mode, pure-black and glass).
+    fn resolved_prism(&self) -> ResolvedPrism {
+        resolve_prism(
+            self.prism_seed(),
+            self.theme.light,
+            self.color_style,
+            self.pure_black,
+            self.liquid_glass,
+        )
+    }
+
+    /// Resolve the accent colour from the preferences: the scheme's primary
+    /// role of the seed when the accent switch is on (seededColorScheme's
+    /// accent, the same value its buttons use), the classic amber when off.
     fn refresh_accent(&mut self) {
         self.accent = if self.accent_on {
-            monet_accent_from_seed(self.active_seed())
+            self.accent_for_seed(self.active_seed())
         } else {
             ACCENT_AMBER
         };
+    }
+
+    /// The accent of a seed: `seededColorScheme(seed, dark, style).primary`
+    /// in the active theme (the prism_ui accent role).
+    fn accent_for_seed(&self, seed: u32) -> [f32; 3] {
+        prism::argb_rgb(prism::seeded_scheme(seed | 0xFF00_0000, self.theme.light, prism::ColorStyle::from_u8(self.color_style)).primary)
+    }
+
+    /// Set the prism ColorStyle (0 vivid, 1 tinted, 2 soft, 3 monochrome).
+    fn set_color_style(&mut self, style: u8) {
+        let style = style.min(3);
+        if self.color_style == style {
+            return;
+        }
+        self.color_style = style;
+        self.refresh_accent();
+        self.rebuild_tiles();
+        self.scene_dirty = true;
+        self.mark_prefs_dirty();
+    }
+
+    fn set_pure_black(&mut self, on: bool) {
+        if self.pure_black == on {
+            return;
+        }
+        self.pure_black = on;
+        self.mark_prefs_dirty();
+    }
+
+    /// Set the Liquid Glass mode (0 none, 1 standard, 2 ultra).
+    fn set_liquid_glass(&mut self, mode: u8) {
+        let mode = mode.min(2);
+        if self.liquid_glass == mode {
+            return;
+        }
+        self.liquid_glass = mode;
+        self.mark_prefs_dirty();
     }
 
     fn set_accent_on(&mut self, on: bool) {
@@ -1677,7 +1963,8 @@ impl App {
         }
         self.accent_preset = idx as u8;
         self.accent_seed = if idx < ACCENT_SEEDS.len() {
-            Some(ACCENT_SEEDS[idx])
+            // preset 0 is FlClash's default seed
+            Some(if idx == 0 { FLCLASH_SEED } else { ACCENT_SEEDS[idx] })
         } else {
             None
         };
@@ -1688,6 +1975,25 @@ impl App {
         self.refresh_accent();
         self.mark_prefs_dirty();
     }
+
+    /// FlClash-style theme mode setter: 0 system, 1 dark, 2 light. Rebuilds
+    /// the tile palette and repaints the stage in the new theme.
+    fn set_theme_mode(&mut self, mode: u8) {
+        let m = mode.min(2);
+        if self.theme_mode == m {
+            return;
+        }
+        self.theme_mode = m;
+        let system_light = std::env::var("LUCKY_THEME")
+            .map(|v| v.trim().eq_ignore_ascii_case("light"))
+            .unwrap_or(false);
+        self.theme = style::Theme::from_mode(m, system_light);
+        self.refresh_accent();
+        self.rebuild_tiles();
+        self.scene_dirty = true;
+        self.mark_prefs_dirty();
+    }
+
 
     fn is_rolling(&self) -> bool {
         match self.mode {
@@ -1776,6 +2082,10 @@ impl App {
             wheel: self.wheel.clone(),
             wheel_history: self.wheel_history.clone(),
             pointer_style: if self.pointer_style == PointerStyle::Cone { 1 } else { 0 },
+            theme_mode: self.theme_mode,
+            color_style: self.color_style,
+            pure_black: self.pure_black,
+            liquid_glass: self.liquid_glass,
         }
     }
 
@@ -2018,14 +2328,25 @@ impl App {
         self.cols = cols;
         self.rows = rows;
         let mut rng = rand::thread_rng();
-        // A small palette of cool slate blues so the board does not look flat.
-        let palette = [
-            hex("#45464c"),
-            hex("#4b4c52"),
-            hex("#414248"),
-            hex("#505157"),
-            hex("#46474d"),
-        ];
+        // A small palette of cool slate blues so the board does not look flat
+        // (dark theme); the light theme swaps in paper-white card tones.
+        let palette: [[f32; 3]; 5] = if self.theme.light {
+            [
+                hex("#fbfaf7"),
+                hex("#f4f2ee"),
+                hex("#f7f4ef"),
+                hex("#fffcfa"),
+                hex("#f1efeb"),
+            ]
+        } else {
+            [
+                hex("#45464c"),
+                hex("#4b4c52"),
+                hex("#414248"),
+                hex("#505157"),
+                hex("#46474d"),
+            ]
+        };
         let now = self.time;
         let reduced = self.reduced_motion;
         // the intro wave sweeps the board in ~1.2 s whatever its size (a fixed
@@ -2658,7 +2979,11 @@ impl App {
                     | UiAction::ToggleNoRepeat
                     | UiAction::ToggleReducedMotion
                     | UiAction::ToggleAccent
+                    | UiAction::ToggleTheme
                     | UiAction::AccentPreset(_)
+                    | UiAction::ColorStyle(_)
+                    | UiAction::TogglePureBlack
+                    | UiAction::LiquidGlass(_)
             )
         {
             return;
@@ -2763,7 +3088,14 @@ impl App {
                 self.set_reduced_motion(on);
             }
             UiAction::ToggleAccent => self.set_accent_on(!self.accent_on),
+            UiAction::ToggleTheme => {
+                // two-state switch on the sheet: dark <-> light
+                self.set_theme_mode(if self.theme.light { 1 } else { 2 });
+            }
             UiAction::AccentPreset(i) => self.set_accent_preset(i),
+            UiAction::ColorStyle(i) => self.set_color_style(i as u8),
+            UiAction::TogglePureBlack => self.set_pure_black(!self.pure_black),
+            UiAction::LiquidGlass(i) => self.set_liquid_glass(i as u8),
             UiAction::ResetCamera => self.camera.reset(),
             UiAction::Quit => exit_loop.exit_loop(event_loop),
             UiAction::MinDec | UiAction::MinInc | UiAction::MaxDec | UiAction::MaxInc => {
@@ -3752,6 +4084,26 @@ impl App {
         if self.prefs_dirty && self.time - self.prefs_last_save >= 0.35 {
             self.save_prefs();
         }
+        // ---- FlClash-style collapsing top bar: collapse while prefs are open
+        let bar_target = if self.prefs_open { 1.0 } else { 0.0 };
+        let bar_rate = if bar_target > self.topbar_collapse { EASE_SHEET_IN } else { EASE_SHEET_OUT };
+        self.topbar_collapse += (bar_target - self.topbar_collapse) * (1.0 - (-dt * bar_rate).exp());
+        if (self.topbar_collapse - bar_target).abs() < 0.002 {
+            self.topbar_collapse = bar_target;
+        }
+        // theme mode 0 (system) follows LUCKY_THEME; explicit modes hold
+        if self.theme_mode == 0 {
+            let system_light = std::env::var("LUCKY_THEME")
+                .map(|v| v.trim().eq_ignore_ascii_case("light"))
+                .unwrap_or(false);
+            let want = style::Theme::from_mode(0, system_light);
+            if want != self.theme {
+                self.theme = want;
+                self.refresh_accent();
+                self.rebuild_tiles();
+                self.scene_dirty = true;
+            }
+        }
 
         // ---- pointer feedback, stepper auto-repeat, result pop spring
         let (lx, ly) = self.cursor_logical();
@@ -3813,7 +4165,11 @@ impl App {
                     UiAction::ToggleNoRepeat
                         | UiAction::ToggleReducedMotion
                         | UiAction::ToggleAccent
+                        | UiAction::ToggleTheme
                         | UiAction::AccentPreset(_)
+                        | UiAction::ColorStyle(_)
+                        | UiAction::TogglePureBlack
+                        | UiAction::LiquidGlass(_)
                         | UiAction::ClosePrefs
                         | UiAction::TogglePrefs
                 )
@@ -3825,15 +4181,17 @@ impl App {
             if self.no_repeat { 1.0 } else { 0.0 },
             if self.reduced_motion { 1.0 } else { 0.0 },
             if self.accent_on { 1.0 } else { 0.0 },
+            if self.theme.light { 1.0 } else { 0.0 },
         ];
         let toggle_actions = [
             UiAction::ToggleNoRepeat,
             UiAction::ToggleReducedMotion,
             UiAction::ToggleAccent,
+            UiAction::ToggleTheme,
         ];
         // knobs glide with a soft ease; a pressed switch squashes briefly
         let knob_rate = if self.reduced_motion { EASE_TOGGLE_REDUCED } else { EASE_TOGGLE };
-        for k in 0..3 {
+        for k in 0..4 {
             let target = toggle_targets[k];
             let x = self.toggle_t[k][0];
             let nx = x + (target - x) * (1.0 - (-dt * knob_rate).exp());
@@ -3850,13 +4208,23 @@ impl App {
             let nx = x + (target - x) * (1.0 - (-dt * EASE_PRESET).exp());
             self.preset_t[k] = if (nx - target).abs() < 0.002 { target } else { nx };
         }
-        // the auto (Monet) preset rotates its seed with the minute
+        // prism_ui ColorStyle and Liquid Glass tier selection eases
+        for k in 0..4 {
+            let target = if self.color_style as usize == k { 1.0 } else { 0.0 };
+            let x = self.style_t[k];
+            let nx = x + (target - x) * (1.0 - (-dt * EASE_PRESET).exp());
+            self.style_t[k] = if (nx - target).abs() < 0.002 { target } else { nx };
+        }
+        for k in 0..3 {
+            let target = if self.liquid_glass as usize == k { 1.0 } else { 0.0 };
+            let x = self.glass_t[k];
+            let nx = x + (target - x) * (1.0 - (-dt * EASE_PRESET).exp());
+            self.glass_t[k] = if (nx - target).abs() < 0.002 { target } else { nx };
+        }
+        // the auto preset rotates its seed with the minute (prism_ui accent:
+        // the seeded scheme's primary in the active theme)
         if self.accent_on && self.accent_preset as usize >= ACCENT_SEEDS.len() {
-            let want = if self.gnome_seed.is_some() {
-                monet_accent_from_seed(self.active_seed())
-            } else {
-                monet_accent_from_seed(AUTO_SEEDS[((now / 60.0) as usize) % AUTO_SEEDS.len()])
-            };
+            let want = self.accent_for_seed(self.active_seed());
             if (want[0] - self.accent[0]).abs() + (want[1] - self.accent[1]).abs() + (want[2] - self.accent[2]).abs() > 0.004 {
                 self.accent = want;
             }
@@ -3966,6 +4334,7 @@ impl App {
                 ],
                 key_dir: [-0.42, 0.84, 0.52, 0.0],
                 accent: [self.accent[0], self.accent[1], self.accent[2], 1.0],
+                light: [if self.theme.light { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             };
             // logical-pixel framing for the UI pass: the wheel's top centre
             // and the screen radius of its rim (the labels are placed in the
@@ -4013,10 +4382,12 @@ impl App {
                 glows,
                 wheel: vec![wi],
                 upload_instances: true,
+                glass: std::mem::take(&mut self.glass_scratch),
+                scale: self.scale_factor.max(0.01),
             };
         }
         instances.reserve(count + 1);
-        let board = rgb_hex3(0x1b1b1e);
+        let board = if self.theme.light { rgb_hex3(0xd9d4cf) } else { rgb_hex3(0x1b1b1e) };
         instances.push(SceneInstance {
             pos_h: [0.0, -BOARD_HEIGHT, 0.0, BOARD_HEIGHT],
             dims: [bw, bd, 0.0, 0.0],
@@ -4064,6 +4435,7 @@ impl App {
             ],
             key_dir: [-0.42, 0.84, 0.52, 0.0],
             accent: [self.accent[0], self.accent[1], self.accent[2], 1.0],
+            light: [if self.theme.light { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
         };
 
         // ---- additive glow billboards: highlight bloom + drifting dust motes
@@ -4126,6 +4498,8 @@ impl App {
             glows,
             wheel: Vec::new(),
             upload_instances: std::mem::take(&mut self.scene_dirty),
+            glass: std::mem::take(&mut self.glass_scratch),
+            scale: self.scale_factor.max(0.01),
         }
     }
 
@@ -4217,8 +4591,16 @@ impl App {
     /// Snapshot of everything the UI pass reads (shared by redraw and the
     /// headless frame dump).
     fn snapshot(&self) -> UiSnapshot {
+        let (view_w, view_h) = self
+            .renderer
+            .as_ref()
+            .map(|r| r.size())
+            .unwrap_or((1280, 800));
         UiSnapshot {
         time: self.time,
+        view_w,
+        view_h,
+        glass_scale: self.scale_factor.max(0.01),
         phase: self.phase,
         range: self.range,
         selected_value: self.selected.map(|i| self.range.value(i)),
@@ -4245,12 +4627,16 @@ impl App {
         prefs_hovered: self.prefs_hovered,
         accent_on: self.accent_on,
         accent_preset: self.accent_preset,
-        accent_seed_hex: self
-            .accent_seed
-            .map(|c| format!("#{c:06x}"))
-            .unwrap_or_else(|| "auto".to_string()),
+        prism_seed: self.prism_seed(),
+        light_theme: self.theme.light,
+        color_style: self.color_style,
+        pure_black: self.pure_black,
+        liquid_glass: self.liquid_glass,
+        topbar_collapse: self.topbar_collapse,
         toggle_t: self.toggle_t,
         preset_t: self.preset_t,
+        style_t: self.style_t,
+        glass_t: self.glass_t,
         sheet_rect: std::cell::Cell::new(None),
         focus: self.focus,
         mode: self.mode,
@@ -4300,11 +4686,13 @@ impl App {
 
         let renderer = self.renderer.as_mut().unwrap();
         renderer.text.begin_frame();
-        let hits = draw_ui(&mut renderer.text, &ui, w as f32, h as f32);
+        let (hits, glass) = draw_ui_glass(&mut renderer.text, &ui, w as f32, h as f32);
+        frame.glass = glass;
         self.ui_snap_rect.set(ui.sheet_rect.get());
         if let Err(err) = renderer.render(&frame) {
             log::error!("render error: {err:#}");
         }
+        self.glass_scratch = std::mem::take(&mut frame.glass);
         // recycle the instance buffer for the next frame
         frame.instances.clear();
         self.instances_scratch = std::mem::take(&mut frame.instances);
@@ -4360,6 +4748,8 @@ struct DrawUi<'a> {
     cjk: bool,
     zoom: f32,
     acc: [f32; 3],
+    /// Liquid Glass panes recorded during this draw, in draw order.
+    glass: &'a mut Vec<GlassPane>,
     /// pure-logic layout tests only: captures the dock geometry
     #[cfg(test)]
     geom: Option<&'a std::cell::RefCell<DockGeom>>,
@@ -4427,6 +4817,118 @@ impl<'a> DrawUi<'a> {
         let s = self.s;
         self.text.rounded_outline(x * s, y * s, w * s, h * s, r * s, thick * s, c);
     }
+    /// Draw a floating surface as a prism_ui Liquid Glass pane: the glass
+    /// pass (capture, blur, the shader's refraction / tint / rim / hairline)
+    /// replaces the flat fill; returns true when recorded. When Liquid Glass
+    /// is off (mode `none`) or the pane is transparent, nothing is recorded
+    /// and the caller draws its tonal fill.
+    fn glass_surface(
+        &mut self,
+        rect: [f32; 4],
+        corners: glass::Corners,
+        style: &glass::GlassStyle,
+        rim: Option<glass::RimParams>,
+        alpha: f32,
+    ) -> bool {
+        let th = self.th();
+        if !th.glass() || alpha <= 0.001 {
+            return false;
+        }
+        // FlClash's Liquid Glass fades in with the sheet slide
+        let mut st = *style;
+        st.tint[3] *= alpha.clamp(0.0, 1.0);
+        self.glass_pane(rect, corners, &st, rim);
+        true
+    }
+    /// Record a prism_ui Liquid Glass pane for the renderer: `rect` is the
+    /// pane in dp, `r` its corner radius (dp), `style` a `LiquidGlassStyle`
+    /// preset resolved for the active scheme, `rim` the optional shine rim.
+    /// The uniforms follow the capture plan the renderer runs for this
+    /// frame's panes (shared through `gfx::glass_plan`), so the pane samples
+    /// the downscaled, blurred backdrop the renderer captured.
+    #[allow(clippy::too_many_arguments)]
+    fn glass_pane(
+        &mut self,
+        rect: [f32; 4],
+        corners: glass::Corners,
+        style: &glass::GlassStyle,
+        rim: Option<glass::RimParams>,
+    ) {
+        // quality tiers: standard hides the dispersion and folds the haze
+        // into the blur; ultra keeps prism_ui's presets as written.
+        let style = if self.ui.liquid_glass >= 2 { *style } else { style.standard_tier() };
+        let style = &style;
+        let view_px = (self.ui.view_w, self.ui.view_h);
+        let scale = self.ui.glass_scale.max(0.01);
+        // the plan depends on the largest blur among the frame's panes; this
+        // pane's own blur is a lower bound (the renderer recomputes the exact
+        // plan from every pane's style for the capture and blur)
+        let plan = glass_plan(view_px, scale, &[[style.blur.max(2.5), 0.0, 0.0, 0.0]])
+            .unwrap_or(gfx::GlassPlan { divisor: 1.0, px_per_dp: scale, size: view_px, sigma: 0.0 });
+        let uniforms = glass::GlassUniforms::build(
+            rect,
+            [plan.size.0 as f32, plan.size.1 as f32],
+            plan.px_per_dp,
+            scale,
+            corners,
+            style,
+            rim,
+        );
+        self.glass.push(GlassPane {
+            rect,
+            style: [style.blur, style.rim_blur, style.dispersion, style.refraction],
+            uniforms: uniforms.f,
+        });
+    }
+    /// FlClash-style active theme (dark by default; light via the prefs switch).
+    fn th(&self) -> ResolvedPrism {
+        ResolvedPrism::from_snapshot(
+            self.ui.prism_seed,
+            self.ui.light_theme,
+            self.ui.color_style,
+            self.ui.pure_black,
+            self.ui.liquid_glass,
+        )
+    }
+    /// Glass card fill (translucent raised surface over the desk).
+    fn glass_card(&self, a: f32) -> [f32; 4] {
+        let mut c = self.th().glass_card();
+        c[3] *= a;
+        c
+    }
+    /// Glass hairline border.
+    fn glass_border(&self, a: f32) -> [f32; 4] {
+        let mut c = self.th().glass_border();
+        c[3] *= a;
+        c
+    }
+    /// Current glass card colour as RGB with alpha baked (for blends).
+    fn glass_card_rgb(&self) -> [f32; 3] {
+        let c = self.th().glass_card();
+        [c[0], c[1], c[2]]
+    }
+    /// Accent-container fill tinted by `lift` (hover/press) on the active theme.
+    fn accent_container_ink_fill(&self, lift: f32) -> [f32; 3] {
+        let th = self.th();
+        if !th.dark() {
+            let base = th.accent_container(self.acc);
+            let lit = 0.05 * lift;
+            [(base[0] + lit).min(1.0), (base[1] + lit).min(1.0), (base[2] + lit).min(1.0)]
+        } else {
+            let c = Material::AccentContainer.fill(self.acc, lift);
+            [c[0], c[1], c[2]]
+        }
+    }
+    /// Ink on an accent container: dark accent-bright in light, warm cream in dark.
+    fn accent_ink(&self, accent: [f32; 3]) -> [f32; 3] {
+        let th = self.th();
+        if !th.dark() {
+            let c = th.accent_bright(accent);
+            [c[0], c[1], c[2]]
+        } else {
+            acc_ink_text(accent)
+        }
+    }
 }
 
 /// Stepper geometry: `[-] value [+]` as one recessed capsule.
@@ -4460,7 +4962,8 @@ fn draw_stepper(
 
     // group capsule: recessed well holding both buttons and the field
     let total_w = 2.0 + STEPPER_BTN_W * 2.0 + val_w + SP_XS * 2.0;
-    d.rect(x, y, total_w, STEPPER_H, STEPPER_H * 0.5, rgba(SURF_CONTAINER, 1.0));
+    let well = d.th().surface_container();
+    d.rect(x, y, total_w, STEPPER_H, STEPPER_H * 0.5, rgba(well, 1.0));
 
     let draw_step = |d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, bx: f32, action: UiAction, enabled: bool, icon: Icon| {
         let hover = if enabled { d.hover_amount(action) } else { 0.0 };
@@ -4504,21 +5007,22 @@ fn draw_stepper(
     }
     hits.push((focus, [vx, field_y, vw, field_h]));
     let field_ink = if focused { design::accent_bright(acc) } else { Material::Recessed.ink(acc, 0.0) };
+    let field_ink_t = if focused { d.th().accent_bright(acc) } else { field_ink };
     if focused {
         let buffer = d.ui.edit_buffer.clone();
-        let tw = d.measure(&buffer, TYPE_SUBTITLE, FontStyle::Bold, 0.0);
+        let tw = d.measure(&buffer, TYPE_SUBTITLE, FontStyle::Mono, 0.0);
         let caret_w = 1.6;
         let total = tw + 2.0 + caret_w;
         let start = vx + (vw - total) * 0.5;
         if !buffer.is_empty() {
-            d.text_at(&buffer, start, cy, TYPE_SUBTITLE, FontStyle::Bold, field_ink, Align::Left);
+            d.text_at(&buffer, start, cy, TYPE_SUBTITLE, FontStyle::Mono, field_ink_t, Align::Left);
         }
         if (d.ui.time * 1.7).fract() < 0.62 {
             d.rect(start + tw + 2.0, cy - 9.0, caret_w, 18.0, 0.8, rgba(acc, 1.0));
         }
     } else {
         let label = value.to_string();
-        d.text_at(&label, vx + vw * 0.5, cy, TYPE_SUBTITLE, FontStyle::Bold, field_ink, Align::Center);
+        d.text_at(&label, vx + vw * 0.5, cy, TYPE_SUBTITLE, FontStyle::Mono, field_ink_t, Align::Center);
     }
     draw_step(d, hits, vx + vw + SP_XS, inc, inc_enabled, Icon::Plus);
     let _ = s;
@@ -4555,7 +5059,7 @@ fn draw_primary_button(
     let by = y + inset_y;
     let bw = w - inset_x * 2.0;
     let bh = h - inset_y * 2.0;
-    d.rect(bx, by, bw, bh, RADIUS_FULL, Material::Accent.fill(d.acc, lift));
+    d.rect(bx, by, bw, bh, RADIUS_FULL, themed_material_fill(d, Material::Accent, lift));
     if focused {
         focus_ring(d, x, y, w, h, h * 0.5);
     }
@@ -4565,6 +5069,52 @@ fn draw_primary_button(
 
 /// Secondary capsule with a leading icon: tonal fill, accent-tinted hover.
 #[allow(clippy::too_many_arguments)]
+fn themed_material_fill(d: &DrawUi, m: Material, lift: f32) -> [f32; 4] {
+    let th = d.th();
+    if !!th.dark() {
+        return m.fill(d.acc, lift);
+    }
+    // light theme: raised glass for surface panels, pale accent containers
+    match m {
+        Material::Surface => {
+            let base = th.surface_highest();
+            let c = mix(base, d.acc, HOVER_TINT * lift);
+            let lit = HOVER_LIFT + PRESS_LIFT * lift;
+            [(c[0] + lit).min(1.0), (c[1] + lit).min(1.0), (c[2] + lit).min(1.0), 1.0]
+        }
+        Material::SurfaceRaised => {
+            let c = th.glass_card();
+            [c[0], c[1], c[2], c[3]]
+        }
+        Material::Accent => {
+            let k = 0.90 + 0.10 * lift;
+            [(d.acc[0] * k + 0.04).min(1.0), (d.acc[1] * k + 0.02).min(1.0), (d.acc[2] * k).min(1.0), 1.0]
+        }
+        Material::AccentContainer => {
+            let c = th.accent_container(d.acc);
+            let lit = HOVER_LIFT * lift * 0.5;
+            [(c[0] + lit).min(1.0), (c[1] + lit).min(1.0), (c[2] + lit).min(1.0), 1.0]
+        }
+        Material::Recessed => {
+            let c = th.surface_container();
+            let lit = lift * 0.02;
+            [c[0] + lit, c[1] + lit, c[2] + lit, 1.0]
+        }
+    }
+}
+
+fn themed_material_ink(d: &DrawUi, m: Material, lift: f32) -> [f32; 4] {
+    let th = d.th();
+    if !!th.dark() {
+        return m.ink(d.acc, lift);
+    }
+    match m {
+        Material::Surface | Material::SurfaceRaised | Material::Recessed => th.ink_primary(),
+        Material::Accent => th.on_accent(),
+        Material::AccentContainer => th.accent_bright(d.acc),
+    }
+}
+
 fn draw_secondary_icon(
     d: &mut DrawUi,
     hits: &mut Vec<(UiAction, [f32; 4])>,
@@ -4584,11 +5134,12 @@ fn draw_secondary_icon(
     let lift = if enabled { design::lift(hover, press) } else { 0.0 };
     let inset = press * PRESS_INSET;
     let dim = if enabled { 1.0 } else { DISABLED_DIM };
-    let fill = Material::Surface.fill(d.acc, lift);
+    let fill = themed_material_fill(d, Material::Surface, lift);
     d.rect(x + inset, y + inset, w - inset * 2.0, h - inset * 2.0, RADIUS_FULL, fill);
-    let mut ink = Material::Surface.ink(d.acc, lift);
+    let mut ink = themed_material_ink(d, Material::Surface, lift);
     ink[3] = dim;
-    let icon_ink = if danger && hover > 0.01 { [DANGER[0], DANGER[1], DANGER[2], dim] } else { ink };
+    let danger_c = d.th().danger();
+    let icon_ink = if danger && hover > 0.01 { [danger_c[0], danger_c[1], danger_c[2], dim] } else { ink };
     let cy = y + h * 0.5;
     let content_w = 18.0 + SP_SM + d.measure(label, TYPE_LABEL, FontStyle::Bold, 0.0);
     let start_x = x + (w - content_w) * 0.5;
@@ -4620,9 +5171,9 @@ fn draw_chip(
     let lift = design::lift(hover, press);
     let inset = press * 1.2;
     let material = if active { Material::AccentContainer } else { Material::Surface };
-    let fill = material.fill(d.acc, lift);
+    let fill = themed_material_fill(d, material, lift);
     d.rect(x + inset, y + inset, w - inset * 2.0, h - inset * 2.0, RADIUS_FULL, fill);
-    let ink = material.ink(d.acc, lift);
+    let ink = themed_material_ink(d, material, lift);
     d.text_tr(label, x + w * 0.5, y + h * 0.5, TYPE_LABEL, FontStyle::Bold, ink, Align::Center, 0.02);
     hits.push((action, [x, y, w, h]));
 }
@@ -4644,8 +5195,9 @@ fn draw_switch(d: &mut DrawUi, x: f32, cy: f32, hover: f32, pos: f32, squash: f3
     let knob = CTRL_SWITCH_H - 8.0;
     let kw = knob * (1.0 - 0.12 * squash + 0.12 * pos * (1.0 - pos) * 2.0);
     let kx = x + 4.0 + pos * (w - knob - 8.0) + (knob - kw) * 0.5;
-    let off_k = design::INK_MUTED;
-    let on_k = design::ON_ACCENT;
+    let th = d.th();
+    let off_k = th.ink_muted();
+    let on_k = th.on_accent();
     let kcol = [
         off_k[0] + (on_k[0] - off_k[0]) * pos,
         off_k[1] + (on_k[1] - off_k[1]) * pos,
@@ -4708,18 +5260,33 @@ fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f3
     let cjk = d.cjk;
     let t = smooth01(ui.prefs_t);
     let sheet_w = (SP_3XL * 8.0 + SP_2XL).min(lw - 36.0).max(320.0);
-    let sheet_h = (lh - 48.0).max(380.0).min(580.0);
+    // the sheet holds: header + 4 switches + ColorStyle + Liquid Glass + Pure
+    // black + the accent seed block (708 px); it takes the window height up to
+    // that (the window is 800 px+, the margin 14 px each side)
+    let sheet_h = (lh - 28.0).max(380.0).min(708.0);
     let sheet_x = lw - sheet_w - 20.0 + (1.0 - t) * (sheet_w + 60.0);
     let sheet_y = (lh - sheet_h) * 0.5 - 6.0;
-    // dim scrim over the whole window; clicking it closes the sheet
-    d.rect(0.0, 0.0, lw, lh, 0.0, [0.0, 0.0, 0.0, SCRIM_ALPHA * t]);
+    // dim scrim over the whole window (prism_ui `modalScrim`: 0.48 dark /
+    // 0.20 light); clicking it closes the sheet
+    let scrim = d.th().scrim();
+    d.rect(0.0, 0.0, lw, lh, 0.0, [scrim[0], scrim[1], scrim[2], scrim[3] * t]);
     hits.push((UiAction::ClosePrefs, [0.0, 0.0, lw, lh]));
     ui.sheet_rect.set(Some([sheet_x, sheet_y, sheet_w, sheet_h]));
 
-    // floating sheet: tonal `raised` surface over the 0.36 scrim, no drop
-    // shadow (DESIGN.md §6)
-    let sheet_fill = Material::SurfaceRaised.fill(d.acc, 0.0);
-    d.rect(sheet_x, sheet_y, sheet_w, sheet_h, RADIUS_XL, [sheet_fill[0], sheet_fill[1], sheet_fill[2], t]);
+    // floating sheet (FlClash style): a prism_ui Liquid Glass menu pane
+    // (`LiquidGlassStyle.menu` + `LiquidGlassRim.menu`) sliding in over the
+    // scrim; flat tonal fill when Liquid Glass is off
+    {
+        let scheme = d.th().scheme;
+        let style = glass::GlassStyle::menu(&scheme);
+        let rim = glass::RimParams::rim_menu(&scheme);
+        if !d.glass_surface([sheet_x, sheet_y, sheet_w, sheet_h], glass::Corners::all(RADIUS_XL), &style, Some(rim), t) {
+            let sheet_fill = d.th().glass_sheet();
+            d.rect(sheet_x, sheet_y, sheet_w, sheet_h, RADIUS_XL, [sheet_fill[0], sheet_fill[1], sheet_fill[2], sheet_fill[3] * t]);
+            let sb = d.glass_border(t);
+            d.outline(sheet_x, sheet_y, sheet_w, sheet_h, RADIUS_XL, 1.0, sb);
+        }
+    }
     // the sheet body swallows clicks without closing; `action_at` filters
     // `ClosePrefs` inside `sheet_rect`
     hits.push((UiAction::ClosePrefs, [sheet_x, sheet_y, sheet_w, sheet_h]));
@@ -4728,7 +5295,11 @@ fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f3
     let inner_w = sheet_w - SP_XL * 2.0;
     let mut sy = sheet_y + SP_XL + 14.0;
     let sheet_title = if cjk { "偏好设置" } else { "Preferences" };
-    d.text_at(sheet_title, px0, sy, TYPE_TITLE, FontStyle::Bold, INK_PRIMARY, Align::Left);
+    let th = d.th();
+    let tp = th.ink_primary();
+    let ts = th.ink_secondary();
+    let tm = th.ink_muted();
+    d.text_at(sheet_title, px0, sy, TYPE_TITLE, FontStyle::Bold, tp, Align::Left);
     let close_label = if cjk { "完成" } else { "Done" };
     let close_w = d.measure(close_label, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
     let close_h = 34.0;
@@ -4737,9 +5308,9 @@ fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f3
     {
         let hov = if d.ui.prefs_hovered == Some(UiAction::TogglePrefs) { 1.0 } else { 0.0 };
         let prs = if d.ui.pressed == Some(UiAction::TogglePrefs) && hov > 0.5 { d.ui.press_t } else { 0.0 };
-        let fill = Material::AccentContainer.fill(d.acc, hov * 0.6 + prs);
+        let fill = d.accent_container_ink_fill(hov * 0.6 + prs);
         d.rect(close_x, close_y, close_w, close_h, close_h * 0.5, [fill[0], fill[1], fill[2], t]);
-        let ink = acc_ink_text(d.acc);
+        let ink = d.accent_ink(d.acc);
         d.text_at(close_label, close_x + close_w * 0.5, sy, TYPE_LABEL, FontStyle::Bold, [ink[0], ink[1], ink[2], t], Align::Center);
         if d.ui.focus == Some(UiAction::TogglePrefs) {
             focus_ring(d, close_x, close_y, close_w, close_h, close_h * 0.5);
@@ -4747,20 +5318,21 @@ fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f3
         hits.push((UiAction::TogglePrefs, [close_x, close_y, close_w, close_h]));
     }
     sy += SP_XL + 14.0 + SP_SM;
-    d.text_at(if cjk { "抽号规则与外观" } else { "Drawing rules & appearance" }, px0, sy, TYPE_LABEL, FontStyle::Regular, design::INK_MUTED, Align::Left);
+    d.text_at(if cjk { "抽号规则与外观" } else { "Drawing rules & appearance" }, px0, sy, TYPE_LABEL, FontStyle::Regular, tm, Align::Left);
     sy += SP_XL;
 
-    // ---- grouped card with three switches ---------------------------------
+    // row metrics: compact enough for the option rows to fit the sheet
+    let row_pad = SP_MD;
+    let rows = 4usize;
+    let row_h = 56.0;
     let card_x = px0;
     let card_w = inner_w;
     let card_y = sy;
-    let row_pad = SP_LG;
-    let rows = 3usize;
-    let row_h = CTRL_ROW + 8.0;
     let card_h = row_pad + rows as f32 * row_h + row_pad;
-    let card_fill = Material::Surface.fill(d.acc, 0.0);
-    d.rect(card_x, card_y, card_w, card_h, RADIUS_LG, [card_fill[0], card_fill[1], card_fill[2], t]);
-    let row_specs: [(UiAction, &str, &str, bool, usize, Icon); 3] = [
+    // FlClash-style grouped list card (SurfaceLevel.block)
+    let card_fill = d.th().surface_high();
+    d.rect(card_x, card_y, card_w, card_h, RADIUS_LG, [card_fill[0], card_fill[1], card_fill[2], 0.9 * t]);
+    let row_specs: [(UiAction, &str, &str, bool, usize, Icon); 4] = [
         (
             UiAction::ToggleNoRepeat,
             if cjk { "不重复抽取" } else { "No repeat" },
@@ -4779,11 +5351,19 @@ fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f3
         ),
         (
             UiAction::ToggleAccent,
-            if cjk { "强调色 · Material You" } else { "Accent · Material You" },
+            if cjk { "强调色 · 种子色板" } else { "Accent · seed palette" },
             if cjk { "由种子色推导强调色与棋盘氛围" } else { "Tint the accent from a seed colour" },
             ui.accent_on,
             2,
             Icon::Tune,
+        ),
+        (
+            UiAction::ToggleTheme,
+            if cjk { "浅色主题" } else { "Light theme" },
+            if cjk { "关闭为深色主题 · FlClash 风格双主题" } else { "Off = dark theme · dual theme" },
+            ui.light_theme,
+            3,
+            Icon::Refresh,
         ),
     ];
     for (r, (action, label, sub, on, toggle_idx, icon)) in row_specs.iter().enumerate() {
@@ -4791,26 +5371,27 @@ fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f3
         let rcy = ry + row_h * 0.5;
         let hov = d.prefs_hover(*action);
         // leading icon container: accent-tinted when on, recessed when off
-        let isz = 36.0;
+        let isz = 34.0;
         let ix = card_x + row_pad;
         let icon_fill = if *on {
-            let c = Material::AccentContainer.fill(d.acc, hov * 0.5);
+            let c = d.accent_container_ink_fill(hov * 0.5);
             [c[0], c[1], c[2], t]
         } else {
-            let c = mix(SURF_CONTAINER, d.acc, HOVER_TINT * hov * 0.5);
+            let base = if !th.dark() { th.surface_highest() } else { crate::design::SURF_CONTAINER };
+            let c = mix(base, d.acc, HOVER_TINT * hov * 0.5);
             [c[0], c[1], c[2], t]
         };
         d.rect(ix, rcy - isz * 0.5, isz, isz, isz * 0.5, icon_fill);
         let icon_ink = if *on {
-            let a = acc_ink_text(d.acc);
+            let a = d.accent_ink(d.acc);
             [a[0], a[1], a[2], t]
         } else {
-            [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], t]
+            [tm[0], tm[1], tm[2], t]
         };
-        d.icon(*icon, ix + isz * 0.5, rcy, 20.0, icon_ink);
+        d.icon(*icon, ix + isz * 0.5, rcy, 19.0, icon_ink);
         let tx = ix + isz + SP_MD;
-        d.text_at(label, tx, rcy - 8.0, TYPE_SUBTITLE, FontStyle::Bold, [INK_PRIMARY[0], INK_PRIMARY[1], INK_PRIMARY[2], t], Align::Left);
-        d.text_at(sub, tx, rcy + 11.0, TYPE_CAPTION, FontStyle::Regular, [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], t], Align::Left);
+        d.text_at(label, tx, rcy - 8.0, TYPE_SUBTITLE, FontStyle::Bold, [tp[0], tp[1], tp[2], t], Align::Left);
+        d.text_at(sub, tx, rcy + 10.0, TYPE_CAPTION, FontStyle::Regular, [tm[0], tm[1], tm[2], t], Align::Left);
         // switch track
         let sw_x = card_x + card_w - row_pad - CTRL_SWITCH_W;
         let k = *toggle_idx;
@@ -4821,26 +5402,108 @@ fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f3
         // rows are full-card hit targets; separators are inset by the row padding
         if r < rows - 1 {
             let div_y = ry + row_h - 0.5;
-            d.rect(card_x + row_pad, div_y, card_w - row_pad * 2.0, 1.0, 0.5, [SURF_LOWEST[0], SURF_LOWEST[1], SURF_LOWEST[2], t]);
+            let div = d.th().divider();
+            d.rect(card_x + row_pad, div_y, card_w - row_pad * 2.0, 1.0, 0.5, [div[0], div[1], div[2], div[3] * t]);
         }
         hits.push((*action, [card_x, ry, card_w, row_h]));
     }
-    sy = card_y + card_h + SP_XL;
+    sy = card_y + card_h + SP_MD;
 
-    // ---- accent presets: circular colour chips ---------------------------
+    // ---- prism_ui ColorStyle segmented row (vivid / tinted / soft / monochrome)
+    let style_names = if cjk { ["鲜明", "着色", "柔和", "单色"] } else { ["Vivid", "Tinted", "Soft", "Mono"] };
+    let seg_actions: Vec<UiAction> = (0..4).map(UiAction::ColorStyle).collect();
+    let seg_sel: [f32; 4] = ui.style_t;
+    sy = draw_segmented_row(
+        d,
+        hits,
+        px0,
+        card_w,
+        sy,
+        if cjk { "色彩风格 · ColorStyle" } else { "COLOR STYLE" },
+        &style_names,
+        &seg_actions,
+        &seg_sel,
+        t,
+    ) + 10.0;
+
+    // ---- Liquid Glass tier segmented row (none / standard / ultra)
+    let glass_names = if cjk { ["关闭", "标准", "极致"] } else { ["Off", "Standard", "Ultra"] };
+    let glass_actions: Vec<UiAction> = (0..3).map(UiAction::LiquidGlass).collect();
+    let glass_sel: [f32; 3] = ui.glass_t;
+    sy = draw_segmented_row(
+        d,
+        hits,
+        px0,
+        card_w,
+        sy,
+        if cjk { "液态玻璃 · Liquid Glass" } else { "LIQUID GLASS" },
+        &glass_names,
+        &glass_actions,
+        &glass_sel,
+        t,
+    ) + 10.0;
+
+    // ---- Pure black switch row (dark mode only; prism_ui toPureBlack)
+    {
+        let action = UiAction::TogglePureBlack;
+        let h = 44.0;
+        let hov = d.prefs_hover(action);
+        let enabled = !ui.light_theme;
+        let row_fill = d.th().surface_high();
+        d.rect(px0, sy, card_w, h, RADIUS_LG, [row_fill[0], row_fill[1], row_fill[2], 0.9 * t]);
+        let rcy = sy + h * 0.5;
+        let label = if cjk { "纯黑 · Pure black" } else { "Pure black" };
+        let sub = if cjk {
+            if enabled { "深色模式下使用纯黑表面" } else { "仅深色模式可用" }
+        } else if enabled {
+            "Pure black surfaces in dark mode"
+        } else {
+            "Dark mode only"
+        };
+        d.text_at(label, px0 + SP_MD, rcy - 7.0, TYPE_SUBTITLE, FontStyle::Bold, [tp[0], tp[1], tp[2], t], Align::Left);
+        d.text_at(sub, px0 + SP_MD + 150.0, rcy, TYPE_CAPTION, FontStyle::Regular, [tm[0], tm[1], tm[2], t], Align::Left);
+        let sw_x = px0 + card_w - SP_MD - CTRL_SWITCH_W;
+        let k = if enabled { 1.0 } else { 0.35 };
+        draw_switch(d, sw_x, rcy, hov * k, if ui.pure_black { 1.0 } else { 0.0 }, 0.0);
+        if d.focused(action) {
+            focus_ring(d, sw_x - 3.0, rcy - CTRL_SWITCH_H * 0.5 - 3.0, CTRL_SWITCH_W + 6.0, CTRL_SWITCH_H + 6.0, CTRL_SWITCH_H * 0.5 + 3.0);
+        }
+        hits.push((action, [px0, sy, card_w, h]));
+        sy += h + SP_MD;
+    }
+
+    // ---- accent presets: circular colour chips on a raised block ----------
+    // block = caption + two chip rows + footer caption (the sheet is bounded,
+    // so the footer inside the block doubles as the config note)
+    let accent_block_h = 16.0 + 30.0 + 46.0 * 2.0 + 4.0 + 20.0;
+    let raised_c = th.surface_high();
+    if !th.dark() {
+        // light theme: the white sheet needs a tinted block behind the chips
+        let rc = th.surface_container();
+        d.rect(px0 - 12.0, sy, inner_w + 24.0, accent_block_h, RADIUS_LG, [rc[0], rc[1], rc[2], 0.75 * t]);
+    } else {
+        d.rect(px0 - 12.0, sy, inner_w + 24.0, accent_block_h, RADIUS_LG, [raised_c[0], raised_c[1], raised_c[2], 0.9 * t]);
+        d.outline(px0 - 12.0, sy, inner_w + 24.0, accent_block_h, RADIUS_LG, 1.0, d.glass_border(0.7 * t));
+    }
     let accent_label = if cjk { "强调色种子" } else { "ACCENT SEED" };
-    d.text_tr(accent_label, px0, sy, TYPE_CAPTION, FontStyle::Bold, [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], 1.0], Align::Left, 0.06);
+    d.text_tr(accent_label, px0, sy + 12.0, TYPE_CAPTION, FontStyle::Bold, [tm[0], tm[1], tm[2], 1.0], Align::Left, 0.06);
     let seed_text = if ui.accent_preset as usize >= ACCENT_SEEDS.len() {
         if cjk { "自动取色 · 跟随桌面 / 每分钟轮换".to_string() } else { "Auto · desktop accent / rotates".to_string() }
     } else {
-        format!("{}  {}", if cjk { "当前种子" } else { "seed" }, ui.accent_seed_hex)
+        format!("{}  {}", if cjk { "当前种子" } else { "seed" }, ui.accent_seed_hex())
     };
-    d.text_at(&seed_text, px0, sy + 20.0, TYPE_LABEL, FontStyle::Regular, [INK_SECONDARY[0], INK_SECONDARY[1], INK_SECONDARY[2], 1.0], Align::Left);
-    sy += 42.0;
+    d.text_tr(&seed_text, px0 + inner_w, sy + 12.0, TYPE_CAPTION, FontStyle::Regular, [ts[0], ts[1], ts[2], 1.0], Align::Right, 0.0);
+    sy += 30.0;
     let chip_d = CTRL_ACCENT_DISC;
     let chip_gap = SP_MD;
-    let chip_row_h = 50.0;
-    let names = if cjk { ["琥珀", "湛蓝", "翠绿", "紫罗兰", "玫瑰", "自动 / Monet"] } else { ["Amber", "Blue", "Green", "Violet", "Rose", "Auto / Monet"] };
+    let chip_row_h = 46.0;
+    let names = if cjk { ["FlClash 红", "湛蓝", "翠绿", "紫罗兰", "玫瑰", "自动"] } else { ["FlClash", "Blue", "Green", "Violet", "Rose", "Auto"] };
+    // prism_ui seeds: the chip shows the primary the seed solves to in the
+    // active theme (light/dark), vivid style; the active one rotates its
+    // hue with the auto preset picked; the auto chip is the accent gradient
+    let prism = &th.scheme;
+    let _ = prism;
+    let auto_col = d.acc;
     for k in 0..ACCENT_PRESETS {
         let col = (k % 3) as f32;
         let row = (k / 3) as f32;
@@ -4850,20 +5513,30 @@ fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f3
         let c = [px0 + col * (chip_d + chip_gap) + chip_d * 0.5, cy0 + chip_d * 0.5];
         if sel > 0.01 {
             let hr = chip_d * 0.5 + 4.0 + 3.0 * (1.0 - sel);
-            let halo = [SURF_HIGHEST[0] + 0.10, SURF_HIGHEST[1] + 0.10, SURF_HIGHEST[2] + 0.10, sel];
+            let halo_base = th.surface_highest();
+            let halo = if !th.dark() {
+                [halo_base[0] - 0.10, halo_base[1] - 0.10, halo_base[2] - 0.10, sel]
+            } else {
+                [SURF_HIGHEST[0] + 0.10, SURF_HIGHEST[1] + 0.10, SURF_HIGHEST[2] + 0.10, sel]
+            };
             d.rect(c[0] - hr, c[1] - hr, hr * 2.0, hr * 2.0, hr, halo);
         }
-        if k < ACCENT_SEEDS.len() {
-            let accent_pick = monet_accent_from_seed(ACCENT_SEEDS[k]);
+        let is_auto = k >= ACCENT_SEEDS.len();
+        if !is_auto {
+            let seed = if k == 0 { FLCLASH_SEED } else { ACCENT_SEEDS[k] };
+            let accent_pick = prism::argb_rgb(prism::seeded_scheme(seed | 0xFF00_0000, th.dark(), prism::ColorStyle::Vivid).primary);
             d.rect(c[0] - chip_d * 0.5, c[1] - chip_d * 0.5, chip_d, chip_d, chip_d * 0.5, [accent_pick[0], accent_pick[1], accent_pick[2], 0.80 + 0.20 * sel]);
             if hov > 0.01 {
                 d.rect(c[0] - chip_d * 0.5, c[1] - chip_d * 0.5, chip_d, chip_d, chip_d * 0.5, [1.0, 1.0, 1.0, 0.10 * hov]);
             }
         } else {
-            // auto / Monet chip: opaque gradient-like disc built from 3
-            // overlapping solid discs
-            d.rect(c[0] - chip_d * 0.5, c[1] - chip_d * 0.5, chip_d, chip_d, chip_d * 0.5, [0.34, 0.36, 0.44, 1.0]);
-            for (gi, gcol) in [(0, [0.36, 0.55, 0.95]), (1, [0.76, 0.48, 0.78]), (2, [0.96, 0.74, 0.38])] {
+            // auto chip: the auto gradient (three overlapping accent discs)
+            let base = [0.34, 0.36, 0.44];
+            let g1 = mix(base, auto_col, 0.75);
+            let g2 = mix([0.96, 0.74, 0.38], auto_col, 0.55);
+            let g3 = mix(auto_col, [0.76, 0.48, 0.78], 0.45);
+            d.rect(c[0] - chip_d * 0.5, c[1] - chip_d * 0.5, chip_d, chip_d, chip_d * 0.5, [base[0], base[1], base[2], 1.0]);
+            for (gi, gcol) in [(0, g1), (1, g2), (2, g3)] {
                 let off = (gi as f32 - 1.0) * 6.0;
                 let rr = chip_d * 0.30;
                 d.rect(c[0] + off - rr, c[1] + off * 0.4 - rr, rr * 2.0, rr * 2.0, rr, [gcol[0], gcol[1], gcol[2], 1.0]);
@@ -4882,22 +5555,110 @@ fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f3
         }
         hits.push((UiAction::AccentPreset(k), [px0 + col * (chip_d + chip_gap) - 4.0, cy0 - 4.0, chip_d + 8.0, chip_d + 8.0]));
         let name = names[k];
-        let name_ink = if sel > 0.5 { INK_PRIMARY } else { design::INK_MUTED };
-        d.text_at(name, px0 + col * (chip_d + chip_gap) + chip_d * 0.5, cy0 + chip_d + 15.0, TYPE_CAPTION, FontStyle::Bold, name_ink, Align::Center);
+        let name_ink = if sel > 0.5 { tp } else { tm };
+        d.text_at(name, px0 + col * (chip_d + chip_gap) + chip_d * 0.5, cy0 + chip_d + 14.0, TYPE_CAPTION, FontStyle::Bold, name_ink, Align::Center);
     }
-    sy += chip_row_h * 2.0 + SP_MD;
+    sy += chip_row_h * 2.0 + 2.0;
     let foot = if cjk {
-        "配置自动保存到 config.toml：min / max / no_repeat / reduced_motion / accent_on / accent_seed / accent_preset / history".to_string()
+        "配置自动保存到 config.toml".to_string()
     } else {
-        "Saved to config.toml: min, max, no_repeat, reduced_motion, accent_on, accent_seed, accent_preset, history".to_string()
+        "Saved to config.toml".to_string()
     };
-    d.text_at(&foot, px0, sy, TYPE_MICRO, FontStyle::Regular, design::INK_MUTED, Align::Left);
+    let foot_w = d.measure(&foot, TYPE_MICRO, FontStyle::Regular, 0.0);
+    let foot_fill = if !th.dark() { raised_c } else { raised_c };
+    d.rect(px0 - 2.0, sy + 0.0, foot_w + 16.0, 18.0, 5.0, [foot_fill[0], foot_fill[1], foot_fill[2], 0.96 * t]);
+    d.text_at(&foot, px0 + 6.0, sy + 8.0, TYPE_MICRO, FontStyle::Regular, tm, Align::Left);
+}
+
+/// One prism_ui segmented row: a small caption and a capsule track with the
+/// options; the selected segment glides with `sel` (per-option ease 0..1),
+/// fills with primaryContainer and takes onPrimaryContainer ink.
+#[allow(clippy::too_many_arguments)]
+fn draw_segmented_row(
+    d: &mut DrawUi,
+    hits: &mut Vec<(UiAction, [f32; 4])>,
+    x: f32,
+    w: f32,
+    y: f32,
+    caption: &str,
+    names: &[&str],
+    actions: &[UiAction],
+    sel: &[f32],
+    t: f32,
+) -> f32 {
+    let th = d.th();
+    let tp = th.ink_primary();
+    let tm = th.ink_muted();
+    let n = names.len();
+    let nf = n as f32;
+    let track_h = 40.0;
+    // caption line
+    d.text_tr(caption, x, y + 8.0, TYPE_CAPTION, FontStyle::Bold, [tm[0], tm[1], tm[2], t], Align::Left, 0.06);
+    let ty = y + 20.0;
+    let track = th.segment_track();
+    d.rect(x, ty, w, track_h, track_h * 0.5, [track[0], track[1], track[2], 0.95 * t]);
+    let pad = 4.0;
+    let seg_w = (w - pad * 2.0) / nf;
+    // the selected segment fill: primaryContainer (prism_ui segmented button)
+    let pc = prism::argb_rgb(th.scheme.primary_container);
+    let opc = prism::argb_rgb(th.scheme.on_primary_container);
+    for k in 0..n {
+        let sx = x + pad + k as f32 * seg_w;
+        let s = sel[k];
+        if s > 0.01 {
+            let inset = 2.0 * (1.0 - s);
+            d.rect(sx + inset, ty + pad + inset, seg_w - inset * 2.0, track_h - pad * 2.0 - inset * 2.0, (track_h - pad * 2.0) * 0.5, [pc[0], pc[1], pc[2], s * t]);
+        }
+        let hov = d.prefs_hover(actions[k]);
+        if hov > 0.01 && s < 0.5 {
+            let hi = mix([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], if th.dark() { 0.08 } else { 0.04 });
+            let _ = hi;
+            d.rect(sx + pad, ty + pad, seg_w - pad * 2.0, track_h - pad * 2.0, (track_h - pad * 2.0) * 0.5, [1.0, 1.0, 1.0, 0.06 * hov * t]);
+        }
+        let ink = [
+            tp[0] + (opc[0] - tp[0]) * s,
+            tp[1] + (opc[1] - tp[1]) * s,
+            tp[2] + (opc[2] - tp[2]) * s,
+            t,
+        ];
+        let bold = if s > 0.5 { FontStyle::Bold } else { FontStyle::Regular };
+        d.text_at(names[k], sx + seg_w * 0.5, ty + track_h * 0.5, TYPE_LABEL, bold, ink, Align::Center);
+        if d.focused(actions[k]) {
+            focus_ring(d, sx + 3.0, ty + 3.0, seg_w - 6.0, track_h - 6.0, (track_h - 6.0) * 0.5);
+        }
+        hits.push((actions[k], [sx, ty, seg_w, track_h]));
+    }
+    ty + track_h
+}
+
+impl UiSnapshot {
+    /// `#RRGGBB` of the active accent seed for the caption line.
+    fn accent_seed_hex(&self) -> String {
+        if self.accent_preset as usize >= ACCENT_SEEDS.len() {
+            "auto".to_string()
+        } else {
+            let seed = if self.accent_preset == 0 { FLCLASH_SEED } else { ACCENT_SEEDS[self.accent_preset as usize] };
+            format!("#{:06X}", seed & 0x00ff_ffff)
+        }
+    }
 }
 
 /// Draw the whole interface. Returns the clickable rects (logical pixels) for
 /// every control that was drawn this frame.
 fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAction, [f32; 4])> {
     draw_ui_with(text, ui, w, h, ui.scale.max(0.5), ui.accent)
+}
+/// Draw the interface and return the Liquid Glass panes it recorded, in
+/// draw order, for the renderer's glass pass.
+fn draw_ui_glass(
+    text: &mut TextSystem,
+    ui: &UiSnapshot,
+    w: f32,
+    h: f32,
+) -> (Vec<(UiAction, [f32; 4])>, Vec<GlassPane>) {
+    let mut glass = Vec::new();
+    let hits = draw_ui_core_with_glass(text, ui, w, h, ui.scale.max(0.5), ui.accent, None, true, &mut glass);
+    (hits, glass)
 }
 
 /// The renderer-free core of [`draw_ui`]: the same layout code runs in the
@@ -4966,7 +5727,8 @@ fn draw_ui_core(
     acc: [f32; 3],
     geom: Option<&std::cell::RefCell<DockGeom>>,
 ) -> Vec<(UiAction, [f32; 4])> {
-    draw_ui_core_with_probes(text, ui, w, h, s, acc, geom, true)
+    let mut glass = Vec::new();
+    draw_ui_core_with_glass(text, ui, w, h, s, acc, geom, true, &mut glass)
 }
 
 /// `probes = false` skips the short-window fit dry run; the dry run itself uses
@@ -4981,6 +5743,24 @@ fn draw_ui_core_with_probes(
     acc: [f32; 3],
     geom: Option<&std::cell::RefCell<DockGeom>>,
     probes: bool,
+) -> Vec<(UiAction, [f32; 4])> {
+    let mut glass = Vec::new();
+    draw_ui_core_with_glass(text, ui, w, h, s, acc, geom, probes, &mut glass)
+}
+
+/// `probes = false` skips the short-window fit dry run; the dry run itself uses
+/// that so the measurement never recurses.
+#[allow(clippy::too_many_arguments)]
+fn draw_ui_core_with_glass(
+    text: &mut TextSystem,
+    ui: &UiSnapshot,
+    w: f32,
+    h: f32,
+    s: f32,
+    acc: [f32; 3],
+    geom: Option<&std::cell::RefCell<DockGeom>>,
+    probes: bool,
+    glass: &mut Vec<GlassPane>,
 ) -> Vec<(UiAction, [f32; 4])> {
     let s = s.max(0.5);
     let lw = w / s;
@@ -4999,6 +5779,7 @@ fn draw_ui_core_with_probes(
         cjk: false,
         zoom: if ui.touch_mode { TYPE_TOUCH_SCALE } else { 1.0 },
         acc,
+        glass,
         #[cfg(test)]
         geom,
     };
@@ -5011,10 +5792,11 @@ fn draw_ui_core_with_probes(
     let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE }.min(((lw - 340.0) * 0.5).max(0.0));
     let _ = (SP_2XL, SP_3XL, RADIUS_MD, RADIUS_SM);
     let mut hits: Vec<(UiAction, [f32; 4])> = Vec::with_capacity(32);
-    let acc_ink = design::accent_bright(acc);
-    let white = INK_PRIMARY;
-    let soft = INK_SECONDARY;
-    let muted = design::INK_MUTED;
+    let theme = d.th();
+    let acc_ink = theme.accent_bright(acc);
+    let white = theme.ink_primary();
+    let soft = theme.ink_secondary();
+    let muted = theme.ink_muted();
 
     // wheel mode: its own screen, drawn by the wheel module below
     if ui.mode == Mode::Wheel {
@@ -5033,14 +5815,25 @@ fn draw_ui_core_with_probes(
 
     // ---------------------------------------------------------------- title
     let title = if cjk { "幸运抽号" } else { "Lucky Draw" };
-    d.text.text_tracked(title, margin * s, (margin - 6.0) * s, d.type_px(TYPE_DISPLAY) * s, FontStyle::Bold, white, Align::Left, -0.022);
+    // FlClash-style collapsing top bar: while the prefs sheet is open the
+    // display title shrinks into a compact headline and the subtitle fades
+    let collapse = ui.topbar_collapse.clamp(0.0, 1.0);
+    let title_size = TYPE_DISPLAY + (TYPE_TITLE - TYPE_DISPLAY) * collapse;
+    let title_y = margin - 6.0 + (18.0 - (margin - 6.0)) * collapse;
+    d.text.text_tracked(title, margin * s, title_y * s, d.type_px(title_size) * s, FontStyle::Bold, white, Align::Left, -0.022 + 0.022 * collapse);
     let subtitle = if cjk {
         format!("{}–{} 共 {} 个号码，随机选出今天的幸运数字", ui.range.min, ui.range.max, ui.range.count())
     } else {
         format!("Pick one lucky number from {} to {}", ui.range.min, ui.range.max)
     };
-    let sub_top = margin - 6.0 + d.type_lg(TYPE_DISPLAY) * 1.18 + SP_XS;
-    d.text.text(&subtitle, margin * s, sub_top * s, d.type_px(TYPE_SUBTITLE), FontStyle::Regular, soft, Align::Left);
+    if collapse < 0.98 {
+        let sub_top = margin - 6.0 + d.type_lg(TYPE_DISPLAY) * 1.18 + SP_XS;
+        d.text.text(&subtitle, margin * s, sub_top * s, d.type_px(TYPE_SUBTITLE), FontStyle::Regular, [soft[0], soft[1], soft[2], 1.0 - collapse], Align::Left);
+    }
+    if collapse > 0.02 {
+        let div = theme.divider();
+        d.rect(margin, title_y + d.type_lg(title_size) * 1.22, lw - margin * 2.0, 1.0, 0.5, [div[0], div[1], div[2], div[3] * collapse]);
+    }
 
     // ---------------------------------------------------------- result card
     // in narrow windows the result card shrinks to the free side of the dock
@@ -5049,11 +5842,23 @@ fn draw_ui_core_with_probes(
     let card_h = 200.0;
     let cx = lw - margin - card_w;
     let cy = margin - 8.0;
-    // depth is tonal only: the card sits on `raised` and gains a 6 % accent
-    // tint while a result is active (DESIGN.md §6)
-    let raised = Material::SurfaceRaised.fill(acc, 0.0);
-    let card_fill = mix([raised[0], raised[1], raised[2]], acc, if result_active { 0.06 } else { 0.0 });
-    d.rect(cx, cy, card_w, card_h, RADIUS_LG, rgba(card_fill, 1.0));
+    // FlClash-style floating result card: a prism_ui Liquid Glass pane
+    // (`LiquidGlassStyle.tinted` by the accent while a result is active, else
+    // `regular`); with Liquid Glass off it falls back to the flat tonal fill.
+    {
+        let scheme = d.th().scheme;
+        let style = if result_active {
+            glass::GlassStyle::tinted(&scheme, acc)
+        } else {
+            glass::GlassStyle::regular(&scheme)
+        };
+        if !d.glass_surface([cx, cy, card_w, card_h], glass::Corners::all(RADIUS_LG), &style, None, 1.0) {
+            let card_fill = mix(d.glass_card_rgb(), acc, if result_active { 0.10 } else { 0.0 });
+            let gcard = d.glass_card(1.0);
+            d.rect(cx, cy, card_w, card_h, RADIUS_LG, [card_fill[0], card_fill[1], card_fill[2], gcard[3]]);
+            d.outline(cx, cy, card_w, card_h, RADIUS_LG, 1.0, d.glass_border(1.0));
+        }
+    }
 
     // status dot + label pair
     d.rect(cx + SP_XL, cy + SP_XL + 2.0, 8.0, 8.0, 4.0, if result_active { rgba(acc, 1.0) } else { [muted[0], muted[1], muted[2], 1.0] });
@@ -5084,15 +5889,16 @@ fn draw_ui_core_with_probes(
         big_color = [muted[0], muted[1], muted[2], 0.9];
         big_px = 86.0;
     }
-    let big_top = d.text.centered_top(&big_text, big_px * s, FontStyle::Bold, center_y * s);
-    d.text.text_tracked(&big_text, center_x * s, big_top, big_px * s, FontStyle::Bold, big_color, Align::Center, -0.02);
+    let big_top = d.text.centered_top(&big_text, big_px * s, FontStyle::Mono, center_y * s);
+    d.text.text_tracked(&big_text, center_x * s, big_top, big_px * s, FontStyle::Mono, big_color, Align::Center, -0.02);
 
     // No divider here: the card separates the label, the number and the
     // caption with spacing only (DESIGN.md: containers separate with tonal
     // fill, never a line).
 
+    let roll_ink = if !theme.dark() { acc_ink } else { [0.98, 0.93, 0.84, 1.0] };
     let (status, status_color) = if rolling {
-        (if cjk { "正在抽取，请稍候…".to_string() } else { "Drawing...".to_string() }, [0.98, 0.93, 0.84, 1.0])
+        (if cjk { "正在抽取，请稍候…".to_string() } else { "Drawing...".to_string() }, roll_ink)
     } else if let Some(n) = settled_num {
         (if cjk { format!("恭喜！号码 {} 被选中", n) } else { format!("Lucky number {} selected!", n) }, acc_ink)
     } else {
@@ -5339,8 +6145,18 @@ fn draw_ui_core_with_probes(
     let bar_y = card_bottom - r_card_h;
     let bar_x = stack_left;
     let btn_x0 = stack_left;
-    let r_card_fill = Material::SurfaceRaised.fill(acc, 0.0);
-    d.rect(bar_x, bar_y, r_card_w, r_card_h, RADIUS_LG, [r_card_fill[0], r_card_fill[1], r_card_fill[2], 1.0]);
+    // glass range card: prism_ui's `LiquidGlassStyle.regular` pane over the
+    // board (flat tonal fallback when Liquid Glass is off)
+    {
+        let scheme = d.th().scheme;
+        let style = glass::GlassStyle::regular(&scheme);
+        if !d.glass_surface([bar_x, bar_y, r_card_w, r_card_h], glass::Corners::all(RADIUS_LG), &style, None, 1.0) {
+            let gcard = d.glass_card(1.0);
+            let r_card_fill = [gcard[0], gcard[1], gcard[2], gcard[3]];
+            d.rect(bar_x, bar_y, r_card_w, r_card_h, RADIUS_LG, r_card_fill);
+            d.outline(bar_x, bar_y, r_card_w, r_card_h, RADIUS_LG, 1.0, d.glass_border(1.0));
+        }
+    }
     #[cfg(test)]
     if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
         out.dock_top = bar_y;
@@ -5386,14 +6202,14 @@ fn draw_ui_core_with_probes(
     }
 
     // ---- status row: round chip (left) + preferences launcher (right edge)
-    let pill_fill = round_material.fill(acc, 0.0);
+    let pill_fill = themed_material_fill(&d, round_material, 0.0);
     d.rect(stack_left, status_y, round_w, round_h, RADIUS_FULL, pill_fill);
     #[cfg(test)]
     if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
         out.round_pill = Some([stack_left, status_y, round_w, round_h]);
         out.prefs_pill = Some([launcher_x, status_y, launcher_w, round_h]);
     }
-    d.text_at(&round_label, stack_left + round_w * 0.5, status_y + round_h * 0.5, TYPE_LABEL, FontStyle::Bold, round_material.ink(acc, 0.0), Align::Center);
+    d.text_at(&round_label, stack_left + round_w * 0.5, status_y + round_h * 0.5, TYPE_LABEL, FontStyle::Bold, themed_material_ink(&d, round_material, 0.0), Align::Center);
     let prefs_focused = d.focused(UiAction::TogglePrefs);
     draw_launcher_pill(&mut d, &mut hits, launcher_x, status_y, launcher_w, round_h, &prefs_label, &badge, prefs_focused);
 
@@ -5403,7 +6219,7 @@ fn draw_ui_core_with_probes(
     let draw_hover = d.hover_amount(UiAction::Draw);
     let draw_press = d.press_amount(UiAction::Draw);
     let draw_lift = design::lift(draw_hover, draw_press);
-    let on_accent = ON_ACCENT;
+    let on_accent = theme.on_accent();
     let draw_focused = d.focused(UiAction::Draw);
     // the primary capsule always spans the whole column, like every other row
     let draw_full_w = stack_w;
@@ -5500,9 +6316,9 @@ fn draw_ui_core_with_probes(
         let hov = d.hover_amount(UiAction::ToggleMode);
         let prs = d.press_amount(UiAction::ToggleMode);
         let lift = design::lift(hov, prs);
-        d.rect(x0, y0, total, h, RADIUS_FULL, Material::Surface.fill(acc, lift));
-        let ac = Material::AccentContainer.fill(acc, 0.0);
-        let ac_ink = Material::AccentContainer.ink(acc, 0.0);
+        d.rect(x0, y0, total, h, RADIUS_FULL, themed_material_fill(&d, Material::Surface, lift));
+        let ac = themed_material_fill(&d, Material::AccentContainer, 0.0);
+        let ac_ink = themed_material_ink(&d, Material::AccentContainer, 0.0);
         // numbers segment (active): grid icon + label on the accent container
         let bw = d.measure(board_label, TYPE_LABEL, FontStyle::Bold, 0.0);
         let bstart = x0 + 4.0 + (wb - (18.0 + 4.0 + bw)) * 0.5;
@@ -5546,10 +6362,16 @@ fn draw_ui_core_with_probes(
             let ch = chip_h * if k == 0 { pop } else { 1.0 };
             let x = chips_x + k as f32 * (chip_w + hist_gap);
             let y = hist_row_y - ch * 0.5;
-            let material = if k == 0 { Material::AccentContainer } else { Material::Surface };
-            d.rect(x, y, cw, ch, ch * 0.5, material.fill(acc, 0.0));
             let vtext = val.to_string();
-            d.text_at(&vtext, x + cw * 0.5, hist_row_y, TYPE_LABEL, FontStyle::Bold, material.ink(acc, 0.0), Align::Center);
+            if k == 0 {
+                let c = theme.accent_container(acc);
+                d.rect(x, y, cw, ch, ch * 0.5, [c[0], c[1], c[2], 1.0]);
+                d.text_at(&vtext, x + cw * 0.5, hist_row_y, TYPE_LABEL, FontStyle::Mono, theme.accent_bright(acc), Align::Center);
+            } else {
+                let r = theme.glass_raised();
+                d.rect(x, y, cw, ch, ch * 0.5, [r[0], r[1], r[2], 1.0]);
+                d.text_at(&vtext, x + cw * 0.5, hist_row_y, TYPE_LABEL, FontStyle::Mono, white, Align::Center);
+            }
         }
     }
 
@@ -5773,10 +6595,11 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
     let s = d.s;
     let cjk = d.cjk;
     let acc = d.acc;
-    let acc_ink = design::accent_bright(acc);
-    let white = INK_PRIMARY;
-    let soft = INK_SECONDARY;
-    let muted = design::INK_MUTED;
+    let theme = d.th();
+    let acc_ink = theme.accent_bright(acc);
+    let white = theme.ink_primary();
+    let soft = theme.ink_secondary();
+    let muted = theme.ink_muted();
     let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE }.min(((lw - 340.0) * 0.5).max(0.0));
 
     let n = ui.wheel_options.len().max(1);
@@ -5785,24 +6608,45 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
     let result_active = rolling || settled;
 
     // ---------------------------------------------------------------- title
+    // collapsing top bar (same behaviour as the board screen)
     let title = if cjk { "幸运轮盘" } else { "Lucky Wheel" };
-    d.text.text_tracked(title, margin * s, (margin - 6.0) * s, d.type_px(TYPE_DISPLAY) * s, FontStyle::Bold, white, Align::Left, -0.022);
+    let collapse = ui.topbar_collapse.clamp(0.0, 1.0);
+    let title_size = TYPE_DISPLAY + (TYPE_TITLE - TYPE_DISPLAY) * collapse;
+    let title_y = margin - 6.0 + (18.0 - (margin - 6.0)) * collapse;
+    d.text.text_tracked(title, margin * s, title_y * s, d.type_px(title_size) * s, FontStyle::Bold, white, Align::Left, -0.022 + 0.022 * collapse);
     let subtitle = if cjk {
         format!("共 {} 个选项 · 等分扇区，权重决定概率", n)
     } else {
         format!("{} options · equal sectors, weights decide the odds", n)
     };
-    let sub_top = margin - 6.0 + d.type_lg(TYPE_DISPLAY) * 1.18 + SP_XS;
-    d.text.text(&subtitle, margin * s, sub_top * s, d.type_px(TYPE_SUBTITLE), FontStyle::Regular, soft, Align::Left);
+    if collapse < 0.98 {
+        let sub_top = margin - 6.0 + d.type_lg(TYPE_DISPLAY) * 1.18 + SP_XS;
+        d.text.text(&subtitle, margin * s, sub_top * s, d.type_px(TYPE_SUBTITLE), FontStyle::Regular, [soft[0], soft[1], soft[2], 1.0 - collapse], Align::Left);
+    }
+    if collapse > 0.02 {
+        let div = theme.divider();
+        d.rect(margin, title_y + d.type_lg(title_size) * 1.22, lw - margin * 2.0, 1.0, 0.5, [div[0], div[1], div[2], div[3] * collapse]);
+    }
 
     // ------------------------------------------------------ result card
     let card_w = 296.0;
     let card_h = 200.0;
     let ccx = lw - margin - card_w;
     let ccy = margin - 8.0;
-    let raised = Material::SurfaceRaised.fill(acc, 0.0);
-    let card_fill = mix([raised[0], raised[1], raised[2]], acc, if result_active { 0.06 } else { 0.0 });
-    d.rect(ccx, ccy, card_w, card_h, RADIUS_LG, rgba(card_fill, 1.0));
+    {
+        let scheme = d.th().scheme;
+        let style = if result_active {
+            glass::GlassStyle::tinted(&scheme, acc)
+        } else {
+            glass::GlassStyle::regular(&scheme)
+        };
+        if !d.glass_surface([ccx, ccy, card_w, card_h], glass::Corners::all(RADIUS_LG), &style, None, 1.0) {
+            let card_fill = mix(d.glass_card_rgb(), acc, if result_active { 0.10 } else { 0.0 });
+            let gcard = d.glass_card(1.0);
+            d.rect(ccx, ccy, card_w, card_h, RADIUS_LG, [card_fill[0], card_fill[1], card_fill[2], gcard[3]]);
+            d.outline(ccx, ccy, card_w, card_h, RADIUS_LG, 1.0, d.glass_border(1.0));
+        }
+    }
     let pick_color = ui.wheel_result_color;
     let dot_col = if let Some(c) = pick_color.filter(|_| result_active) {
         rgba(c, 1.0)
@@ -5842,11 +6686,12 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
             px_final = big_px * ui.pop_scale;
         }
     }
-    let big_top = d.text.centered_top(&big_text, px_final * s, FontStyle::Bold, center_y * s);
-    d.text.text_tracked(&big_text, center_x * s, big_top, px_final * s, FontStyle::Bold, big_color, Align::Center, -0.02);
+    let big_top = d.text.centered_top(&big_text, px_final * s, FontStyle::Mono, center_y * s);
+    d.text.text_tracked(&big_text, center_x * s, big_top, px_final * s, FontStyle::Mono, big_color, Align::Center, -0.02);
 
+    let roll_ink = if !theme.dark() { acc_ink } else { [0.98, 0.93, 0.84, 1.0] };
     let (status, status_color) = if rolling {
-        (if cjk { "正在抽取，请稍候…".to_string() } else { "Drawing...".to_string() }, [0.98, 0.93, 0.84, 1.0])
+        (if cjk { "正在抽取，请稍候…".to_string() } else { "Drawing...".to_string() }, roll_ink)
     } else if settled {
         (if cjk { format!("恭喜！{} 被选中", result_label) } else { format!("{} selected!", result_label) }, acc_ink)
     } else {
@@ -5873,9 +6718,9 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
         let hov = d.hover_amount(UiAction::ToggleMode);
         let prs = d.press_amount(UiAction::ToggleMode);
         let lift = design::lift(hov, prs);
-        d.rect(x0, y0, total, h, RADIUS_FULL, Material::Surface.fill(acc, lift));
-        let ac = Material::AccentContainer.fill(acc, 0.0);
-        let ac_ink = Material::AccentContainer.ink(acc, 0.0);
+        d.rect(x0, y0, total, h, RADIUS_FULL, themed_material_fill(&d, Material::Surface, lift));
+        let ac = themed_material_fill(&d, Material::AccentContainer, 0.0);
+        let ac_ink = themed_material_ink(&d, Material::AccentContainer, 0.0);
         let seg_x = x0 + 4.0 + wb;
         d.rect(seg_x, y0 + 4.0, ww, h - 8.0, (h - 8.0) * 0.5, ac);
         // numbers segment: grid icon + label
@@ -6052,8 +6897,10 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
     let bar_y = card_bottom - r_card_h;
     let bar_x = stack_left;
     let btn_x0 = stack_left;
-    let r_card_fill = Material::SurfaceRaised.fill(acc, 0.0);
-    d.rect(bar_x, bar_y, r_card_w, r_card_h, RADIUS_LG, [r_card_fill[0], r_card_fill[1], r_card_fill[2], 1.0]);
+    let gc = theme.glass_card();
+    let r_card_fill = [gc[0], gc[1], gc[2], gc[3]];
+    d.rect(bar_x, bar_y, r_card_w, r_card_h, RADIUS_LG, r_card_fill);
+    d.outline(bar_x, bar_y, r_card_w, r_card_h, RADIUS_LG, 1.0, d.glass_border(1.0));
     #[cfg(test)]
     if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
         out.dock_top = bar_y;
@@ -6079,8 +6926,8 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
         let material = if open { Material::AccentContainer } else { Material::Surface };
         let inset = prs * 1.2;
         let cy0 = row_cy - STEPPER_H * 0.5;
-        d.rect(x + inset, cy0 + inset, chip_edit_w - inset * 2.0, STEPPER_H - inset * 2.0, STEPPER_H * 0.5, material.fill(acc, lift));
-        let ink = material.ink(acc, lift);
+        d.rect(x + inset, cy0 + inset, chip_edit_w - inset * 2.0, STEPPER_H - inset * 2.0, STEPPER_H * 0.5, themed_material_fill(d, material, lift));
+        let ink = themed_material_ink(d, material, lift);
         d.icon(Icon::Plus, x + 4.0 + 10.0, row_cy, 16.0, [ink[0], ink[1], ink[2], 0.95]);
         d.text_tr(edit_label, x + 20.0, row_cy, TYPE_LABEL, FontStyle::Bold, ink, Align::Left, 0.02);
         if d.focused(action) {
@@ -6097,8 +6944,8 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
         let lift = design::lift(hov, prs);
         let inset = prs * 1.2;
         let cy0 = row_cy - STEPPER_H * 0.5;
-        let fill = Material::Surface.fill(acc, lift);
-        let ink = Material::Surface.ink(acc, lift);
+        let fill = themed_material_fill(d, Material::Surface, lift);
+        let ink = themed_material_ink(d, Material::Surface, lift);
         d.rect(x + inset, cy0 + inset, chip_ptr_w - inset * 2.0, STEPPER_H - inset * 2.0, STEPPER_H * 0.5, fill);
         let icon = match ui.pointer_style {
             PointerStyle::Vinnete => Icon::PointerFade,
@@ -6136,12 +6983,16 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
         let drawn = ui.no_repeat && ui.wheel_drawn.get(i).copied().unwrap_or(false);
         let active = (settled || rolling) && result_now == Some(o.label.as_str());
         let material = if active { Material::AccentContainer } else { Material::Surface };
-        let mut fill = material.fill(acc, lift);
+        let mut fill = themed_material_fill(d, material, lift);
         if drawn && !active {
-            fill = [fill[0] * 0.72, fill[1] * 0.72, fill[2] * 0.72, 0.80];
+            if !theme.dark() {
+                fill = [fill[0] * 0.86, fill[1] * 0.86, fill[2] * 0.86, 0.80];
+            } else {
+                fill = [fill[0] * 0.72, fill[1] * 0.72, fill[2] * 0.72, 0.80];
+            }
         }
         d.rect(cxp + inset, cy0 + inset, wch - inset * 2.0, chip_h - inset * 2.0, chip_h * 0.5, fill);
-        let ink = material.ink(acc, lift);
+        let ink = themed_material_ink(d, material, lift);
         let sw = sector_color_for(ui, i);
         let sw_col = if drawn && !active { dimmed_swatch(sw) } else { sw };
         let sw_r = 5.0;
@@ -6152,10 +7003,10 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
         if o.weight > 1 {
             let bx = cxp + wch - SP_LG - 26.0;
             let bh = 18.0;
-            let bfill = mix(SURF_HIGH, acc, if active { 0.30 } else { 0.16 });
+            let bfill = if !d.th().dark() { mix(SURF_HIGH, acc, if active { 0.38 } else { 0.20 }) } else { mix(SURF_HIGH, acc, if active { 0.30 } else { 0.16 }) };
             d.rect(bx, cy0 + chip_h * 0.5 - bh * 0.5, 26.0, bh, bh * 0.5, [bfill[0], bfill[1], bfill[2], 1.0]);
             let wt = format!("x{}", o.weight);
-            d.text_at(&wt, bx + 13.0, cy0 + chip_h * 0.5, TYPE_MICRO, FontStyle::Bold, [ink[0], ink[1], ink[2], ink_a], Align::Center);
+            d.text_at(&wt, bx + 13.0, cy0 + chip_h * 0.5, TYPE_MICRO, FontStyle::Mono, [ink[0], ink[1], ink[2], ink_a], Align::Center);
         }
         if d.focused(action) {
             focus_ring(d, cxp, cy0, wch, chip_h, chip_h * 0.5);
@@ -6165,7 +7016,7 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
     }
 
     // ---- status row -----------------------------------------------------
-    let pill_fill = round_material.fill(acc, 0.0);
+    let pill_fill = themed_material_fill(d, round_material, 0.0);
     d.rect(stack_left, status_y, round_w, round_h, RADIUS_FULL, pill_fill);
     #[cfg(test)]
     if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
@@ -6182,7 +7033,7 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
     let draw_hover = d.hover_amount(UiAction::Draw);
     let draw_press = d.press_amount(UiAction::Draw);
     let draw_lift = design::lift(draw_hover, draw_press);
-    let on_accent = ON_ACCENT;
+    let on_accent = theme.on_accent();
     let draw_focused = d.focused(UiAction::Draw);
     let draw_full_w = stack_w;
     let sec_inner = (stack_w - card_pad * 2.0).max(0.0);
@@ -6274,8 +7125,8 @@ fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
             }
             let y = hist_row_y - ch * 0.5;
             let material = if k == 0 { Material::AccentContainer } else { Material::Surface };
-            d.rect(hx, y, cw, ch, ch * 0.5, material.fill(acc, 0.0));
-            d.text_at(label, hx + cw * 0.5, hist_row_y, TYPE_LABEL, FontStyle::Bold, material.ink(acc, 0.0), Align::Center);
+            d.rect(hx, y, cw, ch, ch * 0.5, themed_material_fill(d, material, 0.0));
+            d.text_at(label, hx + cw * 0.5, hist_row_y, TYPE_LABEL, FontStyle::Mono, themed_material_ink(d, material, 0.0), Align::Center);
             hx += cw + hist_gap;
         }
     }
@@ -6311,7 +7162,7 @@ fn draw_wheel_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
     d.rect(0.0, 0.0, lw, lh, 0.0, [0.0, 0.0, 0.0, SCRIM_ALPHA * t]);
     hits.push((UiAction::WheelEditClose, [0.0, 0.0, lw, lh]));
     ui.sheet_rect.set(Some([sx, sy0, sheet_w, sheet_h]));
-    let fill = Material::SurfaceRaised.fill(d.acc, 0.0);
+    let fill = themed_material_fill(d, Material::SurfaceRaised, 0.0);
     d.rect(sx, sy0, sheet_w, sheet_h, RADIUS_XL, [fill[0], fill[1], fill[2], t]);
     hits.push((UiAction::WheelEditClose, [sx, sy0, sheet_w, sheet_h]));
 
@@ -6319,7 +7170,7 @@ fn draw_wheel_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
     let inner_w = sheet_w - SP_XL * 2.0;
     // header
     let head_cy = sy0 + 30.0;
-    d.text_at(if cjk { "编辑选项" } else { "Edit options" }, px0, head_cy, TYPE_TITLE, FontStyle::Bold, [INK_PRIMARY[0], INK_PRIMARY[1], INK_PRIMARY[2], t], Align::Left);
+    d.text_at(if cjk { "编辑选项" } else { "Edit options" }, px0, head_cy, TYPE_TITLE, FontStyle::Bold, [d.th().ink_primary()[0], d.th().ink_primary()[1], d.th().ink_primary()[2], t], Align::Left);
     let done = if cjk { "完成" } else { "Done" };
     let done_w = d.measure(done, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
     let done_x = sx + sheet_w - SP_XL - done_w;
@@ -6327,7 +7178,7 @@ fn draw_wheel_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
     {
         let hov = if d.ui.hovered == Some(UiAction::WheelEditClose) { d.ui.hover_t } else { 0.0 };
         let prs = if d.ui.pressed == Some(UiAction::WheelEditClose) { d.ui.press_t } else { 0.0 };
-        let f = Material::AccentContainer.fill(d.acc, hov * 0.6 + prs);
+        let f = themed_material_fill(d, Material::AccentContainer, hov * 0.6 + prs);
         d.rect(done_x, done_y, done_w, 34.0, 17.0, [f[0], f[1], f[2], t]);
         let ink = acc_ink_text(d.acc);
         d.text_at(done, done_x + done_w * 0.5, head_cy, TYPE_LABEL, FontStyle::Bold, [ink[0], ink[1], ink[2], t], Align::Center);
@@ -6338,7 +7189,7 @@ fn draw_wheel_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
     }
     // column sub-header
     let col_cy = sy0 + 54.0;
-    let col_ink = [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], t];
+    let col_ink = [d.th().ink_muted()[0], d.th().ink_muted()[1], d.th().ink_muted()[2], t];
     d.text_tr(if cjk { "选项" } else { "OPTION" }, px0 + 22.0, col_cy, TYPE_CAPTION, FontStyle::Bold, col_ink, Align::Left, 0.05);
     let wpill = 56.0;
     let del_w = 34.0;
@@ -6361,7 +7212,7 @@ fn draw_wheel_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
             break;
         }
         // row surface: a tonal capsule inset in the sheet
-        let row_fill = Material::Surface.fill(d.acc, 0.0);
+        let row_fill = themed_material_fill(d, Material::Surface, 0.0);
         d.rect(px0, ry + 3.0, inner_w, row_h - 6.0, RADIUS_MD, [row_fill[0], row_fill[1], row_fill[2], 0.55 * t]);
         // swatch
         let sw = sector_color_for(ui, i);
@@ -6378,17 +7229,17 @@ fn draw_wheel_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
             px = (px * label_max / wl).max(9.0);
         }
         let _ = &mut label;
-        d.text_at(&label, px0 + 12.0 + swr * 2.0 + SP_SM, rcy, px, FontStyle::Bold, [INK_PRIMARY[0], INK_PRIMARY[1], INK_PRIMARY[2], t], Align::Left);
+        d.text_at(&label, px0 + 12.0 + swr * 2.0 + SP_SM, rcy, px, FontStyle::Bold, [d.th().ink_primary()[0], d.th().ink_primary()[1], d.th().ink_primary()[2], t], Align::Left);
         // weight cycle button: "xN"
         let wa = UiAction::WheelWeight(i);
         let wh = if d.ui.hovered == Some(wa) { d.ui.hover_t } else { 0.0 };
         let wp = if d.ui.pressed == Some(wa) { d.ui.press_t } else { 0.0 };
         let wlft = design::lift(wh, wp);
-        let wfill = Material::Surface.fill(d.acc, wlft);
+        let wfill = themed_material_fill(d, Material::Surface, wlft);
         let wcy0 = rcy - 15.0;
         d.rect(wt_x, wcy0, wpill, 30.0, 15.0, [wfill[0], wfill[1], wfill[2], t]);
         let w_txt = format!("x{}", o.weight);
-        let wink: [f32; 3] = if o.weight > 1 { acc_ink_text(d.acc) } else { [INK_SECONDARY[0], INK_SECONDARY[1], INK_SECONDARY[2]] };
+        let wink: [f32; 3] = if o.weight > 1 { acc_ink_text(d.acc) } else { [d.th().ink_secondary()[0], d.th().ink_secondary()[1], d.th().ink_secondary()[2]] };
         d.text_at(&w_txt, wt_x + wpill * 0.5, rcy, TYPE_LABEL, FontStyle::Bold, [wink[0], wink[1], wink[2], t], Align::Center);
         if d.focused(wa) {
             focus_ring(d, wt_x, wcy0, wpill, 30.0, 15.0);
@@ -6405,15 +7256,15 @@ fn draw_wheel_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
         let can_delete = n > wheel::MIN_OPTIONS;
         let dfill = if armed {
             let k = 0.92 + 0.08 * dlft;
-            [DANGER[0] * k, DANGER[1] * k, DANGER[2] * k, t]
+            [d.th().danger()[0] * k, d.th().danger()[1] * k, d.th().danger()[2] * k, t]
         } else if can_delete {
-            let f = Material::Surface.fill(d.acc, dlft);
+            let f = themed_material_fill(d, Material::Surface, dlft);
             [f[0], f[1], f[2], t]
         } else {
-            [SURF_CONTAINER[0], SURF_CONTAINER[1], SURF_CONTAINER[2], 0.6 * t]
+            [d.th().surface_container()[0], d.th().surface_container()[1], d.th().surface_container()[2], 0.6 * t]
         };
         d.rect(dx0, dy0, del_w, 30.0, 15.0, dfill);
-        let dink = if armed { [0.12, 0.05, 0.04, t] } else if can_delete { [INK_SECONDARY[0], INK_SECONDARY[1], INK_SECONDARY[2], 0.9 * t] } else { [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], 0.4 * t] };
+        let dink = if armed { [0.12, 0.05, 0.04, t] } else if can_delete { [d.th().ink_secondary()[0], d.th().ink_secondary()[1], d.th().ink_secondary()[2], 0.9 * t] } else { [d.th().ink_muted()[0], d.th().ink_muted()[1], d.th().ink_muted()[2], 0.4 * t] };
         d.icon(if armed { Icon::Check } else { Icon::Delete }, dx0 + del_w * 0.5, rcy, 17.0, dink);
         if d.focused(da) && can_delete {
             focus_ring(d, dx0, dy0, del_w, 30.0, 15.0);
@@ -6436,13 +7287,13 @@ fn draw_wheel_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
         let add_w = 64.0;
         let box_w = inner_w - add_w - SP_SM;
         let focused = ui.wheel_edit_row == usize::MAX;
-        let field_fill = if focused { rgba(accent_container(d.acc), t) } else { let c = Material::Recessed.fill(d.acc, 0.0); [c[0], c[1], c[2], t] };
+        let field_fill = if focused { let c = d.accent_container_ink_fill(0.0); [c[0], c[1], c[2], t] } else { let c = themed_material_fill(d, Material::Recessed, 0.0); [c[0], c[1], c[2], t] };
         d.rect(px0, box_y, box_w, box_h, RADIUS_XS, field_fill);
-        let ink = if focused { accent_damp(d.acc, t) } else { [INK_SECONDARY[0], INK_SECONDARY[1], INK_SECONDARY[2], 0.9 * t] };
+        let ink = if focused { accent_damp(d.acc, t) } else { [d.th().ink_secondary()[0], d.th().ink_secondary()[1], d.th().ink_secondary()[2], 0.9 * t] };
         let placeholder = if cjk { "输入新选项名称…" } else { "New option name…" };
         let draft = ui.wheel_draft.clone();
         let shown = if draft.is_empty() { placeholder } else { &draft };
-        let show_ink = if draft.is_empty() { [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], 0.8 * t] } else { ink };
+        let show_ink = if draft.is_empty() { [d.th().ink_muted()[0], d.th().ink_muted()[1], d.th().ink_muted()[2], 0.8 * t] } else { ink };
         d.text_at(shown, px0 + 14.0, box_y + box_h * 0.5, TYPE_SUBTITLE, if draft.is_empty() { FontStyle::Regular } else { FontStyle::Bold }, show_ink, Align::Left);
         if focused {
             let tw = if draft.is_empty() { 0.0 } else { d.measure(&draft, TYPE_SUBTITLE, FontStyle::Bold, 0.0) };
@@ -6459,7 +7310,7 @@ fn draw_wheel_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f
         let ah = if d.ui.hovered == Some(UiAction::EditOptions) { d.ui.hover_t } else { 0.0 };
         let ap = if d.ui.pressed == Some(UiAction::EditOptions) { d.ui.press_t } else { 0.0 };
         let alift = design::lift(ah, ap);
-        let ab = Material::Accent.fill(d.acc, alift);
+        let ab = themed_material_fill(d, Material::Accent, alift);
         let ac = if can_add { d.acc } else { mix(SURF_HIGH, d.acc, 0.25) };
         let _ = ab;
         d.rect(ax, box_y, add_w, box_h, RADIUS_XS, if can_add { [ac[0], ac[1], ac[2], t] } else { [ac[0], ac[1], ac[2], 0.55 * t] });
@@ -6496,13 +7347,13 @@ fn draw_number_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: 
     d.rect(0.0, 0.0, lw, lh, 0.0, [0.0, 0.0, 0.0, SCRIM_ALPHA * t]);
     hits.push((UiAction::NumberEditClose, [0.0, 0.0, lw, lh]));
     ui.sheet_rect.set(Some([sx, sy0, sheet_w, sheet_h]));
-    let fill = Material::SurfaceRaised.fill(d.acc, 0.0);
+    let fill = themed_material_fill(d, Material::SurfaceRaised, 0.0);
     d.rect(sx, sy0, sheet_w, sheet_h, RADIUS_XL, [fill[0], fill[1], fill[2], t]);
     hits.push((UiAction::NumberEditClose, [sx, sy0, sheet_w, sheet_h]));
     let px0 = sx + SP_XL;
     let inner_w = sheet_w - SP_XL * 2.0;
     let head_cy = sy0 + 30.0;
-    d.text_at(if cjk { "编辑号码范围" } else { "Edit number range" }, px0, head_cy, TYPE_TITLE, FontStyle::Bold, [INK_PRIMARY[0], INK_PRIMARY[1], INK_PRIMARY[2], t], Align::Left);
+    d.text_at(if cjk { "编辑号码范围" } else { "Edit number range" }, px0, head_cy, TYPE_TITLE, FontStyle::Bold, [d.th().ink_primary()[0], d.th().ink_primary()[1], d.th().ink_primary()[2], t], Align::Left);
     let done = if cjk { "完成" } else { "Done" };
     let done_w = d.measure(done, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
     let done_x = sx + sheet_w - SP_XL - done_w;
@@ -6510,7 +7361,7 @@ fn draw_number_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: 
     {
         let hov = if d.ui.hovered == Some(UiAction::NumberEditClose) { d.ui.hover_t } else { 0.0 };
         let prs = if d.ui.pressed == Some(UiAction::NumberEditClose) { d.ui.press_t } else { 0.0 };
-        let f = Material::AccentContainer.fill(d.acc, hov * 0.6 + prs);
+        let f = themed_material_fill(d, Material::AccentContainer, hov * 0.6 + prs);
         d.rect(done_x, done_y, done_w, 34.0, 17.0, [f[0], f[1], f[2], t]);
         let ink = acc_ink_text(d.acc);
         d.text_at(done, done_x + done_w * 0.5, head_cy, TYPE_LABEL, FontStyle::Bold, [ink[0], ink[1], ink[2], t], Align::Center);
@@ -6530,11 +7381,11 @@ fn draw_number_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: 
     ];
     for (k, (cap, draft, idx)) in drafts.iter().enumerate() {
         let fx = px0 + k as f32 * (fw + gap);
-        d.text_tr(cap, fx + 2.0, field_y - 12.0, TYPE_CAPTION, FontStyle::Bold, [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], t], Align::Left, 0.05);
+        d.text_tr(cap, fx + 2.0, field_y - 12.0, TYPE_CAPTION, FontStyle::Bold, [d.th().ink_muted()[0], d.th().ink_muted()[1], d.th().ink_muted()[2], t], Align::Left, 0.05);
         let focused = ui.num_edit_field == *idx;
-        let ffill = if focused { rgba(accent_container(d.acc), t) } else { let c = Material::Recessed.fill(d.acc, 0.0); [c[0], c[1], c[2], t] };
+        let ffill = if focused { let c = d.accent_container_ink_fill(0.0); [c[0], c[1], c[2], t] } else { let c = themed_material_fill(d, Material::Recessed, 0.0); [c[0], c[1], c[2], t] };
         d.rect(fx, field_y, fw, field_h, RADIUS_XS, ffill);
-        let ink = if focused { accent_damp(d.acc, t) } else { [INK_PRIMARY[0], INK_PRIMARY[1], INK_PRIMARY[2], t] };
+        let ink = if focused { accent_damp(d.acc, t) } else { [d.th().ink_primary()[0], d.th().ink_primary()[1], d.th().ink_primary()[2], t] };
         let shown = if draft.is_empty() { "—".to_string() } else { (*draft).to_string() };
         d.text_at(&shown, fx + fw * 0.5, field_y + field_h * 0.5, TYPE_TITLE, FontStyle::Bold, ink, Align::Center);
         if focused {
@@ -6566,7 +7417,7 @@ fn draw_number_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: 
     // apply button: the accent capsule
     let ay = sy0 + sheet_h - SP_XL - 42.0;
     let active = !ui.num_draft_min.is_empty() && !ui.num_draft_max.is_empty();
-    let ab = if active { Material::Accent.fill(d.acc, 0.0) } else { Material::Surface.fill(d.acc, 0.0) };
+    let ab = if active { themed_material_fill(d, Material::Accent, 0.0) } else { themed_material_fill(d, Material::Surface, 0.0) };
     d.rect(px0, ay, inner_w, 42.0, 21.0, [ab[0], ab[1], ab[2], if active { t } else { 0.5 * t }]);
     let apply_label = if cjk { "应用" } else { "Apply" };
     let aink = if active { [ON_ACCENT[0], ON_ACCENT[1], ON_ACCENT[2], t] } else { [INK_MUTED[0], INK_MUTED[1], INK_MUTED[2], 0.6 * t] };
@@ -6655,14 +7506,61 @@ fn main() -> anyhow::Result<()> {
     // into an offscreen sRGB target and writes raw RGBA8 rows there.
     if let Some(path) = std::env::var_os("LUCKY_DUMP_FRAME") {
         let mut app = App::new();
+        // the saved theme mode may hold dark/light explicitly; LUCKY_THEME
+        // forces the system theme for the QA dump
+        if std::env::var("LUCKY_THEME").is_ok() {
+            app.theme_mode = 0;
+            let system_light = std::env::var("LUCKY_THEME")
+                .map(|v| v.trim().eq_ignore_ascii_case("light"))
+                .unwrap_or(false);
+            app.theme = style::Theme::from_mode(0, system_light);
+            app.refresh_accent();
+            app.rebuild_tiles();
+            app.scene_dirty = true;
+        }
         if std::env::var("LUCKY_DUMP_WHEEL").is_ok() {
             app.mode = Mode::Wheel;
             app.wheel_rot = wheel_rest_rot(app.wheel.len());
         }
+        // optional QA states for the headless dump: prefs sheet open (also
+        // collapses the top bar) and a settled wheel/board result
+        if std::env::var("LUCKY_DUMP_PREFS").is_ok() {
+            app.prefs_open = true;
+            app.prefs_t = 1.0;
+            app.topbar_collapse = 1.0;
+        }
+        if std::env::var("LUCKY_DUMP_RESULT").is_ok() {
+            app.selected = Some(6);
+            app.status_time = 0.0;
+            if app.mode == Mode::Wheel {
+                app.wheel_selected = Some(2);
+            }
+        }
+        // optional QA colour state: LUCKY_DUMP_STYLE=0..3, LUCKY_DUMP_GLASS=0..2,
+        // LUCKY_DUMP_PUREBLACK=1
+        if let Ok(v) = std::env::var("LUCKY_DUMP_STYLE") {
+            if let Ok(i) = v.trim().parse::<u8>() {
+                app.color_style = i.min(3);
+                app.refresh_accent();
+            }
+        }
+        if let Ok(v) = std::env::var("LUCKY_DUMP_GLASS") {
+            if let Ok(i) = v.trim().parse::<u8>() {
+                app.liquid_glass = i.min(2);
+            }
+        }
+        if std::env::var("LUCKY_DUMP_PUREBLACK").is_ok() {
+            app.pure_black = true;
+        }
+        // settle the sheet eases (style_t / glass_t / preset_t / the sheet
+        // slide) the way a frame loop would before the frame is drawn
+        for _ in 0..12 {
+            app.update(0.05);
+        }
         let (w, h) = (1280u32, 800u32);
         let ui = app.snapshot();
         let pixels = Renderer::dump_png(w, h, |text| {
-            draw_ui(text, &ui, w as f32, h as f32);
+            draw_ui_glass(text, &ui, w as f32, h as f32).1
         })?;
         std::fs::write(&path, &pixels)?;
         log::info!("wrote {} bytes to {}", pixels.len(), path.to_string_lossy());
@@ -6687,6 +7585,9 @@ mod tests {
     fn test_snapshot() -> UiSnapshot {
         UiSnapshot {
             time: 1.0,
+            view_w: 1280,
+            view_h: 800,
+            glass_scale: 1.0,
             phase: Phase::Idle,
             range: Range::normalized(1, 36),
             selected_value: None,
@@ -6706,9 +7607,16 @@ mod tests {
             prefs_hovered: None,
             accent_on: false,
             accent_preset: 0,
-            accent_seed_hex: "auto".to_string(),
-            toggle_t: [[0.0, 0.0]; 3],
+            light_theme: false,
+            topbar_collapse: 0.0,
+            toggle_t: [[0.0, 0.0]; 4],
             preset_t: [0.0; 6],
+            style_t: [0.0; 4],
+            glass_t: [0.0; 3],
+            prism_seed: FLCLASH_SEED & 0x00FF_FFFF,
+            color_style: 0,
+            pure_black: false,
+            liquid_glass: 1,
             sheet_rect: std::cell::Cell::new(None),
             focus: None,
             remaining: 36,
@@ -7953,12 +8861,20 @@ mod tests {
         app.set_accent_preset(2);
         assert!(app.accent_on, "picking a palette turns the accent on");
         assert_eq!(app.accent_seed, Some(ACCENT_SEEDS[2]));
-        assert_eq!(app.accent, monet_accent_from_seed(ACCENT_SEEDS[2]));
+        // the accent is the seeded HCT scheme's primary role (prism_ui
+        // seededColorScheme), not a hand-rolled HSL tint
+        let want = prism::argb_rgb(
+            prism::seeded_scheme(ACCENT_SEEDS[2] | 0xFF00_0000, app.theme.light, prism::ColorStyle::from_u8(app.color_style)).primary,
+        );
+        assert_eq!(app.accent, want);
         app.set_accent_preset(5); // auto / Monet
         assert_eq!(app.accent_seed, None);
         let prefs = app.current_prefs();
         assert!(prefs.accent_on);
         assert_eq!(prefs.accent_preset, 5);
+        // preset 0 is FlClash's default seed
+        app.set_accent_preset(0);
+        assert_eq!(app.accent_seed, Some(FLCLASH_SEED));
         // round-trips through the config text
         let text = prefs.serialize();
         let back = config::parse(&text);

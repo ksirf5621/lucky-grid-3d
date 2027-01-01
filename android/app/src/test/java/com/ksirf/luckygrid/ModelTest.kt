@@ -1,5 +1,7 @@
 package com.ksirf.luckygrid
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -511,6 +513,8 @@ class ModelTest {
         assertTrue(st.accentOn)
         st.applyAccentOn(false)
         assertFalse(st.accentOn)
+        // default preset is 0 = the FlClash seed (#F44847), like the desktop
+        assertEquals(0, st.accentPreset)
         st.applyAccentPreset(2)
         assertTrue("picking a preset enables the accent", st.accentOn)
         assertEquals(2, st.accentPreset)
@@ -523,14 +527,127 @@ class ModelTest {
     }
 
     @Test
-    fun monetAccentFromSeedIsUsableAndKeepsHue() {
-        for (seed in ACCENT_PRESET_SEEDS) {
-            if (seed < 0) continue
-            val c = monetAccentFromSeed(seed)
-            val hsl = rgbToHsl(floatArrayOf(c.red, c.green, c.blue))
-            assertTrue("lightness usable for seed $seed: ${hsl[2]}", hsl[2] in 0.45f..0.86f)
+    fun prismAccentPresetsResolveToReadablePrimaries() {
+        // prism_ui seededColorScheme: every preset seed (incl. the FlClash default)
+        // solves to a primary whose tone is the role's tone and that is opaque
+        for (i in ACCENT_PRESET_SEEDS.indices) {
+            if (ACCENT_PRESET_SEEDS[i] < 0) continue
+            val dark = presetAccentColor(i, dark = true, style = ColorStyle.vivid)
+            val light = presetAccentColor(i, dark = false, style = ColorStyle.vivid)
+            val (hue, chroma, _) = PrismColor.hctFrom(dark.toArgb())
+            assertEquals(
+                "dark preset $i keeps the seed hue",
+                PrismColor.hctFrom(ACCENT_PRESET_SEEDS[i].toInt() or 0xFF000000.toInt()).first,
+                hue,
+                4.0,
+            )
+            assertTrue("dark preset $i has chroma ($chroma)", chroma > 20.0)
+            // dark accent is the seed's tone + 3 clamped to 50..75 (the re-solve keeps it in that band)
+            assertTrue("dark primary tone in 50..75", PrismColor.hctFrom(dark.toArgb()).third in 45.0..80.0)
+            // light accent is solved through the same hue and stays a mid tone
+            val lh = PrismColor.hctFrom(light.toArgb())
+            assertEquals("light preset $i keeps the seed hue", PrismColor.hctFrom(ACCENT_PRESET_SEEDS[i].toInt() or 0xFF000000.toInt()).first, lh.first, 4.0)
+            assertTrue("light primary is a mid tone (${lh.third})", lh.third in 20.0..70.0)
         }
-        val blue = monetAccentFromSeed(0x4f8cffL)
-        assertTrue("blue seed stays blue", blue.blue > blue.red)
+        // the FlClash default seed is red: the blue preset stays blue
+        val blue = seededColorScheme(0xFF4F8CFF.toInt(), dark = true, style = ColorStyle.vivid)
+        assertTrue("blue seed stays blue", (blue.primary and 0xFF) > ((blue.primary shr 16) and 0xFF))
+        // style changes the scheme: monochrome is neutral
+        val mono = seededColorScheme(FLCLASH_SEED, dark = true, style = ColorStyle.monochrome)
+        assertTrue("monochrome primary is neutral", PrismColor.hctFrom(mono.primary).second < 4.0)
+        // auto preset is one of the auto seeds' primaries
+        val auto = presetAccentColor(ACCENT_AUTO_PRESET, dark = true, style = ColorStyle.vivid)
+        assertEquals(
+            "auto preset 5 follows the minute rotation of AUTO_SEEDS",
+            Color(seededColorScheme(activeSeed(ACCENT_AUTO_PRESET), true, ColorStyle.vivid).primary),
+            auto,
+        )
+    }
+
+    @Test
+    fun prismPrefsAreStoredAndAppliedByState() {
+        val st = LuckyState()
+        assertEquals(0, st.colorStyle)
+        assertFalse(st.pureBlack)
+        assertEquals(1, st.liquidGlass)
+        st.applyColorStyle(2)
+        assertEquals(2, st.colorStyle)
+        st.applyColorStyle(99)
+        assertEquals(3, st.colorStyle)
+        st.applyPureBlack(true)
+        assertTrue(st.pureBlack)
+        st.applyLiquidGlass(2)
+        assertEquals(2, st.liquidGlass)
+        st.applyLiquidGlass(-1)
+        assertEquals(0, st.liquidGlass)
+        st.applyLiquidGlass(7)
+        assertEquals(2, st.liquidGlass)
+    }
+
+    @Test
+    fun liquidGlassPresetsFollowPrismUiValues() {
+        val dark = seededColorScheme(FLCLASH_SEED, dark = true, style = ColorStyle.vivid)
+        val light = seededColorScheme(FLCLASH_SEED, dark = false, style = ColorStyle.vivid)
+        val reg = LiquidGlassStyle.regular(dark)
+        assertEquals(20f, reg.blur)
+        assertEquals(2.84f, reg.saturation)
+        assertEquals(0.62f, reg.tint[3], 1e-5f)
+        assertEquals(1.5f, reg.rimBlur)
+        assertEquals(0.32f, reg.hairline, 1e-5f)
+        assertEquals(0.75f, reg.hairlineSide, 1e-5f)
+        // standard tier hides the rim blur, ultra keeps it
+        assertEquals(0f, reg.standardTier().rimBlur)
+        assertEquals(1.5f, reg.rimBlur)
+        // light regular tint is 0x8AFDFDFD
+        val lreg = LiquidGlassStyle.regular(light)
+        assertEquals(0.541f, lreg.tint[3], 1e-3f)
+        assertEquals(2.08f, lreg.saturation)
+        // menu: blur 32 (12 logical → host density scaling is in the shader on Dart), rim 0, brightness 1.8 dark / 1.1 light
+        val menu = LiquidGlassStyle.menu(dark)
+        assertEquals(32f, menu.blur)
+        assertEquals(1.75f, menu.saturation)
+        assertEquals(1.8f, menu.brightness)
+        assertEquals(0f, menu.rimBlur)
+        assertEquals(0.32f, menu.hairline, 1e-3f)
+        assertEquals(0.63f, menu.tint[3], 1e-3f)
+        assertEquals(1.1f, LiquidGlassStyle.menu(light).brightness)
+        // tinted takes the accent colour at alpha 0.82
+        val t = LiquidGlassStyle.tinted(dark, 0xFF4F8CFF.toInt())
+        assertEquals(0.82f, t.tint[3], 1e-5f)
+        assertEquals(0.31f, t.tint[0], 1e-2f)
+        assertEquals(0.55f, t.tint[1], 1e-2f)
+        assertEquals(1.2f, t.saturation)
+    }
+
+    @Test
+    fun saturationBrightnessMatrixLeavesLumaAndAppliesBrightness() {
+        val m = saturationBrightnessMatrix(1f, 2f)
+        // identity saturation, x2 brightness on the diagonal
+        assertEquals(2f, m[0], 1e-5f)
+        assertEquals(2f, m[6], 1e-5f)
+        assertEquals(2f, m[12], 1e-5f)
+        assertEquals(1f, m[18], 1e-5f)
+        // grey in, grey out at the same (x2) value
+        val grey = 0.5f * (m[1] + m[6] + m[11])
+        assertEquals(1f, grey, 1e-4f)
+        // desaturate hue-preserving: s=0 rows are the luma weights times b
+        val d = saturationBrightnessMatrix(0f, 1f)
+        assertEquals(d[0], d[5], 1e-5f)
+        assertEquals(d[0], d[10], 1e-5f)
+    }
+
+    @Test
+    fun themeModeDefaultsToSystemAndClampsOutOfRange() {
+        val st = LuckyState()
+        assertEquals(0, st.themeMode)
+        st.applyThemeMode(2)
+        assertEquals(2, st.themeMode)
+        st.applyThemeMode(9)
+        assertEquals(2, st.themeMode)
+        st.applyThemeMode(-3)
+        assertEquals(0, st.themeMode)
+        // an out-of-range persisted value is clamped on load
+        val loaded = LuckyState(initialThemeMode = 7)
+        assertEquals(2, loaded.themeMode)
     }
 }

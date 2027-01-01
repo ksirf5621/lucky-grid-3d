@@ -55,6 +55,18 @@ pub struct Preferences {
     pub wheel_history: Vec<String>,
     /// Pointer style of the wheel: 0 = fade (vinnete, default), 1 = cone.
     pub pointer_style: u8,
+    /// Theme mode (FlClash-style light/dark switch): 0 = follow system
+    /// (default, dark unless LUCKY_THEME=light), 1 = dark, 2 = light.
+    pub theme_mode: u8,
+    /// prism_ui `ColorStyle`: 0 = vivid (default), 1 = tinted, 2 = soft,
+    /// 3 = monochrome. The seeded HCT scheme turns the seed into every role.
+    pub color_style: u8,
+    /// prism_ui `toPureBlack`: dark surfaces drop to black (dark mode only).
+    pub pure_black: bool,
+    /// prism_ui `LiquidGlassMode`: 0 = none, 1 = standard (default),
+    /// 2 = ultra. Standard runs the real Liquid Glass shader on the floating
+    /// surfaces; none keeps the flat tonal fills.
+    pub liquid_glass: u8,
 }
 
 /// Number of accent presets offered in Preferences (and in the config file).
@@ -74,6 +86,10 @@ impl Default for Preferences {
             wheel: Vec::new(),
             wheel_history: Vec::new(),
             pointer_style: 0,
+            theme_mode: 0,
+            color_style: 0,
+            pure_black: false,
+            liquid_glass: 1,
         }
     }
 }
@@ -197,6 +213,43 @@ pub fn parse(text: &str) -> Preferences {
             "pointer_style" | "pointer" => {
                 if let Some(v) = value.trim().parse::<usize>().ok() {
                     prefs.pointer_style = (v as u8).min(1);
+                }
+            }
+            "theme_mode" | "theme" => {
+                let v = value.trim().trim_matches('"').to_ascii_lowercase();
+                match v.as_str() {
+                    "dark" | "1" => prefs.theme_mode = 1,
+                    "light" | "2" => prefs.theme_mode = 2,
+                    "system" | "auto" | "0" => prefs.theme_mode = 0,
+                    _ => {}
+                }
+            }
+            "color_style" | "colorstyle" => {
+                let v = value.trim().trim_matches('"').to_ascii_lowercase();
+                if let Some(style) = match v.as_str() {
+                    "tinted" | "1" => Some(1),
+                    "soft" | "2" => Some(2),
+                    "monochrome" | "mono" | "3" => Some(3),
+                    "vivid" | "0" => Some(0),
+                    _ => None,
+                } {
+                    prefs.color_style = style;
+                }
+            }
+            "pure_black" | "pureblack" => {
+                if let Some(b) = parse_bool(value) {
+                    prefs.pure_black = b;
+                }
+            }
+            "liquid_glass" | "liquidglass" | "glass" => {
+                let v = value.trim().trim_matches('"').to_ascii_lowercase();
+                if let Some(mode) = match v.as_str() {
+                    "none" | "off" | "0" => Some(0),
+                    "ultra" | "2" => Some(2),
+                    "standard" | "on" | "1" => Some(1),
+                    _ => None,
+                } {
+                    prefs.liquid_glass = mode;
                 }
             }
             "wheel" => {
@@ -398,6 +451,14 @@ impl Preferences {
                 "wheel_history = {}\n",
                 "# Wheel pointer style: 0 = fade (vinnete), 1 = cone.\n",
                 "pointer_style = {}\n",
+                "# Theme mode: 0 = follow system, 1 = dark, 2 = light (FlClash-style switch).\n",
+                "theme_mode = {}\n",
+                "# prism_ui color style: 0 = vivid, 1 = tinted, 2 = soft, 3 = monochrome.\n",
+                "color_style = {}\n",
+                "# Pure black dark surfaces (prism_ui toPureBlack).\n",
+                "pure_black = {}\n",
+                "# Liquid Glass: 0 = none, 1 = standard, 2 = ultra.\n",
+                "liquid_glass = {}\n",
             ),
             self.range.0,
             self.range.1,
@@ -428,6 +489,10 @@ impl Preferences {
                 .collect::<Vec<_>>()
                 .join("; "),
             self.pointer_style.min(1),
+            self.theme_mode.min(2),
+            self.color_style.min(3),
+            self.pure_black,
+            self.liquid_glass.min(2),
         )
     }
 
@@ -470,11 +535,24 @@ mod tests {
             ],
             wheel_history: vec!["吃火锅".into(), "100% 确定".into()],
             pointer_style: 1,
+            theme_mode: 2,
+            color_style: 2,
+            pure_black: true,
+            liquid_glass: 2,
         };
         let text = prefs.serialize();
         assert_eq!(parse(&text), prefs);
         let defaults = parse(&Preferences::default().serialize());
         assert_eq!(defaults, Preferences::default());
+    }
+
+    #[test]
+    fn theme_mode_accepts_words_and_numbers() {
+        assert_eq!(parse("theme_mode = light").theme_mode, 2);
+        assert_eq!(parse("theme = \"Dark\"").theme_mode, 1);
+        assert_eq!(parse("theme_mode = system").theme_mode, 0);
+        assert_eq!(parse("theme_mode = 2").theme_mode, 2);
+        assert_eq!(parse("theme_mode = nonsense").theme_mode, 0);
     }
 
     #[test]

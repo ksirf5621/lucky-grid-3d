@@ -1,21 +1,18 @@
 package com.ksirf.luckygrid
 
 import android.content.Context
-import android.graphics.Color
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
-import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-        )
 
         // All Android preferences live in one private SharedPreferences file.
         // Uninstalling the app clears it (expected on Android).
@@ -39,7 +36,12 @@ class MainActivity : ComponentActivity() {
         val systemReducedMotion = animatorScale == 0f
         val reducedMotionPref = prefs.getBoolean("reduced_motion", false)
         val accentOn = prefs.getBoolean("accent_on", true)
-        val accentPreset = prefs.getInt("accent_preset", 5)
+        // default preset 0 = the FlClash seed (#F44847), the desktop default
+        val accentPreset = prefs.getInt("accent_preset", 0)
+        val savedThemeMode = prefs.getInt("theme_mode", 0) // 0 system / 1 dark / 2 light
+        val savedColorStyle = prefs.getInt("color_style", 0) // 0 vivid / 1 tinted / 2 soft / 3 monochrome
+        val savedPureBlack = prefs.getBoolean("pure_black", false)
+        val savedLiquidGlass = prefs.getInt("liquid_glass", 1) // 0 none / 1 standard / 2 ultra
         // Wheel mode: options ("label|weight|color" per entry, ';' separated; color
         // empty = coloured by position), history, pointer style and the active stage.
         val savedWheelOptions = decodeWheelOptions(prefs.getString("wheel_options", null))
@@ -59,6 +61,10 @@ class MainActivity : ComponentActivity() {
             initialReducedMotionPref = reducedMotionPref,
             initialAccentOn = accentOn,
             initialAccentPreset = accentPreset,
+            initialThemeMode = savedThemeMode,
+            initialColorStyle = savedColorStyle,
+            initialPureBlack = savedPureBlack,
+            initialLiquidGlass = savedLiquidGlass,
             initialOptions = savedWheelOptions,
             initialWheelHistory = savedWheelHistory,
             initialPointerStyle = savedPointerStyle,
@@ -74,11 +80,36 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            // Theme follows the accent switches (Monet / preset seed / amber)
+            // FlClash-style theme modes: follow system, dark or light. The
+            // accent switches (Monet / preset seed / amber) re-tone either one.
+            val systemDark = isSystemInDarkTheme()
+            val darkTheme = when (state.themeMode) {
+                1 -> true
+                2 -> false
+                else -> systemDark
+            }
+            // Edge-to-edge system bars follow the theme: dark bars for the
+            // light theme, light (transparent) bars for the dark one.
+            val view = LocalView.current
+            SideEffect {
+                if (!view.isInEditMode) {
+                    val window = (view.context as? ComponentActivity)?.window
+                    if (window != null) {
+                        WindowCompat.getInsetsController(window, view).apply {
+                            isAppearanceLightStatusBars = !darkTheme
+                            isAppearanceLightNavigationBars = !darkTheme
+                        }
+                    }
+                }
+            }
             LuckyTheme(
                 accentOn = state.accentOn,
                 accentPreset = state.accentPreset,
+                colorStyle = ColorStyle.entries[state.colorStyle.coerceIn(0, 3)],
+                pureBlack = state.pureBlack,
+                liquidGlass = LiquidGlassMode.fromStored(state.liquidGlass),
                 reducedMotion = state.reducedMotion,
+                darkTheme = darkTheme,
             ) {
                 LuckyScreen(
                     state = state,
@@ -101,6 +132,18 @@ class MainActivity : ComponentActivity() {
                         prefs.edit().putString("mode", if (wheel) "wheel" else "board").apply()
                     },
                     onWheelPersist = { persistWheel() },
+                    onThemeModeChanged = { mode ->
+                        prefs.edit().putInt("theme_mode", mode).apply()
+                    },
+                    onColorStyleChanged = { style ->
+                        prefs.edit().putInt("color_style", style).apply()
+                    },
+                    onPureBlackChanged = { on ->
+                        prefs.edit().putBoolean("pure_black", on).apply()
+                    },
+                    onLiquidGlassChanged = { mode ->
+                        prefs.edit().putInt("liquid_glass", mode).apply()
+                    },
                 )
             }
         }

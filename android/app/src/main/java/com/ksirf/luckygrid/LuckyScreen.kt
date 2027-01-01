@@ -1,6 +1,7 @@
 package com.ksirf.luckygrid
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -9,6 +10,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -92,9 +94,12 @@ private fun emSp(v: Float) = (v * DesignTokens.Type.em).sp
 // Shapes from the DESIGN.md §5 ladder: capsule for actions, large radius for
 // grouping, the 8 dp rung for tonal fields.
 private val Capsule: Shape = RoundedCornerShape(percent = 50)
-private val ShapeLg: Shape = RoundedCornerShape(DesignTokens.Radius.lg) // 28 dp: cards, stage, sheet
-private val ShapeMd: Shape = RoundedCornerShape(DesignTokens.Radius.md) // 20 dp: compact chips
-private val ShapeXs: Shape = RoundedCornerShape(DesignTokens.Radius.xs) // 8 dp: range fields
+// prism_ui `AppShape` (superellipse) at the prism_ui corner ladder: lg = 20 dp
+// cards / stage / sheet, md = 16 dp compact chips, sm = 8 dp range fields.
+private val ShapeLg: Shape = superellipseShape(AppCorner.LG)
+private val ShapeMd: Shape = superellipseShape(AppCorner.MD)
+private val ShapeSm: Shape = superellipseShape(AppCorner.SM)
+private val ShapeXs: Shape = superellipseShape(AppCorner.SM)
 private val AutoGradient = Brush.sweepGradient(
     listOf(
         Color(0xFF5B8CFF),
@@ -119,6 +124,10 @@ fun LuckyScreen(
     onNoRepeatChanged: (Boolean) -> Unit = {},
     onReducedMotionChanged: (Boolean) -> Unit = {},
     onAccentChanged: (Boolean, Int) -> Unit = { _, _ -> },
+    onThemeModeChanged: (Int) -> Unit = {},
+    onColorStyleChanged: (Int) -> Unit = {},
+    onPureBlackChanged: (Boolean) -> Unit = {},
+    onLiquidGlassChanged: (Int) -> Unit = {},
     onModeChanged: (Boolean) -> Unit = {},
     onWheelPersist: () -> Unit = {},
 ) {
@@ -135,23 +144,33 @@ fun LuckyScreen(
         }
     }
     LaunchedEffect(state.modeWheel) { onModeChanged(state.modeWheel) }
-    if (state.modeWheel) {
-        WheelScreen(
-            state = state,
-            onNoRepeatChanged = onNoRepeatChanged,
-            onReducedMotionChanged = onReducedMotionChanged,
-            onAccentChanged = onAccentChanged,
-            onWheelPersist = onWheelPersist,
-        )
-    } else {
-        BoardScreen(
-            state = state,
-            onRangeChanged = onRangeChanged,
-            onHistoryChanged = onHistoryChanged,
-            onNoRepeatChanged = onNoRepeatChanged,
-            onReducedMotionChanged = onReducedMotionChanged,
-            onAccentChanged = onAccentChanged,
-        )
+    LaunchedEffect(state.colorStyle) { onColorStyleChanged(state.colorStyle) }
+    LaunchedEffect(state.pureBlack) { onPureBlackChanged(state.pureBlack) }
+    LaunchedEffect(state.liquidGlass) { onLiquidGlassChanged(state.liquidGlass) }
+    // Liquid Glass host: the stage and the floating panes inside it capture
+    // the screen behind them and draw the frosted, tinted backdrop
+    val glassHost = rememberGlassHost()
+    LiquidGlassHost(glassHost) {
+        if (state.modeWheel) {
+            WheelScreen(
+                state = state,
+                onNoRepeatChanged = onNoRepeatChanged,
+                onReducedMotionChanged = onReducedMotionChanged,
+                onAccentChanged = onAccentChanged,
+                onThemeModeChanged = onThemeModeChanged,
+                onWheelPersist = onWheelPersist,
+            )
+        } else {
+            BoardScreen(
+                state = state,
+                onRangeChanged = onRangeChanged,
+                onHistoryChanged = onHistoryChanged,
+                onNoRepeatChanged = onNoRepeatChanged,
+                onReducedMotionChanged = onReducedMotionChanged,
+                onAccentChanged = onAccentChanged,
+                onThemeModeChanged = onThemeModeChanged,
+            )
+        }
     }
 }
 
@@ -167,11 +186,14 @@ private fun BoardScreen(
     onNoRepeatChanged: (Boolean) -> Unit = {},
     onReducedMotionChanged: (Boolean) -> Unit = {},
     onAccentChanged: (Boolean, Int) -> Unit = { _, _ -> },
+    onThemeModeChanged: (Int) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
     var showEdit by remember { mutableStateOf(false) }
-    var showPrefs by remember { mutableStateOf(false) }
+    var prefsOpen by remember { mutableStateOf(false) }
+    // FlClash-style collapsing top bar: title shrinks as the screen scrolls.
+    val topBarState = rememberCollapsingBarState()
     // first-run gesture hint: shown until the first draw starts, then stays away
     var hintSeen by remember { mutableStateOf(false) }
 
@@ -188,21 +210,67 @@ private fun BoardScreen(
     LaunchedEffect(state.accentOn, state.accentPreset) {
         onAccentChanged(state.accentOn, state.accentPreset)
     }
+    LaunchedEffect(state.themeMode) { onThemeModeChanged(state.themeMode) }
+    LaunchedEffect(prefsOpen) { topBarState.update(prefsOpen) }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(DesignTokens.Surface.lowest)
+            .background(DesignTokens.surfaceLowest)
             .windowInsetsPadding(WindowInsets.systemBars),
     ) {
         val compact = maxHeight < 640.dp
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = DesignTokens.Space.lg)
-                .padding(top = DesignTokens.Space.sm, bottom = DesignTokens.Space.md),
+                .padding(horizontal = DesignTokens.Space.lg),
         ) {
-            Header(state, onPrefs = { showPrefs = true }, onWheel = { state.switchStage(true) })
+            CollapsingTopBar(
+                title = "幸运抽号",
+                subtitle = "${state.range.min} – ${state.range.max} · 共 ${state.range.count} 个号码",
+                collapsed = topBarState.collapsed,
+                onToggle = { prefsOpen = !prefsOpen },
+            ) {
+                StageSwitch(wheel = false, onSwitch = { state.switchStage(true) })
+            }
+            if (prefsOpen) {
+                Spacer(Modifier.height(DesignTokens.Space.sm))
+                InlinePrefsPanel(
+                    state = state,
+                    onNoRepeat = { on ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyNoRepeat(on)
+                    },
+                    onReducedMotion = { on ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.toggleReducedMotionPref(on)
+                    },
+                    onAccentOn = { on ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyAccentOn(on)
+                    },
+                    onAccentPreset = { idx ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyAccentPreset(idx)
+                    },
+                    onThemeMode = { mode ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyThemeMode(mode)
+                    },
+                    onColorStyle = { idx ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyColorStyle(idx)
+                    },
+                    onPureBlack = { on ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyPureBlack(on)
+                    },
+                    onLiquidGlass = { idx ->
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        state.applyLiquidGlass(idx)
+                    },
+                )
+            }
             Spacer(Modifier.height(if (compact) 8.dp else DesignTokens.Space.md))
 
             // ---- 3D stage -------------------------------------------------
@@ -224,8 +292,8 @@ private fun BoardScreen(
                     // capsule (DESIGN.md §3: containers are opaque), retracts after the first draw
                     Surface(
                         shape = Capsule,
-                        color = DesignTokens.Surface.low,
-                        contentColor = DesignTokens.Ink.secondary,
+                        color = DesignTokens.surfaceLow,
+                        contentColor = DesignTokens.inkSecondary,
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(DesignTokens.Space.sm),
@@ -238,13 +306,13 @@ private fun BoardScreen(
                             Icon(
                                 UiIcons.Tune,
                                 contentDescription = null,
-                                tint = DesignTokens.Ink.muted,
+                                tint = DesignTokens.inkMuted,
                                 modifier = Modifier.size(13.dp),
                             )
                             Text(
                                 "拖拽旋转 · 双指缩放 · 点按抽取",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = DesignTokens.Ink.secondary,
+                                color = DesignTokens.inkSecondary,
                                 maxLines = 1,
                             )
                         }
@@ -320,8 +388,8 @@ private fun BoardScreen(
                     enabled = canRestore,
                     shapes = ButtonDefaults.shapes(),
                     colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = DesignTokens.Surface.highest,
-                        contentColor = DesignTokens.Ink.primary,
+                        containerColor = DesignTokens.surfaceHighest,
+                        contentColor = DesignTokens.inkPrimary,
                     ),
                     contentPadding = PaddingValues(horizontal = 12.dp),
                     modifier = Modifier
@@ -343,8 +411,8 @@ private fun BoardScreen(
                     },
                     shapes = ButtonDefaults.shapes(),
                     colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = DesignTokens.Surface.highest,
-                        contentColor = DesignTokens.Ink.primary,
+                        containerColor = DesignTokens.surfaceHighest,
+                        contentColor = DesignTokens.inkPrimary,
                     ),
                     contentPadding = PaddingValues(horizontal = 12.dp),
                     modifier = Modifier
@@ -363,30 +431,14 @@ private fun BoardScreen(
 
             Spacer(Modifier.height(DesignTokens.Space.sm))
             HistoryStrip(state.history)
+            Spacer(Modifier.height(DesignTokens.Space.xs))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .height(DesignTokens.Space.xs),
+            ) {}
         }
-    }
-
-    if (showPrefs) {
-        PreferencesSheet(
-            state = state,
-            onDismiss = { showPrefs = false },
-            onNoRepeat = { on ->
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                state.applyNoRepeat(on)
-            },
-            onReducedMotion = { on ->
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                state.toggleReducedMotionPref(on)
-            },
-            onAccentOn = { on ->
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                state.applyAccentOn(on)
-            },
-            onAccentPreset = { idx ->
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                state.applyAccentPreset(idx)
-            },
-        )
     }
 
     if (showEdit) {
@@ -401,88 +453,328 @@ private fun BoardScreen(
     }
 }
 
+/**
+ * FlClash-style collapsing top bar: a compact row (title + segmented stage
+ * switch + prefs toggle) that expands to the full headline when tall and
+ * shrinks to a single 56 dp bar when the screen scrolls or prefs are open.
+ */
 @Composable
-private fun Header(state: LuckyState, onPrefs: () -> Unit, onWheel: () -> Unit = {}) {
+internal fun CollapsingTopBar(
+    title: String,
+    subtitle: String,
+    collapsed: Boolean,
+    onToggle: () -> Unit,
+    trailing: @Composable () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                "幸运抽号",
-                style = MaterialTheme.typography.headlineLarge,
-                color = DesignTokens.Ink.primary,
-                maxLines = 1,
-            )
-            Text(
-                "${state.range.min} – ${state.range.max} · 共 ${state.range.count} 个号码",
-                style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
-                color = DesignTokens.Ink.secondary,
-                maxLines = 1,
-            )
-        }
-        // board/wheel switch: two-segment capsule; the board is the active
-        // table (accent container), the wheel segment is tonal
-        Surface(
-            onClick = onWheel,
-            shape = Capsule,
-            color = DesignTokens.Surface.high,
-            contentColor = DesignTokens.Ink.primary,
-            modifier = Modifier.semantics { contentDescription = "切换到轮盘" },
+    Column(modifier = Modifier.fillMaxWidth().padding(top = DesignTokens.Space.sm)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Surface(
-                    shape = Capsule,
-                    color = accentContainer(colors.primary, DesignTokens.Surface.highest),
-                    contentColor = accentBright(colors.primary),
-                ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = if (collapsed) MaterialTheme.typography.titleLarge
+                    else MaterialTheme.typography.headlineLarge,
+                    color = DesignTokens.inkPrimary,
+                    maxLines = 1,
+                )
+                if (!collapsed) {
                     Text(
-                        "数字格",
-                        style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        subtitle,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                        color = DesignTokens.inkSecondary,
                         maxLines = 1,
                     )
                 }
-                Text(
-                    "轮盘",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = DesignTokens.Ink.secondary,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 10.dp),
-                )
+            }
+            Spacer(Modifier.width(DesignTokens.Space.sm))
+            trailing()
+            Spacer(Modifier.width(DesignTokens.Space.sm))
+            // prefs toggle: tonal capsule with Tune + collapsed chevron/close
+            Surface(
+                onClick = onToggle,
+                shape = Capsule,
+                color = PrismColor.iconContainer(),
+                contentColor = DesignTokens.inkPrimary,
+                modifier = Modifier
+                    .height(DesignTokens.Size.secondaryHeight)
+                    .semantics {
+                        contentDescription = if (collapsed) "收起偏好设置" else "展开偏好设置"
+                    },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = DesignTokens.Space.md),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        if (collapsed) UiIcons.Close else UiIcons.Tune,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        if (collapsed) "关闭" else "偏好",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                    )
+                }
             }
         }
-        Spacer(Modifier.width(DesignTokens.Space.sm))
-        // preferences launcher: capsule with Tune icon + inline count badge
-        Surface(
-            onClick = onPrefs,
-            shape = Capsule,
-            color = DesignTokens.Surface.highest,
-            contentColor = DesignTokens.Ink.primary,
-            modifier = Modifier
-                .height(DesignTokens.Size.secondaryHeight)
-                .semantics { contentDescription = "偏好设置" },
+        // hairline divider that appears only when collapsed (FlClash top bar)
+        if (collapsed) {
+            Box(
+                modifier = Modifier
+                    .padding(top = 6.dp)
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(PrismColor.divider()),
+            )
+        }
+    }
+}
+
+/**
+ * Pill segmented control for the two stages (数字格 / 轮盘), FlClash style:
+ * a tonal track with the active segment filled by the accent container.
+ */
+@Composable
+internal fun StageSwitch(wheel: Boolean, onSwitch: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onSwitch,
+        shape = Capsule,
+        color = PrismColor.segmentTrack(),
+        contentColor = DesignTokens.inkPrimary,
+        modifier = Modifier.semantics {
+            contentDescription = if (wheel) "切换到数字格" else "切换到轮盘"
+        },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = DesignTokens.Space.md, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            SegmentLabel("数字格", selected = !wheel)
+            SegmentLabel("轮盘", selected = wheel)
+        }
+    }
+}
+
+@Composable
+private fun SegmentLabel(text: String, selected: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = Capsule,
+        color = if (selected) PrismColor.segmentSelected() else Color.Transparent,
+        contentColor = if (selected) PrismColor.onSegmentSelected() else DesignTokens.inkSecondary,
+        modifier = Modifier.semantics { stateDescription = if (selected) "已选中" else "未选中" },
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * FlClash-style inline preferences panel: opens under the collapsing top bar
+ * as a glass card whose content morphs in place. Same toggles and accent
+ * chips as the bottom-sheet version, plus the new system/dark/light selector.
+ */
+@Composable
+internal fun InlinePrefsPanel(
+    state: LuckyState,
+    onNoRepeat: (Boolean) -> Unit,
+    onReducedMotion: (Boolean) -> Unit,
+    onAccentOn: (Boolean) -> Unit,
+    onAccentPreset: (Int) -> Unit,
+    onThemeMode: (Int) -> Unit,
+    onColorStyle: (Int) -> Unit,
+    onPureBlack: (Boolean) -> Unit,
+    onLiquidGlass: (Int) -> Unit,
+) {
+    val prismPane = rememberGlassPreset(GlassKind.menu)
+    // the inline panel is a prism_ui glass menu pane over the stage
+    LiquidGlassPane(
+        style = prismPane.first,
+        host = LocalGlassHost.current,
+        modifier = Modifier.fillMaxWidth(),
+        corner = AppCorner.XXL.dp,
+        fallback = prismPane.second,
+    ) {
+        Column(modifier = Modifier.padding(DesignTokens.Space.md)) {
+            // theme mode: system / dark / light (prism_ui theme picker)
+            PrefSectionLabel("外观主题")
+            Spacer(Modifier.height(6.dp))
+            SegmentedPill(
+                options = listOf("跟随系统", "深色", "浅色"),
+                selected = state.themeMode,
+                onSelect = onThemeMode,
+            )
+            Spacer(Modifier.height(DesignTokens.Space.sm))
+            // colour style: prism_ui ColorStyle (vivid / tinted / soft / monochrome)
+            PrefSectionLabel("色彩风格 · ColorStyle")
+            Spacer(Modifier.height(6.dp))
+            SegmentedPill(
+                options = COLOR_STYLE_NAMES,
+                selected = state.colorStyle,
+                onSelect = onColorStyle,
+            )
+            Spacer(Modifier.height(DesignTokens.Space.sm))
+            PrefSectionLabel("液态玻璃 · Liquid Glass")
+            Spacer(Modifier.height(6.dp))
+            SegmentedPill(
+                options = LIQUID_GLASS_NAMES,
+                selected = state.liquidGlass,
+                onSelect = onLiquidGlass,
+            )
+            Spacer(Modifier.height(DesignTokens.Space.sm))
+            // grouped toggles card (opaque inner rows on the glass panel)
+            Surface(
+                shape = ShapeMd,
+                color = PrismColor.glassRaised(),
+                contentColor = DesignTokens.inkPrimary,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Icon(UiIcons.Tune, contentDescription = null, modifier = Modifier.size(20.dp))
+                Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) {
+                    PrefSwitchRow(
+                        title = "不重复抽取",
+                        subtitle = if (state.noRepeat) "每轮号码不重复，抽过的下沉变暗" else "号码可重复抽中",
+                        checked = state.noRepeat,
+                        onCheckedChange = onNoRepeat,
+                    )
+                    ThinDivider()
+                    PrefSwitchRow(
+                        title = "减弱动效",
+                        subtitle = if (state.reducedMotion) "更短的抽取，无闪烁与弹跳" else "完整体验抽取与弹跳动效",
+                        checked = state.reducedMotionPref,
+                        onCheckedChange = onReducedMotion,
+                    )
+                    ThinDivider()
+                    PrefSwitchRow(
+                        title = "强调色 · 种子色板",
+                        subtitle = "由 HCT 种子色推导整套色板（prism_ui）",
+                        checked = state.accentOn,
+                        onCheckedChange = onAccentOn,
+                    )
+                    ThinDivider()
+                    PrefSwitchRow(
+                        title = "纯黑 · Pure black",
+                        subtitle = "深色模式下把低层级表面压成纯黑",
+                        checked = state.pureBlack,
+                        onCheckedChange = onPureBlack,
+                    )
+                }
+            }
+            Spacer(Modifier.height(DesignTokens.Space.md))
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    state.range.count.toString(),
-                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                    color = colors.primary,
-                    maxLines = 1,
+                    "强调色种子",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = DesignTokens.inkSecondary,
+                    modifier = Modifier.weight(1f),
                 )
+                Text(
+                    if (state.accentPreset == ACCENT_PRESET_SEEDS.size - 1) "自动" else ACCENT_PRESET_NAMES[state.accentPreset],
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            PresetChipsRow(
+                selected = state.accentPreset,
+                onSelect = onAccentPreset,
+                accent = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(Modifier.height(DesignTokens.Space.sm))
+        }
+    }
+}
+
+@Composable
+private fun PrefSectionLabel(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelMedium,
+        color = DesignTokens.inkSecondary,
+    )
+}
+
+/** prism_ui segmented control: a capsule track with an accent capsule thumb. */
+@Composable
+internal fun SegmentedPill(
+    options: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = Capsule,
+        color = PrismColor.segmentTrack(),
+        contentColor = DesignTokens.inkPrimary,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            options.forEachIndexed { idx, label ->
+                val sel = selected == idx
+                Surface(
+                    onClick = { onSelect(idx) },
+                    shape = Capsule,
+                    color = if (sel) PrismColor.segmentSelected() else Color.Transparent,
+                    contentColor = if (sel) PrismColor.onSegmentSelected() else DesignTokens.inkSecondary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics {
+                            contentDescription = label
+                            stateDescription = if (sel) "已选中" else "未选中"
+                        },
+                ) {
+                    Box(
+                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
             }
         }
     }
+}
+
+/** Theme mode pill: 跟随系统 / 深色 / 浅色. */
+@Composable
+private fun ThemeModeSwitch(selected: Int, onSelect: (Int) -> Unit) {
+    SegmentedPill(
+        options = listOf("跟随系统", "深色", "浅色"),
+        selected = selected,
+        onSelect = onSelect,
+    )
+}
+
+/**
+ * FlClash-style collapsing top bar state: a tiny holder that flips `collapsed`
+ * when the prefs panel opens (or a list scrolls). Shared by both screens.
+ */
+@Composable
+internal fun rememberCollapsingBarState(): CollapsingBarState = remember { CollapsingBarState() }
+
+internal class CollapsingBarState {
+    var collapsed by mutableStateOf(false)
+    fun update(v: Boolean) { collapsed = v }
+}
+
+/** 1 px glass hairline around a shape (prism_ui `glass_border`: outlineVariant at 0.6). */
+@Composable
+internal fun Modifier.glassBorder(shape: Shape): Modifier {
+    val border = PrismColor.glassBorder()
+    return this.then(Modifier.border(1.dp, border, shape))
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -505,12 +797,10 @@ private fun ResultCard(state: LuckyState, modifier: Modifier = Modifier) {
     val accent = colors.primary
     // raised material; gains a 6 % accent tint while a result is active.
     // Elevation is tonal only — no shadowElevation (DESIGN.md §6, §9)
-    val fill = if (active) androidx.compose.ui.graphics.lerp(colors.surfaceContainerHigh, accent, 0.06f)
-    else colors.surfaceContainerHigh
     val numberColor = when {
         rollingOnly -> colors.tertiary
         active -> accent
-        else -> DesignTokens.Ink.muted.copy(alpha = 0.45f)
+        else -> DesignTokens.inkMuted.copy(alpha = 0.45f)
     }
     val digits = shown?.toString()?.length ?: 1
     val baseSp = when {
@@ -524,12 +814,14 @@ private fun ResultCard(state: LuckyState, modifier: Modifier = Modifier) {
         state.selected != null -> "本次抽中 ${state.selected}"
         else -> "准备就绪"
     }
+    // prism_ui glass result card: `LiquidGlassStyle.tinted` by the accent
+    // while a result is active, `regular` otherwise; flat fill when off.
+    val pane = rememberGlassPreset(GlassKind.tinted, if (active) accentToArgb(accent) else 0)
     Column(
         modifier = modifier
             .width(150.dp)
             .semantics(mergeDescendants = true) { contentDescription = status }
-            .clip(ShapeLg)
-            .background(fill)
+            .then(Modifier.liquidGlassFallback(pane.first, AppCorner.LG.dp, pane.second))
             .padding(horizontal = DesignTokens.Space.lg, vertical = DesignTokens.Space.md),
         horizontalAlignment = Alignment.End,
     ) {
@@ -544,17 +836,16 @@ private fun ResultCard(state: LuckyState, modifier: Modifier = Modifier) {
                     modifier = Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (active) accent else DesignTokens.Ink.muted.copy(alpha = 0.6f)),
+                        .background(if (active) accent else DesignTokens.inkMuted.copy(alpha = 0.6f)),
                 )
             }
-            Text(title, style = MaterialTheme.typography.labelMedium, color = DesignTokens.Ink.secondary)
+            Text(title, style = MaterialTheme.typography.labelMedium, color = DesignTokens.inkSecondary)
         }
         Spacer(Modifier.height(2.dp))
-        val numberStyle = MaterialTheme.typography.displayLarge.copy(
+        val numberStyle = MaterialTheme.typography.displayLarge.mono(FontWeight.Bold).copy(
             fontSize = baseSp.sp,
             lineHeight = (baseSp * 1.08f).sp,
             letterSpacing = emSp(-0.02f),
-            fontFeatureSettings = "tnum",
         )
         Text(
             shown?.toString() ?: "?",
@@ -577,7 +868,7 @@ private fun ResultCard(state: LuckyState, modifier: Modifier = Modifier) {
                 else -> "点击下方按钮开始"
             },
             style = MaterialTheme.typography.labelMedium,
-            color = DesignTokens.Ink.secondary,
+            color = DesignTokens.inkSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -590,8 +881,8 @@ private fun RangePanel(state: LuckyState, compact: Boolean, onEdit: () -> Unit) 
     val rounded = state.noRepeat && state.roundComplete
     Surface(
         shape = ShapeLg,
-        color = colors.surfaceContainer,
-        modifier = Modifier.fillMaxWidth(),
+        color = PrismColor.glassCard(),
+        modifier = Modifier.fillMaxWidth().glassBorder(ShapeLg),
     ) {
         Column(modifier = Modifier.padding(DesignTokens.Space.md)) {
             Row(
@@ -602,9 +893,9 @@ private fun RangePanel(state: LuckyState, compact: Boolean, onEdit: () -> Unit) 
                 // round status chip: raised pill, or the accent container when the round is done
                 Surface(
                     shape = Capsule,
-                    color = if (rounded) accentContainer(colors.primary, colors.surfaceContainerHigh)
-                    else colors.surfaceContainerHigh,
-                    contentColor = if (rounded) accentBright(colors.primary) else DesignTokens.Ink.primary,
+                    color = if (rounded) accentContainer(colors.primary, PrismColor.iconContainer())
+                    else PrismColor.iconContainer(),
+                    contentColor = if (rounded) accentBright(colors.primary) else DesignTokens.inkPrimary,
                     modifier = Modifier.semantics { stateDescription = roundStateText(state) },
                 ) {
                     Text(
@@ -613,7 +904,7 @@ private fun RangePanel(state: LuckyState, compact: Boolean, onEdit: () -> Unit) 
                             rounded -> "本轮已抽完"
                             else -> "本轮剩余 ${state.remaining} / ${state.count}"
                         },
-                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        style = MaterialTheme.typography.labelMedium.mono(),
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         maxLines = 1,
                     )
@@ -626,13 +917,13 @@ private fun RangePanel(state: LuckyState, compact: Boolean, onEdit: () -> Unit) 
                     Icon(
                         UiIcons.Tune,
                         contentDescription = null,
-                        tint = DesignTokens.Ink.muted,
+                        tint = DesignTokens.inkMuted,
                         modifier = Modifier.size(13.dp),
                     )
                     Text(
                         "抽取范围",
                         style = MaterialTheme.typography.labelMedium,
-                        color = DesignTokens.Ink.secondary,
+                        color = DesignTokens.inkSecondary,
                     )
                 }
             }
@@ -652,7 +943,7 @@ private fun RangePanel(state: LuckyState, compact: Boolean, onEdit: () -> Unit) 
                     onEdit = onEdit,
                     modifier = Modifier.weight(1f),
                 )
-                Text("至", style = MaterialTheme.typography.labelLarge, color = DesignTokens.Ink.secondary)
+                Text("至", style = MaterialTheme.typography.labelLarge, color = DesignTokens.inkSecondary)
                 RangeStepper(
                     value = state.range.max,
                     label = "最大",
@@ -706,8 +997,8 @@ private fun RangeStepper(
     val colors = MaterialTheme.colorScheme
     Surface(
         shape = Capsule,
-        color = DesignTokens.Surface.lowest,
-        contentColor = DesignTokens.Ink.primary,
+        color = DesignTokens.surfaceLowest,
+        contentColor = DesignTokens.inkPrimary,
         modifier = modifier.height(DesignTokens.Size.secondaryHeight),
     ) {
         Row(
@@ -718,13 +1009,13 @@ private fun RangeStepper(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             StepperButton(enabled = enabledDec, description = "减小", onTap = onDec) {
-                StepperGlyph(plus = false, color = if (enabledDec) DesignTokens.Ink.primary else DesignTokens.Ink.primary.copy(alpha = 0.42f))
+                StepperGlyph(plus = false, color = if (enabledDec) DesignTokens.inkPrimary else DesignTokens.inkPrimary.copy(alpha = 0.42f))
             }
             Surface(
                 onClick = onEdit,
                 shape = RoundedCornerShape(DesignTokens.Radius.sm),
-                color = colors.surfaceContainerHighest,
-                contentColor = DesignTokens.Ink.primary,
+                color = DesignTokens.surfaceHighest,
+                contentColor = DesignTokens.inkPrimary,
                 modifier = Modifier
                     .weight(1f)
                     .height(DesignTokens.Size.secondaryHeight - 16.dp)
@@ -734,14 +1025,13 @@ private fun RangeStepper(
                 Box(contentAlignment = Alignment.Center) {
                     Text(
                         value.toString(),
-                        style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
-                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.titleMedium.mono(FontWeight.Bold),
                         maxLines = 1,
                     )
                 }
             }
             StepperButton(enabled = enabledInc, description = "增大", onTap = onInc) {
-                StepperGlyph(plus = true, color = if (enabledInc) DesignTokens.Ink.primary else DesignTokens.Ink.primary.copy(alpha = 0.42f))
+                StepperGlyph(plus = true, color = if (enabledInc) DesignTokens.inkPrimary else DesignTokens.inkPrimary.copy(alpha = 0.42f))
             }
         }
     }
@@ -753,8 +1043,8 @@ private fun StepperButton(enabled: Boolean, description: String, onTap: () -> Un
         onClick = onTap,
         enabled = enabled,
         shape = Capsule,
-        color = DesignTokens.Surface.highest,
-        contentColor = DesignTokens.Ink.primary,
+        color = DesignTokens.surfaceHighest,
+        contentColor = DesignTokens.inkPrimary,
         modifier = Modifier
             .size(40.dp)
             // 48 dp minimum touch target (DESIGN.md §7); the 40 dp capsule keeps the visual size
@@ -801,14 +1091,14 @@ private fun HistoryStrip(history: List<Int>) {
         Icon(
             UiIcons.Check,
             contentDescription = null,
-            tint = DesignTokens.Ink.muted,
+            tint = DesignTokens.inkMuted,
             modifier = Modifier.size(16.dp),
         )
         Spacer(Modifier.width(6.dp))
         Text(
             "最近抽中",
             style = MaterialTheme.typography.labelLarge,
-            color = DesignTokens.Ink.secondary,
+            color = DesignTokens.inkSecondary,
             modifier = Modifier
                 .padding(end = 10.dp)
                 .semantics(mergeDescendants = true) { contentDescription = "最近抽中" },
@@ -818,7 +1108,7 @@ private fun HistoryStrip(history: List<Int>) {
             Text(
                 "还没有记录",
                 style = MaterialTheme.typography.labelMedium,
-                color = DesignTokens.Ink.muted,
+                color = DesignTokens.inkMuted,
                 maxLines = 1,
             )
         } else {
@@ -832,17 +1122,16 @@ private fun HistoryStrip(history: List<Int>) {
                     val shape = if (v >= 1000) ShapeMd else Capsule
                     Surface(
                         shape = shape,
-                        color = if (newest) accentContainer(MaterialTheme.colorScheme.primary, DesignTokens.Surface.highest)
-                        else DesignTokens.Surface.highest,
-                        contentColor = if (newest) accentBright(MaterialTheme.colorScheme.primary) else DesignTokens.Ink.primary,
+                        color = if (newest) accentContainer(MaterialTheme.colorScheme.primary, DesignTokens.surfaceHighest)
+                        else DesignTokens.surfaceHighest,
+                        contentColor = if (newest) accentBright(MaterialTheme.colorScheme.primary) else DesignTokens.inkPrimary,
                         modifier = Modifier.semantics {
                             contentDescription = if (newest) "最近抽中 $v，最新" else "最近抽中 $v"
                         },
                     ) {
                         Text(
                             v.toString(),
-                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                            fontWeight = if (newest) FontWeight.Bold else FontWeight.Medium,
+                            style = MaterialTheme.typography.labelLarge.mono(if (newest) FontWeight.Bold else FontWeight.Medium),
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                             maxLines = 1,
                         )
@@ -864,8 +1153,8 @@ private fun PresetChip(label: String, checked: Boolean, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
         shape = Capsule,
-        color = if (checked) accentContainer(accent, DesignTokens.Surface.highest) else DesignTokens.Surface.highest,
-        contentColor = if (checked) accentBright(accent) else DesignTokens.Ink.primary,
+        color = if (checked) accentContainer(accent, DesignTokens.surfaceHighest) else DesignTokens.surfaceHighest,
+        contentColor = if (checked) accentBright(accent) else DesignTokens.inkPrimary,
         modifier = Modifier
             .height(DesignTokens.Size.chipHeight)
             .minimumInteractiveComponentSize()
@@ -874,8 +1163,7 @@ private fun PresetChip(label: String, checked: Boolean, onClick: () -> Unit) {
         Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
             Text(
                 label,
-                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                fontWeight = if (checked) FontWeight.Bold else FontWeight.Medium,
+                style = MaterialTheme.typography.labelLarge.mono(if (checked) FontWeight.Bold else FontWeight.Medium),
                 maxLines = 1,
             )
         }
@@ -909,8 +1197,8 @@ private fun DialogButton(label: String, primary: Boolean, onClick: () -> Unit, m
             onClick = onClick,
             shapes = ButtonDefaults.shapes(),
             colors = ButtonDefaults.filledTonalButtonColors(
-                containerColor = DesignTokens.Surface.highest,
-                contentColor = DesignTokens.Ink.primary,
+                containerColor = DesignTokens.surfaceHighest,
+                contentColor = DesignTokens.inkPrimary,
             ),
             interactionSource = interaction,
             modifier = modifier.height(DesignTokens.Size.secondaryHeight),
@@ -932,28 +1220,28 @@ private fun EditRangeDialog(
     var maxText by remember { mutableStateOf(initial.max.toString()) }
     val focus = remember { FocusRequester() }
     val preview = rangeFromInput(minText, maxText)
-    val fieldStyle = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum", textAlign = TextAlign.Center)
+    val fieldStyle = MaterialTheme.typography.titleMedium.mono().copy(textAlign = TextAlign.Center)
     androidx.compose.material3.BasicAlertDialog(
         onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(
             shape = ShapeLg,
-            color = colors.surfaceContainerHigh,
-            contentColor = DesignTokens.Ink.primary,
-            modifier = Modifier.padding(horizontal = DesignTokens.Space.xl).fillMaxWidth(),
+            color = PrismColor.glassSheet(),
+            contentColor = DesignTokens.inkPrimary,
+            modifier = Modifier.padding(horizontal = DesignTokens.Space.xl).fillMaxWidth().glassBorder(ShapeLg),
         ) {
             Column(modifier = Modifier.padding(DesignTokens.Space.xl)) {
                 Text(
                     "编辑抽取范围",
                     style = MaterialTheme.typography.headlineSmall,
-                    color = DesignTokens.Ink.primary,
+                    color = DesignTokens.inkPrimary,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
                     "范围 1–32768，数量 2–32768，超出时会自动调整。",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = DesignTokens.Ink.secondary,
+                    color = DesignTokens.inkSecondary,
                 )
                 Spacer(Modifier.height(DesignTokens.Space.lg))
                 Row(
@@ -966,7 +1254,7 @@ private fun EditRangeDialog(
                         onValue = { minText = sanitizeDigits(it) },
                         modifier = Modifier.weight(1f).focusRequester(focus),
                     )
-                    Text("至", style = MaterialTheme.typography.labelLarge, color = DesignTokens.Ink.secondary)
+                    Text("至", style = MaterialTheme.typography.labelLarge, color = DesignTokens.inkSecondary)
                     DialogField(
                         value = maxText,
                         label = "最大",
@@ -983,13 +1271,13 @@ private fun EditRangeDialog(
                 // preview pill: accented container when the draft is valid
                 Surface(
                     shape = Capsule,
-                    color = accentContainer(colors.primary, colors.surfaceContainerHigh),
+                    color = accentContainer(colors.primary, DesignTokens.surfaceHigh),
                     contentColor = accentBright(colors.primary),
                     modifier = Modifier.align(Alignment.CenterHorizontally),
                 ) {
                     Text(
                         "将抽取 ${preview.min} – ${preview.max} · 共 ${preview.count} 个",
-                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        style = MaterialTheme.typography.labelLarge.mono(),
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                         maxLines = 1,
                     )
@@ -1035,12 +1323,12 @@ private fun DialogField(
     onDone: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
-    val fieldStyle = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum", textAlign = TextAlign.Center)
+    val fieldStyle = MaterialTheme.typography.titleMedium.mono().copy(textAlign = TextAlign.Center)
     Column(modifier = modifier) {
         Text(
             label,
             style = MaterialTheme.typography.labelMedium,
-            color = DesignTokens.Ink.secondary,
+            color = DesignTokens.inkSecondary,
             modifier = Modifier.padding(start = 4.dp),
         )
         Spacer(Modifier.height(4.dp))
@@ -1048,7 +1336,7 @@ private fun DialogField(
             .fillMaxWidth()
             .height(48.dp)
             .clip(ShapeXs)
-            .background(DesignTokens.Surface.lowest)
+            .background(DesignTokens.surfaceLowest)
             .semantics { contentDescription = label }
             .padding(horizontal = DesignTokens.Space.sm)
         val fieldTextStyle = fieldStyle.copy(color = colors.primary)
@@ -1059,7 +1347,7 @@ private fun DialogField(
             Text(
                 "0",
                 style = fieldStyle,
-                color = colors.onSurfaceVariant,
+                color = DesignTokens.inkSecondary,
             )
         }
         androidx.compose.foundation.text.BasicTextField(
@@ -1198,6 +1486,7 @@ internal fun PreferencesSheet(
     onReducedMotion: (Boolean) -> Unit,
     onAccentOn: (Boolean) -> Unit,
     onAccentPreset: (Int) -> Unit,
+    onThemeMode: (Int) -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1206,7 +1495,7 @@ internal fun PreferencesSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = colors.surfaceContainerHigh,
+        containerColor = PrismColor.glassSheet(),
         shape = ShapeLg,
         scrimColor = Color.Black.copy(alpha = DesignTokens.Scrim.sheet),
         dragHandle = {
@@ -1215,7 +1504,7 @@ internal fun PreferencesSheet(
                     .padding(top = 10.dp)
                     .size(width = 40.dp, height = 4.dp)
                     .clip(CircleShape)
-                    .background(DesignTokens.Ink.muted.copy(alpha = 0.45f)),
+                    .background(DesignTokens.inkMuted.copy(alpha = 0.45f)),
             )
         },
     ) {
@@ -1233,13 +1522,13 @@ internal fun PreferencesSheet(
                     Text(
                         "偏好设置",
                         style = MaterialTheme.typography.headlineSmall,
-                        color = DesignTokens.Ink.primary,
+                        color = DesignTokens.inkPrimary,
                         maxLines = 1,
                     )
                     Text(
                         "抽号规则与外观",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = DesignTokens.Ink.secondary,
+                        color = DesignTokens.inkSecondary,
                         maxLines = 1,
                     )
                 }
@@ -1248,7 +1537,7 @@ internal fun PreferencesSheet(
                     onClick = onDismiss,
                     shapes = ButtonDefaults.shapes(),
                     colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = accentContainer(accent, colors.surfaceContainerHigh),
+                        containerColor = accentContainer(accent, DesignTokens.surfaceHigh),
                         contentColor = accentBright(accent),
                     ),
                     interactionSource = doneInteraction,
@@ -1258,12 +1547,20 @@ internal fun PreferencesSheet(
                     Text("完成", style = MaterialTheme.typography.labelLarge, maxLines = 1)
                 }
             }
+            Spacer(Modifier.height(DesignTokens.Space.md))
+            Text(
+                "外观主题",
+                style = MaterialTheme.typography.labelMedium,
+                color = DesignTokens.inkSecondary,
+            )
+            Spacer(Modifier.height(6.dp))
+            ThemeModeSwitch(selected = state.themeMode, onSelect = onThemeMode)
             Spacer(Modifier.height(DesignTokens.Space.lg))
             // grouped card: surface material, 28 dp radius, 64 dp rows
             Surface(
                 shape = ShapeLg,
-                color = colors.surfaceContainerHighest,
-                contentColor = DesignTokens.Ink.primary,
+                color = PrismColor.iconContainer(),
+                contentColor = DesignTokens.inkPrimary,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(horizontal = DesignTokens.Space.sm, vertical = 4.dp)) {
@@ -1293,7 +1590,7 @@ internal fun PreferencesSheet(
             Text(
                 "强调色种子",
                 style = MaterialTheme.typography.labelMedium,
-                color = DesignTokens.Ink.secondary,
+                color = DesignTokens.inkSecondary,
             )
             Spacer(Modifier.height(2.dp))
             Text(
@@ -1303,7 +1600,7 @@ internal fun PreferencesSheet(
                     "当前：${ACCENT_PRESET_NAMES[state.accentPreset]}"
                 },
                 style = MaterialTheme.typography.bodyMedium,
-                color = DesignTokens.Ink.secondary,
+                color = DesignTokens.inkSecondary,
             )
             Spacer(Modifier.height(DesignTokens.Space.md))
             // colour chips: 5 seeds + auto (wallpaper / Monet)
@@ -1320,13 +1617,13 @@ internal fun PreferencesSheet(
                 Icon(
                     UiIcons.Tune,
                     contentDescription = null,
-                    tint = DesignTokens.Ink.muted,
+                    tint = DesignTokens.inkMuted,
                     modifier = Modifier.size(13.dp),
                 )
                 Text(
                     "偏好在本地保存；卸载后清除。",
                     style = MaterialTheme.typography.labelMedium,
-                    color = DesignTokens.Ink.muted,
+                    color = DesignTokens.inkMuted,
                 )
             }
         }
@@ -1340,7 +1637,7 @@ private fun ThinDivider() {
             .padding(start = 8.dp + DesignTokens.Size.iconContainer + DesignTokens.Space.md)
             .fillMaxWidth()
             .height(1.dp)
-            .background(DesignTokens.Surface.lowest),
+            .background(PrismColor.divider()),
     )
 }
 
@@ -1368,15 +1665,15 @@ private fun PrefSwitchRow(
                 .size(DesignTokens.Size.iconContainer)
                 .clip(RoundedCornerShape(DesignTokens.Radius.sm))
                 .background(
-                    if (checked) accentContainer(accent, DesignTokens.Surface.highest)
-                    else DesignTokens.Surface.lowest,
+                    if (checked) accentContainer(accent, DesignTokens.surfaceHighest)
+                    else DesignTokens.surfaceLowest,
                 ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 UiIcons.Switch,
                 contentDescription = null,
-                tint = if (checked) accentBright(accent) else DesignTokens.Ink.muted,
+                tint = if (checked) accentBright(accent) else DesignTokens.inkMuted,
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -1385,13 +1682,13 @@ private fun PrefSwitchRow(
             Text(
                 title,
                 style = MaterialTheme.typography.titleMedium,
-                color = DesignTokens.Ink.primary,
+                color = DesignTokens.inkPrimary,
                 maxLines = 1,
             )
             Text(
                 subtitle,
                 style = MaterialTheme.typography.bodyMedium,
-                color = DesignTokens.Ink.secondary,
+                color = DesignTokens.inkSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1423,7 +1720,7 @@ private fun PresetChipsRow(
 ) {
     val colors = MaterialTheme.colorScheme
     // halo: surface.highest lifted by +0.10 (DESIGN.md §9 accent chip)
-    val halo = androidx.compose.ui.graphics.lerp(colors.surfaceContainerHighest, Color.White, 0.10f)
+    val halo = androidx.compose.ui.graphics.lerp(DesignTokens.surfaceHighest, Color.White, 0.10f)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1432,11 +1729,9 @@ private fun PresetChipsRow(
         for (i in ACCENT_PRESET_SEEDS.indices) {
             val sel = selected == i
             val isAuto = i == ACCENT_PRESET_SEEDS.size - 1
-            val chipColor = if (isAuto) accent else if (ACCENT_PRESET_SEEDS[i] >= 0) {
-                monetAccentFromSeed(ACCENT_PRESET_SEEDS[i])
-            } else {
-                colors.primary
-            }
+            // prism_ui seeds: the chip shows the primary the seed solves to
+            // under the current brightness, vivid style
+            val chipColor = if (isAuto) accent else presetAccentColor(i, !LocalPrism.current.prism.dark, ColorStyle.vivid)
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
@@ -1472,13 +1767,13 @@ private fun PresetChipsRow(
                                 modifier = Modifier
                                     .size(22.dp)
                                     .clip(CircleShape)
-                                    .background(DesignTokens.Surface.high),
+                                    .background(DesignTokens.surfaceHigh),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
                                     UiIcons.Check,
                                     contentDescription = null,
-                                    tint = DesignTokens.Ink.primary,
+                                    tint = DesignTokens.inkPrimary,
                                     modifier = Modifier.size(14.dp),
                                 )
                             }
@@ -1489,7 +1784,7 @@ private fun PresetChipsRow(
                 Text(
                     ACCENT_PRESET_NAMES[i],
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (sel) DesignTokens.Ink.primary else DesignTokens.Ink.muted,
+                    color = if (sel) DesignTokens.inkPrimary else DesignTokens.inkMuted,
                     maxLines = 1,
                 )
             }

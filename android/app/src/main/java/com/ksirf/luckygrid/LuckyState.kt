@@ -24,7 +24,11 @@ class LuckyState(
     val systemReducedMotion: Boolean = false,
     initialReducedMotionPref: Boolean = false,
     initialAccentOn: Boolean = true,
-    initialAccentPreset: Int = 5,
+    initialAccentPreset: Int = 0, // 0 = FlClash default seed (#F44847)
+    initialThemeMode: Int = 0,
+    initialColorStyle: Int = 0,
+    initialPureBlack: Boolean = false,
+    initialLiquidGlass: Int = 1,
     initialOptions: List<WheelOption>? = null,
     initialWheelHistory: List<String> = emptyList(),
     initialPointerStyle: Int = 0,
@@ -55,6 +59,18 @@ class LuckyState(
         private set
     /** Accent preset index (0..4 seeds, 5 = auto / Monet follows the wallpaper). */
     var accentPreset by mutableStateOf(initialAccentPreset.coerceIn(0, ACCENT_PRESET_SEEDS.size - 1))
+        private set
+    /** FlClash-style theme mode: 0 = follow system, 1 = dark, 2 = light. */
+    var themeMode by mutableIntStateOf(initialThemeMode.coerceIn(0, 2))
+        private set
+    /** prism_ui colour style: 0 vivid, 1 tinted, 2 soft, 3 monochrome. */
+    var colorStyle by mutableIntStateOf(initialColorStyle.coerceIn(0, 3))
+        private set
+    /** prism_ui pure black (dim dark surfaces to black). */
+    var pureBlack by mutableStateOf(initialPureBlack)
+        private set
+    /** Liquid Glass mode: 0 none, 1 standard, 2 ultra. */
+    var liquidGlass by mutableIntStateOf(initialLiquidGlass.coerceIn(0, 2))
         private set
     var rolling by mutableStateOf(false)
         private set
@@ -257,6 +273,36 @@ class LuckyState(
     fun applyAccentOn(on: Boolean) {
         if (accentOn == on) return
         accentOn = on
+        frame++
+    }
+
+    /** Pick the theme mode (0 system / 1 dark / 2 light). */
+    fun applyThemeMode(mode: Int) {
+        val c = mode.coerceIn(0, 2)
+        if (themeMode == c) return
+        themeMode = c
+    }
+
+    /** Pick the prism_ui colour style (0 vivid / 1 tinted / 2 soft / 3 monochrome). */
+    fun applyColorStyle(style: Int) {
+        val c = style.coerceIn(0, 3)
+        if (colorStyle == c) return
+        colorStyle = c
+        frame++
+    }
+
+    /** Toggle the prism_ui pure-black transform. */
+    fun applyPureBlack(on: Boolean) {
+        if (pureBlack == on) return
+        pureBlack = on
+        frame++
+    }
+
+    /** Pick the Liquid Glass mode (0 none / 1 standard / 2 ultra). */
+    fun applyLiquidGlass(mode: Int) {
+        val c = mode.coerceIn(0, 2)
+        if (liquidGlass == c) return
+        liquidGlass = c
         frame++
     }
 
