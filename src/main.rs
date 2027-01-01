@@ -3781,15 +3781,17 @@ fn draw_ui_core_with_probes(
     let draw_full_w = stack_w;
     // wrapped secondary row: three equal capsules spanning the column (the
     // wider English labels still fit their equal shares inside the labels)
+    let sec_inner = (stack_w - card_pad * 2.0).max(0.0);
     let (restore_w, reset_w, quit_w) = if action_wraps {
-        let cap = (stack_w - gap_btn * 2.0) / 3.0;
+        let cap = (sec_inner - gap_btn * 2.0) / 3.0;
         let nat_sum = restore_nat_w + gap_btn + reset_nat_w + gap_btn + quit_nat_w;
         if restore_nat_w.max(reset_nat_w).max(quit_nat_w) <= cap {
             (cap, cap, cap)
-        } else if nat_sum > stack_w {
+        } else if nat_sum > sec_inner {
             // the labels still do not fit their shares (very narrow window):
             // scale all three down so the row stays inside the column
-            let k = (stack_w / nat_sum).max(0.0);
+            let room = sec_inner - gap_btn * 2.0;
+            let k = (room / (restore_nat_w + reset_nat_w + quit_nat_w)).max(0.0);
             (restore_nat_w * k, reset_nat_w * k, quit_nat_w * k)
         } else {
             (restore_w, reset_w, quit_w)
@@ -3797,7 +3799,16 @@ fn draw_ui_core_with_probes(
     } else {
         (restore_w, reset_w, quit_w)
     };
-    let sec_row_x0 = stack_left + (stack_w - (restore_w + gap_btn + reset_w + gap_btn + quit_w)).max(0.0) * 0.5;
+    // the wrapped secondaries span the column's inner width (the card's
+    // padding on both sides) when they share it equally, so they sit with the
+    // same padding as the card's own rows; uneven natural widths stay centred
+    let sec_row_x0 = if action_wraps {
+        // wrapped below the primary capsule, aligned with the card's rows
+        let total = restore_w + gap_btn + reset_w + gap_btn + quit_w;
+        stack_left + card_pad + ((stack_w - card_pad * 2.0) - total).max(0.0) * 0.5
+    } else {
+        stack_left + (stack_w - (restore_w + gap_btn + reset_w + gap_btn + quit_w)).max(0.0) * 0.5
+    };
     #[cfg(test)]
     if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
         out.action_row = Some([btn_x0, btn_y, draw_full_w, btn_h]);
@@ -4715,12 +4726,18 @@ mod tests {
             // three secondary capsules are equal when their labels fit equal
             if g.actions_wrap {
                 let a = hit(&hits, UiAction::ResetRound);
-                let b = hit(&hits, UiAction::ResetCamera);
                 let c = hit(&hits, UiAction::Quit);
-                if a[2] == b[2] && b[2] == c[2] {
-                    assert!((a[0] - card[0]).abs() < 0.5 && (c[0] + c[2] - card[0] - card[2]).abs() < 0.5, "wrapped secondaries leave the column at {lw}");
+                // wrapped secondaries span the card's inner width (the
+                // steppers' padding) when their labels fit equal shares
+                // (from ~430 px up); on the narrowest windows the three
+                // labels take their natural widths, centred inside the card
+                let equal = a[2] == hit(&hits, UiAction::ResetCamera)[2] && a[2] == c[2];
+                if equal {
+                    assert!((a[0] - (card[0] + pad)).abs() < 0.5 && (c[0] + c[2] - (card[0] + card[2] - pad)).abs() < 0.5, "wrapped secondaries not aligned at {lw}: {a:?} {c:?} card {card:?}");
                 } else {
-                    assert!(a[0] >= card[0] - 0.5 && c[0] + c[2] <= card[0] + card[2] + 0.5, "wrapped secondaries leave the column at {lw}");
+                    // scaled to the inner width, or centred natural widths
+                    // inside the card's padding
+                    assert!(a[0] >= card[0] + pad - 0.5 && c[0] + c[2] <= card[0] + card[2] - pad + 0.5, "wrapped secondaries leave the column at {lw}: {a:?} {c:?} card {card:?}");
                 }
             }
         }
