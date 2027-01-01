@@ -24,6 +24,11 @@
 //!   Set `LUCKY_REDUCED_MOTION=1` for a calmer roll without the intro grow,
 //!   highlight strobe, sway or camera throw.
 
+// Release builds are a pure GUI app on Windows: no console window pops up
+// behind the game. Debug builds and the test harness keep the console so
+// `cargo run` / `cargo test` still show the log.
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+
 mod config;
 mod design;
 mod gfx;
@@ -2553,19 +2558,15 @@ impl App {
             let fx = self.halo_xz.x;
             let fy = self.halo_y;
             let fz = self.halo_xz.y;
-            // soft bloom hugging the highlighted block
+            // soft bloom hugging the highlighted block. It is a ring, not a
+            // disc: the core over the tile top is cut out so the additive
+            // light never lands on the printed digits (DESIGN.md §12 contrast).
+            // params.y is the inner cut-out radius (billboard units, 0..1).
             glows.push(GlowInstance {
                 center: [fx, fy + 0.04, fz, (1.12 + 0.08 * self.halo_mix) * beacon],
-                color: [lc.x, lc.y, lc.z, 0.16 * amt],
-                params: [2.6, 0.0, 0.0, 0.0],
+                color: [lc.x, lc.y, lc.z, 0.18 * amt],
+                params: [2.6, 0.34, 0.0, 0.0],
             });
-            if self.halo_mix > 0.15 {
-                glows.push(GlowInstance {
-                    center: [fx, fy + 0.08, fz, 0.60 * beacon],
-                    color: [lc.x, lc.y, lc.z, 0.12 * self.halo_mix * amt],
-                    params: [3.0, 0.0, 0.0, 0.0],
-                });
-            }
             if beacon > 1.5 && self.halo_mix > 0.5 {
                 // a tall soft pillar over the winner, readable from the overview
                 glows.push(GlowInstance {
@@ -4597,6 +4598,54 @@ mod tests {
         let max_h = caption.iter().map(|g| g[3] - g[1]).fold(0.0, f32::max);
         assert!(max_h < 16.0, "caption line too tall: {max_h}");
         let _ = (band_top, card_w);
+    }
+
+    /// The 3D tile digits must fill their atlas cells (ink ~90 % of the cell
+    /// height), matching the Android digit atlas: the 0.7.0 atlas shrank them
+    /// to ~45 %, which made the board numbers unreadable.
+    #[test]
+    fn digit_atlas_fills_its_cells() {
+        let guard = shared_headless().lock().unwrap_or_else(|e| e.into_inner());
+        let atlas = guard.build_digit_atlas();
+        let w = text::DIGIT_ATLAS_W as usize;
+        let cw = text::DIGIT_CELL_W as usize;
+        let ch = text::DIGIT_CELL_H as usize;
+        let mut tallest = 0usize;
+        let mut widest = 0usize;
+        for d in 0..10usize {
+            let (cx, cy) = ((d % 5) * cw, (d / 5) * ch);
+            let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0usize, usize::MAX, 0usize);
+            for y in 0..ch {
+                for x in 0..cw {
+                    if atlas[(cy + y) * w + cx + x] > 32 {
+                        x0 = x0.min(x);
+                        x1 = x1.max(x);
+                        y0 = y0.min(y);
+                        y1 = y1.max(y);
+                    }
+                }
+            }
+            assert!(x0 <= x1 && y0 <= y1, "digit {d} is blank");
+            let (iw, ih) = (x1 - x0 + 1, y1 - y0 + 1);
+            assert!(
+                x0 >= 2 && y0 >= 2 && x1 + 2 < cw && y1 + 2 < ch,
+                "digit {d} touches its cell edge: {iw}x{ih} at ({x0},{y0})"
+            );
+            let mid_x = (x0 + x1) as f32 * 0.5;
+            let mid_y = (y0 + y1) as f32 * 0.5;
+            assert!((mid_x - (cw - 1) as f32 * 0.5).abs() <= 3.0, "digit {d} off-centre in x: {mid_x}");
+            assert!((mid_y - (ch - 1) as f32 * 0.5).abs() <= 3.0, "digit {d} off-centre in y: {mid_y}");
+            tallest = tallest.max(ih);
+            widest = widest.max(iw);
+        }
+        assert!(
+            tallest as f32 >= ch as f32 * 0.80,
+            "digit ink too short: {tallest} of {ch} px"
+        );
+        assert!(
+            widest as f32 >= cw as f32 * 0.72,
+            "digit ink too narrow: {widest} of {cw} px"
+        );
     }
 
     /// Elevation is tonal only: the desktop renderer emits no soft-shadow

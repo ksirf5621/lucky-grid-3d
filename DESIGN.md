@@ -213,6 +213,15 @@ tint appears only through state layers (pressed, focus, selected).
 - **Preferences sheet** — radius 34, `raised` over the 0.36 scrim;
   title + capsule "完成" button; grouped switches card; accent seeds; config
   key hint. Slides in from the right with the standard ease.
+- **Board tiles** — the 3D board is the stage, not chrome: resting tiles print
+  warm off-white ink on their body colour. A highlighted tile (settled winner =
+  accent body, rolling candidate = accent-tinted wash) swaps its numerals to the
+  dark `on_accent` ink, mirroring Android's `onPrimary` / `onTertiary`. The
+  highlight glow lights the tile body only: the emissive term skips digit
+  pixels, and the additive bloom billboard is a ring with a hollow core so no
+  light is added over the numerals. Digit atlas: each cell is the digit's
+  advance box at full size (`size = cell / 0.556`, ink fills ~90 % of the cell
+  height), centred in the cell, on both desktop and Android.
 - **History strip** — Check icon + label + newest-first capsule chips; newest
   uses `container`, older use `surface`.
 - **Empty state** — muted caption in place of the strip ("暂无记录").
@@ -242,7 +251,9 @@ Quit (exit, rasterised "logout" door shape), Check (selected chip, history).
 
 - Contrast: primary / secondary ink ≥ 4.5:1 on their surfaces; the result
   number and accent labels ≥ 3:1 (large) or ≥ 4.5:1 (small); `on_accent` text
-  on the accent fill ≥ 4.5:1.
+  on the accent fill ≥ 4.5:1. Board numerals: ≥ 4.5:1 on resting tiles (off-white
+  ink) and ≥ 4.5:1 on highlighted tiles in every accent seed (dark `on_accent`
+  ink over the accent body, measured ≥ 6.8:1 on amber, rose and blue).
 - Hit targets: ≥ 40 px on desktop (touch adds 7 px of hit padding), ≥ 48 dp on
   Android.
 - Keyboard: Space / Enter triggers the primary action, arrows step the range,

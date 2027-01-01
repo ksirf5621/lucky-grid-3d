@@ -147,7 +147,8 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
     // ---- albedo (linear)
     var albedo = srgb_to_linear(in.color.rgb);
     // drawn blocks keep their footprint and only lose height, so the printed
-    // number keeps its regular size
+    // number keeps its regular size. Resting tiles print warm off-white ink;
+    // highlighted tiles switch to the dark on-accent ink below.
     var num_albedo = srgb_to_linear(vec3<f32>(0.94, 0.92, 0.88));
     // already drawn this round: darker, flatter, no speculars
     let drawn = clamp(in.drawn, 0.0, 1.0);
@@ -178,8 +179,12 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
     let roll_body = mix(srgb_to_linear(acc), vec3<f32>(0.98, 0.95, 0.88), 0.62);
     albedo = mix(albedo, accent_body, clamp(gold, 0.0, 1.0) * 0.88);
     albedo = mix(albedo, roll_body, clamp(flash, 0.0, 1.0) * 0.55);
-    num_albedo = mix(num_albedo, vec3<f32>(0.99, 0.96, 0.88), clamp(gold, 0.0, 1.0) * 0.9);
-    num_albedo = mix(num_albedo, vec3<f32>(1.0, 0.95, 0.82), clamp(flash, 0.0, 1.0) * 0.7);
+    // Highlighted tiles (settled winner = gold, rolling candidate = flash)
+    // print the dark on-accent ink, the same role Android uses for onPrimary /
+    // onTertiary: white numerals on the bright accent body wash out under the
+    // key light and the highlight bloom (DESIGN.md §8, §12).
+    let hi_ink = clamp(max(clamp(gold, 0.0, 1.0), clamp(flash, 0.0, 1.0)), 0.0, 1.0);
+    num_albedo = mix(num_albedo, srgb_to_linear(vec3<f32>(0.110, 0.082, 0.045)), hi_ink);
 
     // ---- direct lighting (linear): one warm key, one neutral rim, hemisphere
     let Lk = normalize(g.key_dir.xyz);
@@ -205,7 +210,7 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
     // ---- embossed number (top faces only), composed from the static digit
     // atlas (5 x 2 cells of 256 x 352 px: digit d sits at (d % 5, d / 5)).
     var base = albedo;
-    var emissive = vec3<f32>(0.0);
+    var ink_cov = 0.0; // printed-digit coverage on the top face (0..1)
     let top_mask = topness * has_num;
     if (has_num > 0.5) {
         let value = in.num.x;
@@ -246,27 +251,23 @@ fn fs_scene(in: SceneOut) -> @location(0) vec4<f32> {
         let drop = clamp(a_l - a, 0.0, 1.0);
         let emboss = 1.0 + 0.55 * hl - 0.50 * sh;
         let num_col = num_albedo * emboss;
-        base = mix(base, num_col, a * top_mask);
+        ink_cov = a * top_mask;
+        base = mix(base, num_col, ink_cov);
         lighting *= 1.0 - 0.55 * drop * top_mask;
-
-        // the printed number: warm when lit, cool-ink for a rolling candidate,
-        // and visibly dimmer on blocks that were already drawn this round
-        num_albedo *= mix(1.0, 0.50, drawn * (1.0 - max(clamp(gold, 0.0, 1.0), clamp(flash, 0.0, 1.0))));
-        let glow_col = mix(vec3<f32>(1.0, 0.93, 0.78), mix(acc, vec3<f32>(1.0, 0.95, 0.8), 0.35), clamp(gold, 0.0, 1.0));
-        let glow_amt = gold * (1.30 + 0.28 * pulse) + flash * 1.05;
-        emissive += glow_col * glow_amt * a * top_mask;
     }
 
     var col = base * lighting + spec;
     if (!is_board) {
         // the highlight itself: the accent body glows softly when settled, the
-        // rolling candidate is a bright warm wash (no neon hue change)
+        // rolling candidate is a bright warm wash (no neon hue change). The
+        // glow lights the tile body only — the printed digits keep their dark
+        // ink so the number stays readable in every accent colour.
         let accent_em = srgb_to_linear(acc) * 0.92;
         let roll_em = mix(srgb_to_linear(acc), vec3<f32>(1.0, 0.90, 0.70), 0.55);
-        col += accent_em * gold * (0.52 + 0.20 * pulse) * (0.35 + 0.65 * topness);
-        col += roll_em * flash * 0.80 * (0.35 + 0.65 * topness);
+        let body = 1.0 - ink_cov;
+        col += accent_em * gold * (0.52 + 0.20 * pulse) * (0.35 + 0.65 * topness) * body;
+        col += roll_em * flash * 0.80 * (0.35 + 0.65 * topness) * body;
     }
-    col += emissive;
 
     // exponential tonemap, then the sRGB target does the gamma encoding
     col = vec3<f32>(1.0) - exp(-col * 1.35);
@@ -319,5 +320,8 @@ fn vs_glow(@builtin(vertex_index) vi: u32, inst: GlowInstance) -> GlowOut {
 fn fs_glow(in: GlowOut) -> @location(0) vec4<f32> {
     let r = length(in.local);
     let fall = pow(clamp(1.0 - r, 0.0, 1.0), in.params.x);
-    return vec4<f32>(in.color.rgb * in.color.a * fall, 0.0);
+    // params.y > 0 cuts a hollow core out of the disc (a ring): the highlight
+    // bloom uses it so additive light hugs the block without washing its digits.
+    let ring = mix(1.0, smoothstep(in.params.y, in.params.y + 0.32, r), step(0.001, in.params.y));
+    return vec4<f32>(in.color.rgb * in.color.a * fall * ring, 0.0);
 }

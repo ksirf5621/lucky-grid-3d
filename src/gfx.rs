@@ -51,7 +51,7 @@ impl SceneInstance {
 pub struct GlowInstance {
     pub center: [f32; 4], // xyz, radius
     pub color: [f32; 4],  // rgb (linear), intensity
-    pub params: [f32; 4], // x = falloff power
+    pub params: [f32; 4], // x = falloff power, y = inner cut-out radius (0 = solid disc)
 }
 
 impl GlowInstance {

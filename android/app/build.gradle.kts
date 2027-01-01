@@ -112,8 +112,8 @@ android {
         applicationId = "com.ksirf.luckygrid"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.7.2"
+        versionCode = 12
+        versionName = "0.7.3"
         ndk {
             abiFilters += when (abi) {
                 "x64" -> listOf("x86_64")

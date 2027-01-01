@@ -19,8 +19,9 @@ use bytemuck::{Pod, Zeroable};
 use fontdue::{Font, FontSettings};
 
 /// Static digit atlas for the 3D tiles: ten digits in a 5 x 2 grid of cells.
-/// Each cell is the digit's advance box, so cells laid side by side form a
-/// correctly spaced number of any length. Keep in sync with `scene.wgsl`.
+/// Each cell is the digit's advance box at full size (the ink fills ~90 % of
+/// the cell height), so cells laid side by side form a correctly spaced
+/// number of any length. Keep in sync with `scene.wgsl`.
 pub const DIGIT_ATLAS_W: u32 = 1280; // 5 columns x 256 px
 pub const DIGIT_ATLAS_H: u32 = 704; // 2 rows x 352 px
 pub const DIGIT_CELL_W: u32 = 256;
@@ -557,7 +558,10 @@ impl TextSystem {
         let font = &self.fonts.entries[FACE_DIGITS];
         let mut pixels = vec![0u8; (DIGIT_ATLAS_W * DIGIT_ATLAS_H) as usize];
         let cell = DIGIT_CELL_W as f32;
-        let px = cell * 0.82;
+        // Liberation Sans digits advance 0.556 em: size the font so one digit
+        // advance equals the cell width (cap height ~0.69 em -> ~90 % of the
+        // 352 px cell), matching the Android digit atlas.
+        let px = cell / 0.556;
         for d in 0..10u32 {
             let ch = char::from_digit(d, 10).unwrap();
             let (metrics, bitmap) = font.rasterize(ch, px);
@@ -565,24 +569,22 @@ impl TextSystem {
             let row = d / DIGIT_COLS;
             let cell_x = (col * DIGIT_CELL_W) as i32;
             let cell_y = (row * DIGIT_CELL_H) as i32;
-            // centre the glyph's ink box inside the cell
+            // centre the glyph's ink box inside the cell. The bitmap rows are
+            // stored flipped: the tile shader maps v = 0 to the near edge of
+            // the top face, so the glyph's top row belongs at the bottom of
+            // the cell for the digit to read upright on screen.
             let box_w = metrics.width as i32;
             let box_h = metrics.height as i32;
-            let ink_left = metrics.xmin;
-            let ink_bottom = metrics.ymin;
-            let ink_top = ink_bottom + box_h;
             let target_left = cell_x + ((DIGIT_CELL_W as i32) - box_w) / 2;
             let target_top = cell_y + ((DIGIT_CELL_H as i32) - box_h) / 2;
-            let x0 = target_left - ink_left;
-            let baseline = target_top + ink_top;
             for gy in 0..metrics.height {
                 for gx in 0..metrics.width {
                     let v = bitmap[gy * metrics.width + gx];
                     if v == 0 {
                         continue;
                     }
-                    let px_x = x0 + gx as i32;
-                    let px_y = baseline - (ink_bottom + gy as i32);
+                    let px_x = target_left + gx as i32;
+                    let px_y = target_top + (box_h - 1 - gy as i32);
                     if px_x < 0
                         || px_y < 0
                         || px_x >= DIGIT_ATLAS_W as i32
