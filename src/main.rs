@@ -972,6 +972,7 @@ fn hit_test(r: &[f32; 4], lx: f32, ly: f32, touch: bool) -> bool {
 }
 
 
+#[derive(Clone)]
 struct UiSnapshot {
     time: f32,
     phase: Phase,
@@ -1009,6 +1010,9 @@ struct UiSnapshot {
     no_repeat: bool,
     reduced_motion: bool,
     touch_mode: bool,
+    /// vertical offset of the bottom-anchored dock (0 = resting on the bottom margin;
+    /// grows when a short window cannot fit the whole column)
+    dock_scroll: f32,
 }
 
 struct App {
@@ -1086,6 +1090,11 @@ struct App {
     touch: TouchState,
     // true once a finger switched the controls to touch-sized hit areas
     touch_mode: bool,
+    // overflow of the bottom-anchored dock in a short window (logical px); the
+    // dock slides up by this much so the top card never runs past the top margin
+    dock_scroll: f32,
+    // how far the dock can still slide when the window is shorter than it
+    dock_overflow: f32,
     // Windows/Linux touchscreens also synthesise mouse events from a finger;
     // a mouse release that was preceded by a touch-owned press is swallowed
     // instead of counting as a board click, and cursor moves right after a
@@ -1184,6 +1193,8 @@ impl App {
             prefs_last_save: 0.0,
             touch: TouchState::new(),
             touch_mode: false,
+            dock_scroll: 0.0,
+            dock_overflow: 0.0,
             swallow_mouse_release: false,
             last_touch_time: -10.0,
             drawn: Vec::new(),
@@ -2623,6 +2634,7 @@ impl App {
             no_repeat: self.no_repeat,
             reduced_motion: self.reduced_motion,
             touch_mode: self.touch_mode,
+            dock_scroll: self.dock_scroll.max(0.0),
             accent: self.accent,
             prefs_open: self.prefs_open,
             prefs_t: self.prefs_t,
@@ -2639,6 +2651,13 @@ impl App {
             focus: self.focus,
         };
         let mut frame = self.build_frame(w, h, dt);
+        // short window: how far the dock has to slide up (the wheel scrolls
+        // the column between 0 and this overflow); measure before the frame
+        // borrows the renderer
+        self.dock_overflow = self.measure_dock_overflow(&ui, w as f32, h as f32);
+        if self.dock_scroll > self.dock_overflow {
+            self.dock_scroll = self.dock_overflow;
+        }
 
         let renderer = self.renderer.as_mut().unwrap();
         renderer.text.begin_frame();
@@ -2651,6 +2670,21 @@ impl App {
         frame.instances.clear();
         self.instances_scratch = std::mem::take(&mut frame.instances);
         self.ui_hits = hits;
+    }
+
+    /// How far the bottom-anchored dock overflows a short window: the card top
+    /// the resting layout produces minus the top margin, floored at zero. A
+    /// dry run of the layout on a scratch copy (its quads are dropped).
+    fn measure_dock_overflow(&mut self, ui: &UiSnapshot, w: f32, h: f32) -> f32 {
+        let Some(renderer) = self.renderer.as_mut() else { return 0.0 };
+        let s = ui.scale.max(0.5);
+        let lw = w / s;
+        let lh = h / s;
+        let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE }.min(((lw - 340.0) * 0.5).max(0.0));
+        let _ = lh;
+        let resting = DockGeom::default();
+        let off = dock_fit_offset(&mut renderer.text, ui, w, h, s, ui.accent, Some(&std::cell::RefCell::new(resting)));
+        off.card.map_or(0.0, |c| (margin * 0.5 - c[1]).max(0.0))
     }
 }
 
@@ -2696,7 +2730,9 @@ struct DrawUi<'a> {
 /// layout tests read these back). Only the tests set this; the renderer
 /// leaves it empty.
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
 struct DockGeom {
+    dock_top: f32,
     card: Option<[f32; 4]>,
     round_pill: Option<[f32; 4]>,
     prefs_pill: Option<[f32; 4]>,
@@ -3010,10 +3046,13 @@ fn draw_launcher_pill(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, x: f
     let badge_w = d.measure(badge, TYPE_CAPTION, FontStyle::Bold, 0.0) + 16.0;
     // the content group (icon + label + badge) is centred as a unit, so a
     // pill that is stretched to the dock's edge still looks like one button
-    let content_w = 18.0 + SP_SM + d.measure(label, TYPE_SUBTITLE, FontStyle::Bold, 0.0) + SP_MD + badge_w;
+    let label_w = d.measure(label, TYPE_SUBTITLE, FontStyle::Bold, 0.0);
+    let content_w = if label.is_empty() { 18.0 + SP_MD + badge_w } else { 18.0 + SP_SM + label_w + SP_MD + badge_w };
     let content_x = x + ((w - content_w) * 0.5).max(SP_XL - 4.0);
     d.icon(Icon::Tune, content_x + 9.0, cy, 18.0, [ink[0], ink[1], ink[2], if open { dot_pulse } else { 0.95 }]);
-    d.text_at(label, content_x + 18.0 + SP_SM, cy, TYPE_SUBTITLE, FontStyle::Bold, ink, Align::Left);
+    if !label.is_empty() {
+        d.text_at(label, content_x + 18.0 + SP_SM, cy, TYPE_SUBTITLE, FontStyle::Bold, ink, Align::Left);
+    }
     let bx = content_x + content_w - badge_w;
     let bh = CTRL_BADGE;
     let by = cy - bh * 0.5;
@@ -3262,6 +3301,35 @@ fn draw_ui_with(
     draw_ui_core(text, ui, w, h, s, acc, None)
 }
 
+/// Measures the bottom-anchored dock for the current snapshot without emitting
+/// anything (no glyphs, no shapes, no hits). Only called for short windows: the
+/// layout pass runs into a scratch geometry cell and its card top is what the
+/// drawing pass uses to slide the whole column up.
+#[allow(clippy::too_many_arguments)]
+fn dock_fit_offset(
+    text: &mut TextSystem,
+    ui: &UiSnapshot,
+    w: f32,
+    h: f32,
+    s: f32,
+    acc: [f32; 3],
+    geom: Option<&std::cell::RefCell<DockGeom>>,
+) -> DockGeom {
+    // the dry run lays the dock out without its fit dry run (probes = false)
+    // and with the dock scrolled back to rest, so it reports where the column
+    // would start on the bottom margin
+    // the resting layout: same snapshot with the dock back on the bottom
+    // margin and without the short forms the overflow pass chose
+    let probe_ui = UiSnapshot { dock_scroll: 0.0, ..ui.clone() };
+    let scratch = std::cell::RefCell::new(DockGeom::default());
+    // dry run: no quads stay behind (the real pass below emits the frame)
+    let first_new = text.quads.len();
+    let _ = draw_ui_core_with_probes(text, &probe_ui, w, h, s, acc, Some(&scratch), false);
+    text.quads.truncate(first_new);
+    let _ = geom;
+    scratch.into_inner()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_ui_core(
     text: &mut TextSystem,
@@ -3272,9 +3340,32 @@ fn draw_ui_core(
     acc: [f32; 3],
     geom: Option<&std::cell::RefCell<DockGeom>>,
 ) -> Vec<(UiAction, [f32; 4])> {
+    draw_ui_core_with_probes(text, ui, w, h, s, acc, geom, true)
+}
+
+/// `probes = false` skips the short-window fit dry run; the dry run itself uses
+/// that so the measurement never recurses.
+#[allow(clippy::too_many_arguments)]
+fn draw_ui_core_with_probes(
+    text: &mut TextSystem,
+    ui: &UiSnapshot,
+    w: f32,
+    h: f32,
+    s: f32,
+    acc: [f32; 3],
+    geom: Option<&std::cell::RefCell<DockGeom>>,
+    probes: bool,
+) -> Vec<(UiAction, [f32; 4])> {
     let s = s.max(0.5);
     let lw = w / s;
     let lh = h / s;
+    // short windows: measure the bottom-anchored dock first so it can slide up
+    // from the bottom margin (as one column) instead of running past the window
+    let dock_fit_off = if (lh < 860.0 || lw < 1000.0) && probes {
+        dock_fit_offset(text, ui, w, h, s, acc, geom)
+    } else {
+        DockGeom::default()
+    };
     let mut d = DrawUi {
         text,
         ui,
@@ -3290,7 +3381,8 @@ fn draw_ui_core(
     d.cjk = d.text.has_cjk();
     let cjk = d.cjk;
     // touch screens get roomier controls and bigger type
-    let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE };
+    // narrow windows: the page margin shrinks too (bottom-anchored dock)
+    let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE }.min(((lw - 340.0) * 0.5).max(0.0));
     let _ = (SP_2XL, SP_3XL, RADIUS_MD, RADIUS_SM);
     let mut hits: Vec<(UiAction, [f32; 4])> = Vec::with_capacity(32);
     let acc_ink = design::accent_bright(acc);
@@ -3319,6 +3411,8 @@ fn draw_ui_core(
     d.text.text(&subtitle, margin * s, sub_top * s, d.type_px(TYPE_SUBTITLE), FontStyle::Regular, soft, Align::Left);
 
     // ---------------------------------------------------------- result card
+    // in narrow windows the result card shrinks to the free side of the dock
+    // column instead of sitting on top of the range card
     let card_w = 296.0;
     let card_h = 200.0;
     let cx = lw - margin - card_w;
@@ -3417,10 +3511,11 @@ fn draw_ui_core(
     };
     let sec_pad = SP_XL;
     let icon_w = 18.0 + SP_SM;
-    let restore_w = d.measure(restore_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + sec_pad * 2.0;
-    let reset_w = d.measure(reset_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + sec_pad * 2.0;
-    let quit_w = d.measure(quit_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + 2.0 * sec_pad;
-    let action_w = draw_w + gap_btn * 3.0 + restore_w + reset_w + quit_w;
+    let restore_nat_w = d.measure(restore_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + sec_pad * 2.0;
+    let reset_nat_w = d.measure(reset_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + sec_pad * 2.0;
+    let quit_nat_w = d.measure(quit_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + 2.0 * sec_pad;
+    let (restore_w, reset_w, quit_w) = (restore_nat_w, reset_nat_w, quit_nat_w);
+    let action_row_nat_w = draw_w + gap_btn * 3.0 + restore_nat_w + reset_nat_w + quit_nat_w;
 
     // range card content rows
     let r_label = if cjk { "抽取范围" } else { "RANGE" };
@@ -3430,23 +3525,33 @@ fn draw_ui_core(
     let row_w = lw - margin * 2.0;
     let inner_max = (row_w - card_pad * 2.0).max(160.0);
     let stepper_row_w0 = 22.0 + r_label_w + SP_LG + STEPPER_W + (SP_MD * 2.0 + sep_w) + STEPPER_W;
-    // narrow windows: the stepper value field shrinks first so the whole row
-    // still fits inside the card's padding
+    // narrow windows: the stepper value field shrinks first, then the label
+    // gap and the separator gap tighten, so the whole row still fits inside
+    // the card's padding
     let stepper_val_w = if stepper_row_w0 <= inner_max {
         STEPPER_VAL_W
     } else {
-        (STEPPER_VAL_W - (stepper_row_w0 - inner_max)).clamp(28.0, STEPPER_VAL_W)
+        (STEPPER_VAL_W - (stepper_row_w0 - inner_max)).clamp(24.0, STEPPER_VAL_W)
     };
     let step_w = 2.0 + STEPPER_BTN_W * 2.0 + stepper_val_w + SP_XS * 2.0;
     let stepper_row_w = 22.0 + r_label_w + SP_LG + step_w + (SP_MD * 2.0 + sep_w) + step_w;
-    // still too wide (e.g. a 420 px window): the label gap tightens, then the
-    // separator gap
+    // still too wide (e.g. a 420 px window): the value field is reclaimed to
+    // the width of a five-digit number, then the label gap tightens to the
+    // minimum, then the separator gap
+    let (stepper_val_w, step_w) = if stepper_row_w <= inner_max {
+        (stepper_val_w, step_w)
+    } else {
+        let vw = (stepper_val_w - (stepper_row_w - inner_max)).max(24.0);
+        (vw, 2.0 + STEPPER_BTN_W * 2.0 + vw + SP_XS * 2.0)
+    };
+    let stepper_row_w = 22.0 + r_label_w + SP_LG + step_w + (SP_MD * 2.0 + sep_w) + step_w;
     let (label_gap, sep_gap) = if stepper_row_w <= inner_max {
         (SP_LG, SP_MD)
     } else {
         let need = stepper_row_w - inner_max;
-        let g = (SP_LG - need).max(SP_XS);
-        (g, SP_MD)
+        let lg = (SP_LG - need).max(SP_XS);
+        let sg = (SP_MD - (need - (SP_LG - lg)) * 0.5).max(2.0);
+        (lg, sg)
     };
     let mut chip_ws: Vec<f32> = Vec::with_capacity(PRESETS.len());
     for &(a_min, a_max) in &PRESETS {
@@ -3481,15 +3586,75 @@ fn draw_ui_core(
     } else {
         format!("{} of {} left · {} drawn", ui.remaining, ui.round_total, ui.round_total - ui.remaining)
     };
-    let round_w = d.measure(&round_label, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
     let round_active = ui.round_complete && ui.no_repeat;
     let round_material = if round_active { Material::AccentContainer } else { Material::Surface };
 
     let prefs_label = if cjk { "偏好设置" } else { "Preferences" };
     let active = (ui.no_repeat as u8) + (ui.reduced_motion as u8) + (ui.accent_on as u8);
     let badge = format!("{active}/3");
-    let prefs_btn_w = SP_XL + 18.0 + SP_SM + d.measure(prefs_label, TYPE_SUBTITLE, FontStyle::Bold, 0.0) + SP_MD + d.measure(&badge, TYPE_CAPTION, FontStyle::Bold, 0.0) + 16.0 + SP_MD;
-    let status_natural_w = round_w + GUTTER + prefs_btn_w;
+    let prefs_label_w = d.measure(prefs_label, TYPE_SUBTITLE, FontStyle::Bold, 0.0);
+    let badge_w_full = d.measure(&badge, TYPE_CAPTION, FontStyle::Bold, 0.0) + 16.0;
+    let prefs_btn_w = SP_XL + 18.0 + SP_SM + prefs_label_w + SP_MD + badge_w_full + SP_MD;
+    // narrow windows: the two status pills take short labels so the row fits
+    // one line inside the dock column (the launcher shrinks to its icon, the
+    // round chip drops the "drawn" clause); otherwise the long forms are used
+    // (the long labels always fit from 420 px up: `row_w` there is 364 wide)
+    let round_long_w = d.measure(&round_label, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
+    // (the fit dry run reports where the bottom-anchored column would start;
+    // a column that would run past the top margin slides up)
+    let dock_top = dock_fit_off.card.map_or(0.0, |c| c[1]);
+    let dock_scroll = (margin * 0.5 - dock_top).max(0.0) + ui.dock_scroll.max(0.0);
+    // the card's inner width: widest content row (stepper row or wrapped
+    // chips), capped so the action row never has to wrap beneath itself
+    // the card's inner width never grows past what the stepper row and the
+    // chips naturally need: a wide action row no longer widens the card (it
+    // wraps its secondary capsules beneath the primary one instead)
+    let (chips_natural_w, _chips_natural_rows) = chips_wrap(1e6);
+    let (chips_row_w, chips_rows) = if chips_natural_w <= inner_max {
+        (chips_natural_w, 1usize)
+    } else {
+        chips_wrap(stepper_row_w.min(inner_max))
+    };
+    // the card never shrinks below what the status row needs while the long
+    // labels fit the margin box (at every width from 420 up); when even the
+    // short forms are wider than the margin box the short forms are used
+    let status_min_w = round_long_w + GUTTER + prefs_btn_w;
+    let mut inner_w = stepper_row_w.max(chips_row_w).min(inner_max);
+    // the card widens to hold the status pills whenever they fit inside the
+    // window's inner box; only below ~415 px do the short forms take over
+    let status_long_fits = status_min_w <= lw - 16.0;
+    if status_long_fits {
+        inner_w = inner_w.max(status_min_w - card_pad * 2.0);
+    }
+    let r_card_w = inner_w + card_pad * 2.0;
+    // the status row is sized against the card: when the full labels are wider
+    // than the card the short forms (a compact icon-only launcher and the short
+    // round label) are used so the pills stay on the card's edges
+    // long labels are kept whenever they fit the margin box (the card is then
+    // widened to hold the status row, see inner_floor above); the short forms
+    // only appear in windows too narrow for them
+    let status_fits = status_long_fits;
+    let (round_label, prefs_label, prefs_btn_w) = if status_fits {
+        (round_label, prefs_label.to_string(), prefs_btn_w)
+    } else {
+        let short_launch = SP_XL + 18.0 + SP_MD + badge_w_full + SP_MD;
+        let short_round = if !ui.no_repeat {
+            if cjk { "可重复抽中".to_string() } else { "Repeats".to_string() }
+        } else if ui.round_complete {
+            if cjk { "本轮已抽完".to_string() } else { "Round done".to_string() }
+        } else if cjk {
+            format!("剩余 {} / {}", ui.remaining, ui.round_total)
+        } else {
+            format!("{} / {} left", ui.remaining, ui.round_total)
+        };
+        let short_w = d.measure(&short_round, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
+        if short_w + GUTTER + short_launch <= r_card_w + 0.5 {
+            (short_round, String::new(), short_launch)
+        } else {
+            (round_label, prefs_label.to_string(), prefs_btn_w)
+        }
+    };
+    let round_w = d.measure(&round_label, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
 
     // history strip
     let hist_label = if cjk { "最近抽中" } else { "RECENT" };
@@ -3499,34 +3664,26 @@ fn draw_ui_core(
     let hist_gap = SP_SM;
     let hist_has = !ui.history.is_empty();
     let hist_empty_w = d.measure(if cjk { "暂无记录" } else { "No draws yet" }, TYPE_BODY, FontStyle::Regular, 0.0);
-    let hist_span_w = |n: usize| n as f32 * chip_w + n.saturating_sub(1) as f32 * hist_gap;
-    let hist_natural_w = if hist_has {
-        hist_lead_w + hist_span_w(ui.history.len().min(6))
-    } else {
-        hist_lead_w + hist_empty_w
-    };
+    let _ = hist_empty_w;
 
     // ---- solve the column geometry (rows are laid out bottom-up)
 
-    // the card: inner width = widest content row (stepper row or wrapped chips)
-    let (chips_natural_w, _chips_natural_rows) = chips_wrap(1e6);
-    let (chips_row_w, chips_rows) = if chips_natural_w <= inner_max {
-        (chips_natural_w, 1usize)
-    } else {
-        chips_wrap(stepper_row_w.min(inner_max))
-    };
-    let inner_w = stepper_row_w.max(chips_row_w).min(inner_max);
-    let r_card_w = inner_w + card_pad * 2.0;
-    // the dock column is as wide as its widest row (never wider than the margin box)
-    let stack_w = r_card_w.max(hist_natural_w).max(status_natural_w).max(action_w).min(row_w);
+    // the dock column: the card, or a row inside the window's inner box that
+    // is a little wider than the card (from 480 px up the pills and history
+    // have at least the narrow margin, below that only 16 px of breathing
+    // room); the action row wraps its secondary capsules beneath the primary
+    // one whenever it is wider than the column
+    let stack_w = r_card_w;
+    let action_wraps = action_row_nat_w > stack_w + 0.5;
     let stack_left = (lw - stack_w) * 0.5;
     let r_card_h = card_pad + 10.0 + STEPPER_H + SP_MD + chips_rows as f32 * (chip_h + SP_SM) - SP_SM + 10.0 + card_pad;
     // the history strip sits inside the card's column when it fits, else it
     // wraps onto its own centred row above the card
 
-    // bottom-up cursor: the next block's bottom edge
-    let btn_y = lh - margin - btn_h;
-    let action_wraps = action_w > row_w;
+    // bottom-up cursor: the next block's bottom edge. The dock rests on the
+    // bottom margin; a short window slides the whole column up (dock_scroll,
+    // just enough to keep its top inside the top margin)
+    let btn_y = lh - margin - btn_h + dock_scroll;
     let mut cursor = btn_y;
     let sec_row_y = if action_wraps {
         btn_y - row_gap - sec_h
@@ -3555,6 +3712,7 @@ fn draw_ui_core(
     d.rect(bar_x, bar_y, r_card_w, r_card_h, RADIUS_LG, [r_card_fill[0], r_card_fill[1], r_card_fill[2], 1.0]);
     #[cfg(test)]
     if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
+        out.dock_top = bar_y;
         out.card = Some([bar_x, bar_y, r_card_w, r_card_h]);
         out.stack_w = stack_w;
         out.stack_left = stack_left;
@@ -3606,7 +3764,7 @@ fn draw_ui_core(
     }
     d.text_at(&round_label, stack_left + round_w * 0.5, status_y + round_h * 0.5, TYPE_LABEL, FontStyle::Bold, round_material.ink(acc, 0.0), Align::Center);
     let prefs_focused = d.focused(UiAction::TogglePrefs);
-    draw_launcher_pill(&mut d, &mut hits, launcher_x, status_y, launcher_w, round_h, prefs_label, &badge, prefs_focused);
+    draw_launcher_pill(&mut d, &mut hits, launcher_x, status_y, launcher_w, round_h, &prefs_label, &badge, prefs_focused);
 
     // ---- action row
     let roll_dots = 1 + ((ui.time - ui.status_time) * 3.0).clamp(0.0, 9.0).floor() as usize % 3;
@@ -3618,6 +3776,24 @@ fn draw_ui_core(
     let draw_focused = d.focused(UiAction::Draw);
     // the primary capsule always spans the whole column, like every other row
     let draw_full_w = stack_w;
+    // wrapped secondary row: three equal capsules spanning the column (the
+    // wider English labels still fit their equal shares inside the labels)
+    let (restore_w, reset_w, quit_w) = if action_wraps {
+        let cap = (stack_w - gap_btn * 2.0) / 3.0;
+        let nat_sum = restore_nat_w + gap_btn + reset_nat_w + gap_btn + quit_nat_w;
+        if restore_nat_w.max(reset_nat_w).max(quit_nat_w) <= cap {
+            (cap, cap, cap)
+        } else if nat_sum > stack_w {
+            // the labels still do not fit their shares (very narrow window):
+            // scale all three down so the row stays inside the column
+            let k = (stack_w / nat_sum).max(0.0);
+            (restore_nat_w * k, reset_nat_w * k, quit_nat_w * k)
+        } else {
+            (restore_w, reset_w, quit_w)
+        }
+    } else {
+        (restore_w, reset_w, quit_w)
+    };
     let sec_row_x0 = stack_left + (stack_w - (restore_w + gap_btn + reset_w + gap_btn + quit_w)).max(0.0) * 0.5;
     #[cfg(test)]
     if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
@@ -3642,12 +3818,21 @@ fn draw_ui_core(
                 main_ready
             };
             d.icon(Icon::Play, ox + pad_x + 9.0, cy0, 20.0, on_accent);
-            d.text_at(label, ox + pad_x + icon_slot, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
-            // keycap hint on the trailing side of the capsule
+            // narrow capsules: the label and the keycap hint would touch — the
+            // hint is dropped first (it is a shortcut reminder, not the action)
+            let label_w = d.measure(label, TYPE_SUBTITLE, FontStyle::Bold, 0.0);
+            let label_end = ox + pad_x + icon_slot + label_w;
             let key_h = CTRL_BADGE + 4.0;
             let key_x = ox + draw_full_w - pad_x * 0.5 - key_w;
-            d.rect(key_x, cy0 - key_h * 0.5, key_w, key_h, key_h * 0.5, [on_accent[0], on_accent[1], on_accent[2], 0.20 + 0.12 * draw_lift]);
-            d.text_tr(key_label, key_x + key_w * 0.5, cy0, TYPE_CAPTION, FontStyle::Bold, on_accent, Align::Center, 0.06);
+            let show_key = key_x >= label_end + SP_SM - 0.5;
+            if show_key {
+                d.text_at(label, ox + pad_x + icon_slot, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
+                d.rect(key_x, cy0 - key_h * 0.5, key_w, key_h, key_h * 0.5, [on_accent[0], on_accent[1], on_accent[2], 0.20 + 0.12 * draw_lift]);
+                d.text_tr(key_label, key_x + key_w * 0.5, cy0, TYPE_CAPTION, FontStyle::Bold, on_accent, Align::Center, 0.06);
+            } else {
+                // label alone, centred in the capsule
+                d.text_at(label, ox + (draw_full_w - label_w) * 0.5, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
+            }
         }
     });
     let restore_x = sec_row_x0;
@@ -3941,7 +4126,13 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
                 };
-                self.camera.zoom_by(dy);
+                if self.dock_overflow > 0.5 && self.dock_scroll > 0.0 {
+                    // the dock is taller than the window: wheel scrolls the
+                    // column up and down rather than zooming the board
+                    self.dock_scroll = (self.dock_scroll + dy * 40.0).clamp(0.0, self.dock_overflow);
+                } else {
+                    self.camera.zoom_by(dy);
+                }
             }
             WindowEvent::Touch(touch) => {
                 // Pen and finger both arrive here (winit promotes pen to
@@ -4019,6 +4210,7 @@ mod tests {
             no_repeat: false,
             reduced_motion: false,
             touch_mode: false,
+            dock_scroll: 0.0,
         }
     }
 
@@ -4038,14 +4230,16 @@ mod tests {
     /// Draw the UI headlessly at a logical size. Returns the clickable rects,
     /// every emitted quad `(rect, is_glyph, params)` and the dock geometry.
     fn draw_headless(ui: &UiSnapshot, lw: f32, lh: f32) -> (Vec<(UiAction, Rect)>, Vec<(Rect, bool, [f32; 4])>, DockGeom) {
-        let mut text = TextSystem::headless();
+        let mut guard = shared_headless().lock().unwrap_or_else(|e| e.into_inner());
+        let text = &mut *guard;
+        // only the current frame's quads: a new frame starts empty on the GPU path
+        let first_new = text.quads.len();
         let geom = std::cell::RefCell::new(DockGeom::default());
         let s = ui.scale.max(0.5);
-        let hits = draw_ui_with_geom(&mut text, ui, lw * s, lh * s, s, ui.accent, &geom);
+        let hits = draw_ui_with_geom(text, ui, lw * s, lh * s, s, ui.accent, &geom);
         // quads emitted after the round-pill shape belong to the pill label;
         // capture them before anything later could interleave
-        let quads: Vec<(Rect, bool, [f32; 4])> = text
-            .quads
+        let quads: Vec<(Rect, bool, [f32; 4])> = text.quads[first_new..]
             .iter()
             .map(|q| (q.rect, q.params[0] == 0.0, q.params))
             .collect();
@@ -4054,6 +4248,14 @@ mod tests {
 
     fn glyphs(quads: &[(Rect, bool, [f32; 4])]) -> Vec<Rect> {
         quads.iter().filter(|q| q.1).map(|q| q.0).collect()
+    }
+
+    /// The text system every layout test draws with. Tests are single-threaded
+    /// over a shared atlas, so the fonts and glyph cache are rasterised once
+    /// (~35 s on a cold start) instead of once per test.
+    fn shared_headless() -> &'static std::sync::Mutex<TextSystem> {
+        static SHARED: std::sync::OnceLock<std::sync::Mutex<TextSystem>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| std::sync::Mutex::new(TextSystem::headless()))
     }
 
     fn hit(hits: &[(UiAction, Rect)], a: UiAction) -> Rect {
@@ -4169,8 +4371,13 @@ mod tests {
         assert!(hist_row[1] >= card[1] + card[3] - 0.01, "history strip intrudes into the card: {hist_row:?} {card:?}");
         assert!(hist_row[1] + hist_row[3] <= round_pill[1] + 0.01, "history strip overlaps the status row: {hist_row:?} {round_pill:?}");
         if g.actions_wrap {
-            let sec = hit(&hits, UiAction::ResetRound);
-            assert!(sec[1] + CTRL_SECONDARY <= action_row[1] + 0.01, "wrapped secondary row overlaps the primary");
+            // wrapped below the primary capsule; the restore control is
+            // disabled (not in the hit list) when a round is untouched
+            if let Some(sec) = hits.iter().find(|h| h.0 == UiAction::ResetRound).map(|h| h.1) {
+                assert!(sec[1] + CTRL_SECONDARY <= action_row[1] + 0.01, "wrapped secondary row overlaps the primary");
+            }
+            let cam = hit(&hits, UiAction::ResetCamera);
+            assert!(cam[1] + CTRL_SECONDARY <= action_row[1] + 0.01, "wrapped secondary row overlaps the primary");
         }
         // 7. the result card stays in the top-right corner inside the margins
         let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE };
@@ -4444,17 +4651,25 @@ mod tests {
     /// leaves the window.
     #[test]
     fn desktop_narrow_window_wraps_without_overflow() {
+        // narrow windows (logical px): every control and every glyph stays
+        // inside the window, the card keeps its symmetric padding, the action
+        // row either fits one line or wraps neatly inside the window, the
+        // launcher never crosses the right margin, and the result card never
+        // covers the controls
         let mut ui = test_snapshot();
         ui.no_repeat = true;
         ui.remaining = 20;
         ui.round_total = 36;
         ui.history = vec![12, 7, 3, 1, 36, 18];
-        for &(lw, lh) in &[(560.0, 800.0), (480.0, 760.0), (420.0, 720.0)] {
+        for &(lw, lh) in &[(900.0, 800.0), (880.0, 720.0), (760.0, 900.0), (640.0, 800.0), (560.0, 800.0), (480.0, 760.0), (420.0, 720.0), (420.0, 600.0), (700.0, 640.0)] {
             let (hits, quads, g) = draw_headless(&ui, lw, lh);
             assert_all_inside_window(&hits, &quads, lw, lh);
             let card = g.card.unwrap();
-            let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE };
-            assert!(card[0] >= margin - 0.5 && card[0] + card[2] <= lw - margin + 0.5, "card outside margins at {lw}: {card:?}");
+            let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE }.min(((lw - 340.0) * 0.5).max(0.0));
+            // the card is centred; at 420 px the status pills push it within
+            // 27 px of the window edge (never closer than 16 px)
+            assert!((card[0] - (lw - card[0] - card[2])).abs() < 0.5, "card not centred at {lw}: {card:?}");
+            assert!(card[0] >= margin.min(16.0) - 0.5, "card outside margins at {lw}: {card:?}");
             let pad = CARD_PAD + 2.0;
             for (a, r) in &hits {
                 if r[1] >= card[1] && r[1] + r[3] <= card[1] + card[3] {
@@ -4462,6 +4677,43 @@ mod tests {
                         r[0] >= card[0] + pad - 0.5 && r[0] + r[2] <= card[0] + card[2] - pad + 0.5,
                         "{a:?} pokes out of the card at {lw}: {r:?} card {card:?}"
                     );
+                }
+            }
+            // the status row stays on one line and inside the column
+            let prefs = g.prefs_pill.unwrap();
+            let round = g.round_pill.unwrap();
+            assert!(
+                prefs[0] >= round[0] + round[2] + GUTTER - 0.5 && prefs[0] + prefs[2] <= card[0] + card[2] + 0.5,
+                "status row overflows the column at {lw}: round {round:?} launcher {prefs:?} card {card:?}"
+            );
+            // the status pills share the card's left and right edges
+            assert!((round[0] - card[0]).abs() < 0.5, "round chip left {} vs card {}", round[0], card[0]);
+            assert!((prefs[0] + prefs[2] - card[0] - card[2]).abs() < 0.5, "launcher right {} vs card {}", prefs[0] + prefs[2], card[0] + card[2]);
+            // the result card (296 x 200 at the top-right) never covers the dock
+            // in normal-height windows; only in very short ones (the dock
+            // column slides up from the bottom margin to make room) can the
+            // two occupy the same band
+            let cy = margin - 8.0;
+            let result = [lw - margin - 296.0, cy, 296.0, 200.0];
+            if card[1] >= cy + 200.0 + 1.0 || lh >= 760.0 {
+                for (a, r) in &hits {
+                    if matches!(a, UiAction::Draw | UiAction::ResetRound | UiAction::ResetCamera | UiAction::Quit
+                        | UiAction::MinDec | UiAction::MinInc | UiAction::MaxDec | UiAction::MaxInc
+                        | UiAction::FocusMin | UiAction::FocusMax | UiAction::TogglePrefs) {
+                        assert!(!overlaps(*r, result), "dock control {a:?} collides with the result card at {lw}x{lh}: {r:?}");
+                    }
+                }
+            }
+            // the wrapped action row shares the column's edges, and the
+            // three secondary capsules are equal when their labels fit equal
+            if g.actions_wrap {
+                let a = hit(&hits, UiAction::ResetRound);
+                let b = hit(&hits, UiAction::ResetCamera);
+                let c = hit(&hits, UiAction::Quit);
+                if a[2] == b[2] && b[2] == c[2] {
+                    assert!((a[0] - card[0]).abs() < 0.5 && (c[0] + c[2] - card[0] - card[2]).abs() < 0.5, "wrapped secondaries leave the column at {lw}");
+                } else {
+                    assert!(a[0] >= card[0] - 0.5 && c[0] + c[2] <= card[0] + card[2] + 0.5, "wrapped secondaries leave the column at {lw}");
                 }
             }
         }
