@@ -88,12 +88,15 @@ Rules:
 
 ## 4. Typography
 
-One family across both platforms: **Noto Sans** (Regular + Bold, bundled in
-`assets/`, OFL) with **Noto Sans CJK** (Simplified Chinese) / Microsoft YaHei
-as the CJK fallback. The 3D tile numerals stay in the bundled Liberation Sans
-Bold so the heavy block digits stay crisp. Android uses the system Roboto /
-Noto stack through the Material type scale and the same weights (Regular /
-Bold / SemiBold for labels).
+One family across both platforms: **Source Han Sans CN / 思源黑体** (Google,
+Regular + Bold, bundled in `assets/SourceHanSansCN-*.otf` on desktop and
+`android/app/src/main/res/font/source_han_sans_cn_*.otf` on Android, OFL)
+for Chinese and Latin alike, so both platforms share one family. A system CJK
+collection (Noto Sans CJK SC / Microsoft YaHei) stays behind it only as a
+fallback for glyphs the bundled subset lacks. The 3D tile numerals stay in the
+bundled Liberation Sans Bold so the heavy block digits stay crisp. Android maps
+the family onto the Material type scale with the same weights (Regular / Bold
+/ SemiBold for labels).
 
 | Style | Size (px) — locked | Weight | Tracking | Use |
 |---|---|---|---|---|
@@ -228,6 +231,22 @@ tint appears only through state layers (pressed, focus, selected).
 - **Icons** — one set, Material Rounded glyphs in a shared 24-grid geometry,
   drawn at 13–20 px: Play, Tune, Refresh, Plus, Minus, Undo (restore), Quit,
   Check.
+- **Wheel (轮盘) stage** — a 3D plinth with bevel, dark rim ring, hub cap and a
+  fixed pointer. The stage follows the same camera model as the board; on the
+  wheel the camera rests at a higher pitch (`0.86`) and may zoom out to `0.45`
+  with pan bounds of the wheel radius. Sectors share the circle equally; their
+  six palette colours (`WHEEL_PALETTE`: amber `[0.960, 0.655, 0.380]`, sky
+  `[0.380, 0.627, 0.976]`, mint `[0.360, 0.780, 0.620]`, violet
+  `[0.690, 0.557, 0.976]`, rose `[0.960, 0.451, 0.580]`, teal
+  `[0.351, 0.792, 0.847]`) always carry the dark ink `SECTOR_INK`
+  `[0.110, 0.082, 0.045]`; drawn sectors dim toward charcoal (mix `0.54`).
+  Labels sit at `0.49 R` between the hub and the icon discs at `0.76 R`,
+  oriented away from the hub, the far half turned around. Result card shows
+  the label in its sector colour with the settled-winner pulse; the wheel
+  header carries the two-segment 数字格 / 轮盘 switch (active segment on the
+  accent container). The editor sheet mirrors the range editor: 28 radius,
+  scrim, capsule 完成, one row per option (swatch, label field, weight stepper
+  1–20, delete).
 
 ## 10. Iconography
 
@@ -260,6 +279,9 @@ Quit (exit, rasterised "logout" door shape), Check (selected chip, history).
   Tab cycles focus with a 2 px accent focus ring, Escape closes the sheet.
 - Screen readers (Android): `contentDescription` on every icon-only button;
   text never below `labelSmall` (11 sp).
+- Wheel labels: dark ink on every sector colour ≥ 4.5:1; drawn sectors keep
+  legible ink (alpha ≥ 0.62). Tap targets ≥ 40 px desktop / 48 dp Android;
+  the pointer style chip has a descriptive `contentDescription`.
 
 ## 13. Do / Don't
 

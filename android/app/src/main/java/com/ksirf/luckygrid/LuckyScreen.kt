@@ -111,10 +111,56 @@ private val AutoGradient = Brush.sweepGradient(
  * reachable with one finger; the board itself also responds to drag, pinch
  * and tap. Layout and tokens follow DESIGN.md (DMS-inspired shell language).
  */
+@Composable
+fun LuckyScreen(
+    state: LuckyState,
+    onRangeChanged: (NumberRange) -> Unit = {},
+    onHistoryChanged: (List<Int>) -> Unit = {},
+    onNoRepeatChanged: (Boolean) -> Unit = {},
+    onReducedMotionChanged: (Boolean) -> Unit = {},
+    onAccentChanged: (Boolean, Int) -> Unit = { _, _ -> },
+    onModeChanged: (Boolean) -> Unit = {},
+    onWheelPersist: () -> Unit = {},
+) {
+    // One frame clock drives both stages (board roll and wheel spin).
+    LaunchedEffect(state) {
+        var last = 0L
+        while (true) {
+            withFrameNanos { nanos ->
+                if (last != 0L) {
+                    state.step(((nanos - last) / 1_000_000_000f).coerceIn(0f, 0.1f))
+                }
+                last = nanos
+            }
+        }
+    }
+    LaunchedEffect(state.modeWheel) { onModeChanged(state.modeWheel) }
+    if (state.modeWheel) {
+        WheelScreen(
+            state = state,
+            onNoRepeatChanged = onNoRepeatChanged,
+            onReducedMotionChanged = onReducedMotionChanged,
+            onAccentChanged = onAccentChanged,
+            onWheelPersist = onWheelPersist,
+        )
+    } else {
+        BoardScreen(
+            state = state,
+            onRangeChanged = onRangeChanged,
+            onHistoryChanged = onHistoryChanged,
+            onNoRepeatChanged = onNoRepeatChanged,
+            onReducedMotionChanged = onReducedMotionChanged,
+            onAccentChanged = onAccentChanged,
+        )
+    }
+}
+
+/** 3D number board screen: header, stage with the result card, range panel,
+ * draw / restore / reset actions and the recent-winners strip. */
 @Suppress("DEPRECATION") // legacy Material3 shapes/width APIs used by the expressive buttons
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun LuckyScreen(
+private fun BoardScreen(
     state: LuckyState,
     onRangeChanged: (NumberRange) -> Unit = {},
     onHistoryChanged: (List<Int>) -> Unit = {},
@@ -129,17 +175,6 @@ fun LuckyScreen(
     // first-run gesture hint: shown until the first draw starts, then stays away
     var hintSeen by remember { mutableStateOf(false) }
 
-    LaunchedEffect(state) {
-        var last = 0L
-        while (true) {
-            withFrameNanos { nanos ->
-                if (last != 0L) {
-                    state.step(((nanos - last) / 1_000_000_000f).coerceIn(0f, 0.1f))
-                }
-                last = nanos
-            }
-        }
-    }
     LaunchedEffect(state.selected) {
         if (state.selected != null) haptics.performHapticFeedback(HapticFeedbackType.Confirm)
     }
@@ -167,7 +202,7 @@ fun LuckyScreen(
                 .padding(horizontal = DesignTokens.Space.lg)
                 .padding(top = DesignTokens.Space.sm, bottom = DesignTokens.Space.md),
         ) {
-            Header(state, onPrefs = { showPrefs = true })
+            Header(state, onPrefs = { showPrefs = true }, onWheel = { state.switchStage(true) })
             Spacer(Modifier.height(if (compact) 8.dp else DesignTokens.Space.md))
 
             // ---- 3D stage -------------------------------------------------
@@ -367,7 +402,7 @@ fun LuckyScreen(
 }
 
 @Composable
-private fun Header(state: LuckyState, onPrefs: () -> Unit) {
+private fun Header(state: LuckyState, onPrefs: () -> Unit, onWheel: () -> Unit = {}) {
     val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -387,6 +422,42 @@ private fun Header(state: LuckyState, onPrefs: () -> Unit) {
                 maxLines = 1,
             )
         }
+        // board/wheel switch: two-segment capsule; the board is the active
+        // table (accent container), the wheel segment is tonal
+        Surface(
+            onClick = onWheel,
+            shape = Capsule,
+            color = DesignTokens.Surface.high,
+            contentColor = DesignTokens.Ink.primary,
+            modifier = Modifier.semantics { contentDescription = "切换到轮盘" },
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Surface(
+                    shape = Capsule,
+                    color = accentContainer(colors.primary, DesignTokens.Surface.highest),
+                    contentColor = accentBright(colors.primary),
+                ) {
+                    Text(
+                        "数字格",
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        maxLines = 1,
+                    )
+                }
+                Text(
+                    "轮盘",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = DesignTokens.Ink.secondary,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                )
+            }
+        }
+        Spacer(Modifier.width(DesignTokens.Space.sm))
         // preferences launcher: capsule with Tune icon + inline count badge
         Surface(
             onClick = onPrefs,
@@ -1120,7 +1191,7 @@ private suspend fun PointerInputScope.boardGestures(state: LuckyState) {
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun PreferencesSheet(
+internal fun PreferencesSheet(
     state: LuckyState,
     onDismiss: () -> Unit,
     onNoRepeat: (Boolean) -> Unit,

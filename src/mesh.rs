@@ -101,6 +101,67 @@ pub fn slab() -> MeshData {
     MeshData { vertices, indices }
 }
 
+/// Radial segments of the wheel's outer wall (also the sector edge count).
+pub const WHEEL_SEGMENTS: usize = 64;
+
+/// A spinning wheel: a round plinth with a bevel. The top face lies at
+/// y = 0 (the wheel top), the bevel and the wall go down by `H` where
+/// `H = -1.0` is the `.unit_y` scale. `uv` on the top face is the disc's
+/// own coordinates remapped to 0..1: `u = (x + R) / 2R`, `v = (z + R) / 2R`
+/// (the fragment shader uses it as the face's local position for the sector
+/// pattern, so the host rotates the geometry and shifts/rotates the uv
+/// lookup with the wheel instead). The walls carry `uv.x` around the rim
+/// (0..1) and `uv.y` 0 at the top edge, 1 at the base.
+pub fn wheel() -> MeshData {
+    const SEG: usize = WHEEL_SEGMENTS;
+    let mut vertices: Vec<Vertex> = Vec::with_capacity(SEG * 6 + 2);
+    let mut indices: Vec<u32> = Vec::with_capacity(SEG * 12 + 12);
+
+    // ---- top face (fan around the centre), normal +Y
+    let center = vertices.len() as u32;
+    vertices.push(Vertex { pos: [0.0, 0.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.5, 0.5] });
+    let ring0 = vertices.len() as u32;
+    for i in 0..SEG {
+        let a = i as f32 / SEG as f32 * std::f32::consts::TAU;
+        let (sa, ca) = a.sin_cos();
+        vertices.push(Vertex { pos: [ca, 0.0, sa], normal: [0.0, 1.0, 0.0], uv: [(ca + 1.0) * 0.5, (sa + 1.0) * 0.5] });
+    }
+    for i in 0..SEG {
+        let j = (i + 1) % SEG;
+        indices.extend_from_slice(&[center, ring0 + i as u32, ring0 + j as u32]);
+    }
+
+    // ---- outer wall: from the top rim down the bevel, with the face normal
+    // blended from up (top edge) to outward (mid bevel) to flat (base)
+    let rows: [(f32, [f32; 3], [f32; 2]); 3] = [
+        (0.0, [0.0, 0.88, 0.47], [1.0, 0.0]),
+        (-0.52, [0.0, 0.50, 0.87], [1.0, 0.5]),
+        (-1.0, [0.0, 0.05, 1.0], [1.0, 1.0]),
+    ];
+    let wall0 = vertices.len() as u32;
+    for i in 0..=SEG {
+        let a = i as f32 / SEG as f32 * std::f32::consts::TAU;
+        let (sa, ca) = a.sin_cos();
+        for (y, n, t) in rows {
+            // the face turns from the top rim (leaning outward) to a flat wall
+            vertices.push(Vertex {
+                pos: [ca * n[2], y, sa * n[2]],
+                normal: [ca * n[2], n[1], sa * n[2]],
+                uv: [i as f32 / SEG as f32, t[1]],
+            });
+        }
+    }
+    for i in 0..SEG {
+        for r in 0..2usize {
+            let a = wall0 + (i * 3 + r) as u32;
+            let b = wall0 + ((i + 1) * 3 + r) as u32;
+            // two triangles per quad, counter-clockwise seen from outside
+            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+        }
+    }
+    MeshData { vertices, indices }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,6 +11,8 @@ import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -73,6 +75,20 @@ fun LuckyTheme(
 }
 
 /**
+ * The UI family on Android, the same as the desktop build: Google's Source
+ * Han Sans CN (思源黑体, `res/font/source_han_sans_cn_*.otf`, OFL) for both
+ * Regular and Bold, so Chinese and Latin share one family. A fallback chain
+ * keeps system fonts behind it in case a glyph is missing.
+ */
+fun luckyFontFamily(): FontFamily = FontFamily(
+    Font(R.font.source_han_sans_cn_regular, FontWeight.Normal),
+    Font(R.font.source_han_sans_cn_regular, FontWeight.Light),
+    Font(R.font.source_han_sans_cn_regular, FontWeight.Medium),
+    Font(R.font.source_han_sans_cn_bold, FontWeight.SemiBold),
+    Font(R.font.source_han_sans_cn_bold, FontWeight.Bold),
+)
+
+/**
  * Type ladder (DESIGN.md §4): Display 44 · Title 21 · Subtitle 15 · Body 13.5
  * · Label 12.5 · Caption 11.5 · Micro 10.5. The Material type roles are
  * re-toned to the ladder so every component that reads MaterialTheme.typography
@@ -81,21 +97,24 @@ fun LuckyTheme(
 @Composable
 fun luckyTypography(): Typography {
     val base = Typography()
+    val family = luckyFontFamily()
     return remember {
         base.copy(
-            displayLarge = base.displayLarge.copy(fontSize = DesignTokens.Type.result.sp, lineHeight = 96.sp, letterSpacing = emSp(-0.02f)),
-            headlineLarge = TextStyle(fontSize = DesignTokens.Type.display.sp, lineHeight = 52.sp, fontWeight = FontWeight.Bold, letterSpacing = emSp(-0.022f)),
-            headlineMedium = base.headlineMedium.copy(fontSize = DesignTokens.Type.display.sp, lineHeight = 52.sp, fontWeight = FontWeight.Bold, letterSpacing = emSp(-0.022f)),
-            headlineSmall = base.headlineSmall.copy(fontSize = DesignTokens.Type.title.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = emSp(0f)),
-            titleLarge = base.titleLarge.copy(fontSize = DesignTokens.Type.title.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = emSp(0f)),
-            titleMedium = base.titleMedium.copy(fontSize = DesignTokens.Type.subtitle.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, letterSpacing = emSp(0f)),
-            titleSmall = base.titleSmall.copy(fontSize = DesignTokens.Type.subtitle.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, letterSpacing = emSp(0f)),
-            bodyLarge = base.bodyLarge.copy(fontSize = DesignTokens.Type.body.sp, lineHeight = 22.sp, letterSpacing = emSp(0f)),
-            bodyMedium = base.bodyMedium.copy(fontSize = DesignTokens.Type.body.sp, lineHeight = 20.sp, letterSpacing = emSp(0f)),
-            bodySmall = base.bodySmall.copy(fontSize = DesignTokens.Type.caption.sp, lineHeight = 16.sp, letterSpacing = emSp(0f)),
-            labelLarge = base.labelLarge.copy(fontSize = DesignTokens.Type.label.sp, lineHeight = 18.sp, fontWeight = FontWeight.Bold, letterSpacing = emSp(0.02f)),
-            labelMedium = base.labelMedium.copy(fontSize = DesignTokens.Type.caption.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold, letterSpacing = emSp(0.02f)),
-            labelSmall = base.labelSmall.copy(fontSize = DesignTokens.Type.micro.sp, lineHeight = 14.sp, fontWeight = FontWeight.Bold, letterSpacing = emSp(0.085f)),
+            displayLarge = base.displayLarge.copy(fontFamily = family),
+            displayMedium = base.displayMedium.copy(fontFamily = family),
+            displaySmall = base.displaySmall.copy(fontFamily = family),
+            headlineLarge = base.headlineLarge.copy(fontFamily = family),
+            headlineMedium = base.headlineMedium.copy(fontFamily = family),
+            headlineSmall = base.headlineSmall.copy(fontFamily = family),
+            titleLarge = base.titleLarge.copy(fontFamily = family),
+            titleMedium = base.titleMedium.copy(fontFamily = family),
+            titleSmall = base.titleSmall.copy(fontFamily = family),
+            bodyLarge = base.bodyLarge.copy(fontFamily = family),
+            bodyMedium = base.bodyMedium.copy(fontFamily = family),
+            bodySmall = base.bodySmall.copy(fontFamily = family),
+            labelLarge = base.labelLarge.copy(fontFamily = family),
+            labelMedium = base.labelMedium.copy(fontFamily = family),
+            labelSmall = base.labelSmall.copy(fontFamily = family),
         )
     }
 }

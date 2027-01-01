@@ -25,9 +25,20 @@ class LuckyState(
     initialReducedMotionPref: Boolean = false,
     initialAccentOn: Boolean = true,
     initialAccentPreset: Int = 5,
+    initialOptions: List<WheelOption>? = null,
+    initialWheelHistory: List<String> = emptyList(),
+    initialPointerStyle: Int = 0,
+    initialModeWheel: Boolean = false,
     seed: Long = System.nanoTime(),
 ) {
     private val rng = Random(seed)
+
+    /** Wheel (轮盘) mode state: options, spin physics and history. */
+    val wheel = WheelState(initialOptions, initialWheelHistory, seed + 7919L)
+
+    /** Which stage is on screen: false = 3D number board, true = 3D wheel. */
+    var modeWheel by mutableStateOf(initialModeWheel)
+        private set
 
     var range by mutableStateOf(initialRange)
         private set
@@ -160,7 +171,38 @@ class LuckyState(
         range = NumberRange.normalized(initialRange.min, initialRange.max)
         rebuildTiles(snapFit = true)
         this.history = initialHistory.filter { range.contains(it) }.distinct().take(8)
+        if (initialPointerStyle in 0..1) wheel.pointerStyle = initialPointerStyle
+        if (initialModeWheel) enterWheelCamera()
         frame = 1
+    }
+
+    /** Switch between the number board and the wheel stage (persisted by the host). */
+    fun switchStage(on: Boolean) {
+        if (modeWheel == on) return
+        modeWheel = on
+        if (on) enterWheelCamera() else exitWheelCamera()
+        frame++
+    }
+
+    // Wheel camera limits: a higher rest pitch and a lower zoom floor than the board.
+    private var wheelCam = false
+    private fun enterWheelCamera() {
+        wheelCam = true
+        if (camera.pitchRest < WHEEL_PITCH_REST) camera.pitchRest = WHEEL_PITCH_REST
+        camera.zoomMin = WHEEL_ZOOM_MIN
+        camera.zoomMax = ZOOM_OUT_MAX
+        camera.zoomGoal = camera.zoomGoal.coerceIn(camera.zoomMin, camera.zoomMax)
+        camera.panBoundsX = WHEEL_RADIUS
+        camera.panBoundsZ = WHEEL_RADIUS
+    }
+
+    private fun exitWheelCamera() {
+        if (!wheelCam) return
+        wheelCam = false
+        camera.setBoard(cols, rows)
+        if (camera.pitchRest > PITCH_MAX) camera.pitchRest = PITCH_MAX
+        camera.zoomMin = zoomLimitsFor(cols, rows).first
+        camera.zoomMax = zoomLimitsFor(cols, rows).second
     }
 
     private val rollDuration: Float get() = if (reducedMotion) REDUCED_ROLL_DURATION else ROLL_DURATION
@@ -284,7 +326,16 @@ class LuckyState(
         history = history.filter { range.contains(it) }
         fitTarget = maxOf(c, r) + 1.1f
         if (snapFit || fitExtent <= 0f) fitExtent = fitTarget
-        camera.setBoard(c, r)
+        if (wheelCam) {
+            // keep the wheel's camera limits (only the pan bounds follow the board)
+            val (bw, bd) = boardDims(c, r)
+            camera.panBoundsX = bw * 0.5f
+            camera.panBoundsZ = bd * 0.5f
+            camera.zoomMin = WHEEL_ZOOM_MIN
+            camera.zoomMax = ZOOM_OUT_MAX
+        } else {
+            camera.setBoard(c, r)
+        }
         boardBuiltAt = time
         haloAmt = 0f
     }
@@ -374,6 +425,9 @@ class LuckyState(
         val d = dt.coerceAtMost(0.1f)
         time += d
         var active = false
+
+        // --- Wheel spin -----------------------------------------------------
+        if (wheel.step(d)) active = true
 
         // --- Roll state machine -------------------------------------------
         if (rolling) {
@@ -583,4 +637,11 @@ class LuckyState(
 
     /** Small breathing pulse (0..1) for the halo, frozen to a still value in reduced motion. */
     fun haloPulse(): Float = if (reducedMotion) 0.5f else 0.5f + 0.5f * sin(time * 2.6f)
+
+    /** Reset the camera to the current stage's default view. */
+    fun resetCamera() {
+        camera.reset()
+        if (modeWheel && camera.pitchRest < WHEEL_PITCH_REST) camera.pitchRest = WHEEL_PITCH_REST
+        frame++
+    }
 }

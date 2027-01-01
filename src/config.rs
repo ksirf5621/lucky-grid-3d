@@ -16,6 +16,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::wheel::{normalize_label, WheelOption, MAX_OPTIONS, MAX_WEIGHT, WHEEL_COLORS};
 use crate::{Range, DEFAULT_RANGE};
 
 const APP_DIR: &str = "lucky-grid-3d";
@@ -44,6 +45,16 @@ pub struct Preferences {
     pub accent_preset: u8,
     /// Recent winning numbers (values), newest first.
     pub history: Vec<usize>,
+    /// The draw mode the app opens in: 0 = number board (default), 1 = wheel.
+    pub mode: u8,
+    /// Wheel options (label, weight, optional palette colour). Empty means
+    /// the default numbers 1..=8 wheel (see `wheel::default_options`).
+    pub wheel: Vec<WheelOption>,
+    /// Recent wheel winners (option labels), newest first. Kept separately
+    /// from `history` (which holds board numbers).
+    pub wheel_history: Vec<String>,
+    /// Pointer style of the wheel: 0 = fade (vinnete, default), 1 = cone.
+    pub pointer_style: u8,
 }
 
 /// Number of accent presets offered in Preferences (and in the config file).
@@ -59,6 +70,10 @@ impl Default for Preferences {
             accent_seed: None,
             accent_preset: 0,
             history: Vec::new(),
+            mode: 0,
+            wheel: Vec::new(),
+            wheel_history: Vec::new(),
+            pointer_style: 0,
         }
     }
 }
@@ -115,6 +130,8 @@ pub fn parse(text: &str) -> Preferences {
     let mut prefs = Preferences::default();
     let (mut min, mut max) = prefs.range;
     let mut history: Option<Vec<usize>> = None;
+    let mut wheel_history: Option<Vec<String>> = None;
+    let mut wheel_names: Option<Vec<(String, u32, Option<u8>)>> = None;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
@@ -172,6 +189,57 @@ pub fn parse(text: &str) -> Preferences {
                     prefs.accent_preset = (v as u8).min(ACCENT_PRESETS as u8 - 1);
                 }
             }
+            "mode" => {
+                if let Some(v) = value.trim().parse::<usize>().ok() {
+                    prefs.mode = (v as u8).min(1);
+                }
+            }
+            "pointer_style" | "pointer" => {
+                if let Some(v) = value.trim().parse::<usize>().ok() {
+                    prefs.pointer_style = (v as u8).min(1);
+                }
+            }
+            "wheel" => {
+                // each option is `label*weight#colour` separated by `;`
+                let mut list: Vec<(String, u32, Option<u8>)> = Vec::new();
+                for part in value.split(';') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let (body, color) = match part.rsplit_once('#') {
+                        Some((b, c)) => {
+                            let c = c.trim().parse::<usize>().ok().map(|v| (v % WHEEL_COLORS) as u8);
+                            (b, c)
+                        }
+                        None => (part, None),
+                    };
+                    let (label, weight) = match body.rsplit_once('*') {
+                        Some((l, w)) => (l.trim(), w.trim().parse::<u32>().unwrap_or(1).clamp(1, MAX_WEIGHT)),
+                        None => (body.trim(), 1),
+                    };
+                    let label = normalize_label(&unescape_list_item(label));
+                    if label.is_empty() {
+                        continue;
+                    }
+                    list.push((label, weight, color));
+                    if list.len() >= MAX_OPTIONS {
+                        break;
+                    }
+                }
+                if list.len() >= 2 {
+                    wheel_names = Some(list);
+                }
+            }
+            "wheel_history" => {
+                wheel_history = Some(
+                    value
+                        .split(';')
+                        .map(|s| normalize_label(&unescape_list_item(s)))
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+            }
             "history" => {
                 history = Some(
                     value
@@ -189,7 +257,72 @@ pub fn parse(text: &str) -> Preferences {
     if let Some(h) = history {
         prefs.history = normalize_history(h, range);
     }
+    if let Some(list) = wheel_names {
+        prefs.wheel = list
+            .into_iter()
+            .map(|(label, weight, color)| WheelOption { label, weight, color })
+            .collect();
+    }
+    if let Some(wh) = wheel_history {
+        prefs.wheel_history = normalize_wheel_history(wh);
+    }
     prefs
+}
+
+/// Clean a wheel history: drop empty labels, keep the newest occurrence of
+/// each label and cap the log.
+pub fn normalize_wheel_history(history: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in history {
+        let label = normalize_label(&raw);
+        if label.is_empty() || out.contains(&label) {
+            continue;
+        }
+        out.push(label);
+        if out.len() >= HISTORY_LIMIT {
+            break;
+        }
+    }
+    out
+}
+
+/// Escape a label for the `key = value` format (no quotes, semicolons, `*`,
+/// `#` or newlines inside a label).
+fn escape_list_item(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            ';' => out.push_str("%3B"),
+            '*' => out.push_str("%2A"),
+            '#' => out.push_str("%23"),
+            '=' => out.push_str("%3D"),
+            '\'' => out.push_str("%27"),
+            '\"' => out.push_str("%22"),
+            '%' => out.push_str("%25"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape_list_item(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let hex: String = chars.clone().take(2).collect();
+            if hex.len() == 2 {
+                if let Ok(v) = u8::from_str_radix(&hex, 16) {
+                    chars.next();
+                    chars.next();
+                    out.push(v as char);
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn unquote(s: &str) -> &str {
@@ -257,6 +390,14 @@ impl Preferences {
                 "accent_preset = {}\n",
                 "# Recent winning numbers, newest first.\n",
                 "history = {}\n",
+                "# Draw mode: 0 = number board, 1 = wheel.\n",
+                "mode = {}\n",
+                "# Wheel options: label*weight#colour;... (colour 0-5 is optional, weight 1-20).\n",
+                "wheel = {}\n",
+                "# Recent wheel winners, newest first.\n",
+                "wheel_history = {}\n",
+                "# Wheel pointer style: 0 = fade (vinnete), 1 = cone.\n",
+                "pointer_style = {}\n",
             ),
             self.range.0,
             self.range.1,
@@ -267,7 +408,26 @@ impl Preferences {
                 .map(|c| format!("0x{c:06x}"))
                 .unwrap_or_else(|| "auto".to_string()),
             self.accent_preset,
-            hist
+            hist,
+            self.mode.min(1),
+            self.wheel
+                .iter()
+                .take(MAX_OPTIONS)
+                .map(|o| format!(
+                    "{}*{}{}",
+                    escape_list_item(&o.label),
+                    o.weight.clamp(1, MAX_WEIGHT),
+                    o.color.map(|c| format!("#{}", c % WHEEL_COLORS as u8)).unwrap_or_default()
+                ))
+                .collect::<Vec<_>>()
+                .join("; "),
+            self.wheel_history
+                .iter()
+                .take(HISTORY_LIMIT)
+                .map(|s| escape_list_item(s))
+                .collect::<Vec<_>>()
+                .join("; "),
+            self.pointer_style.min(1),
         )
     }
 
@@ -302,6 +462,14 @@ mod tests {
             accent_seed: Some(0x3a86ff),
             accent_preset: 2,
             history: vec![42, 7, 99],
+            mode: 1,
+            wheel: vec![
+                WheelOption { label: "吃火锅".into(), weight: 3, color: Some(4) },
+                WheelOption { label: "a;b*c#d=e".into(), weight: 1, color: None },
+                WheelOption { label: "100% 确定".into(), weight: 20, color: Some(0) },
+            ],
+            wheel_history: vec!["吃火锅".into(), "100% 确定".into()],
+            pointer_style: 1,
         };
         let text = prefs.serialize();
         assert_eq!(parse(&text), prefs);
@@ -333,6 +501,28 @@ mod tests {
         assert_eq!(p.accent_seed, Some(0xc43a86));
         assert_eq!(p.accent_preset as usize, ACCENT_PRESETS - 1);
         assert_eq!(p.history, vec![5, 20, 12]); // out of range / duplicate / junk dropped
+    }
+
+    #[test]
+    fn wheel_parsing_is_forgiving() {
+        let p = parse("mode = 1\nwheel = 红方*2#1; 蓝方 ; ; 绿方*999#9; 红方*1\nwheel_history = a;b;a;;c\n");
+        assert_eq!(p.mode, 1);
+        assert_eq!(
+            p.wheel,
+            vec![
+                WheelOption { label: "红方".into(), weight: 2, color: Some(1) },
+                WheelOption { label: "蓝方".into(), weight: 1, color: None },
+                WheelOption { label: "绿方".into(), weight: 20, color: Some(9 % WHEEL_COLORS as u8) },
+                WheelOption { label: "红方".into(), weight: 1, color: None },
+            ]
+        );
+        assert_eq!(p.wheel_history, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        // a single option is not a valid wheel: the default is kept (empty)
+        let p = parse("wheel = only\n");
+        assert!(p.wheel.is_empty());
+        assert_eq!(p.mode, 0);
+        // mode is clamped to the two known values
+        assert_eq!(parse("mode = 7\n").mode, 1);
     }
 
     #[test]

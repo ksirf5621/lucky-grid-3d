@@ -1,10 +1,10 @@
 //! Font loading, glyph rasterisation and a tiny immediate-mode UI layer.
 //!
-//! * Three faces, one ladder: Noto Sans Regular (body), Noto Sans Bold
-//!   (labels, titles, display) and Noto Sans CJK when the system has it, so
-//!   Chinese and Latin text share one family. The digits on the 3D tiles stay
-//!   in the bundled Liberation Sans Bold so the heavy tile numerals stay
-//!   crisp.
+//! * Three faces, one ladder: Source Han Sans CN Regular (body) and Bold
+//!   (labels, titles, display), both bundled (OFL), so Chinese and Latin text
+//!   share one family; a system CJK collection is used only as a fallback for
+//!   glyphs the bundled subset lacks. The digits on the 3D tiles stay in the
+//!   bundled Liberation Sans Bold so the heavy tile numerals stay crisp.
 //! * `build_digit_atlas` rasterises the ten digits 0-9 into a small static R8
 //!   texture; the 3D tile shader composes any 1-5 digit number on the fly, so
 //!   the draw range never needs a re-bake.
@@ -31,8 +31,12 @@ pub const DIGIT_COLS: u32 = 5; // 2 rows hold the 10 digits
 const UI_ATLAS_SIZE: u32 = 2048;
 
 const LIBERATION_BOLD: &[u8] = include_bytes!("../assets/LiberationSans-Bold.ttf");
-const NOTO_REGULAR: &[u8] = include_bytes!("../assets/NotoSans-Regular.ttf");
-const NOTO_BOLD: &[u8] = include_bytes!("../assets/NotoSans-Bold.ttf");
+/// Google's Source Han Sans (思源黑体, Simplified Chinese subset, OFL). The
+/// whole UI — Chinese and Latin alike — is set in it, so the desktop and the
+/// Android build share one family. The 3D tile numerals keep Liberation Sans
+/// Bold below.
+const SOURCE_HAN_REGULAR: &[u8] = include_bytes!("../assets/SourceHanSansCN-Regular.otf");
+const SOURCE_HAN_BOLD: &[u8] = include_bytes!("../assets/SourceHanSansCN-Bold.otf");
 
 /// Noto Sans CJK collections ship JP, KR, SC, TC, HK ... in this order; index 2
 /// is Simplified Chinese.
@@ -80,6 +84,7 @@ pub enum FontStyle {
 pub enum Align {
     Left,
     Center,
+    #[allow(dead_code)]
     Right,
 }
 
@@ -131,14 +136,18 @@ impl Fonts {
     fn load() -> Self {
         let digits = Font::from_bytes(LIBERATION_BOLD, FontSettings::default())
             .expect("bundled Liberation Sans Bold must be a valid font");
-        let regular = Font::from_bytes(NOTO_REGULAR, FontSettings::default())
-            .expect("bundled Noto Sans Regular must be a valid font");
-        let bold = Font::from_bytes(NOTO_BOLD, FontSettings::default())
-            .expect("bundled Noto Sans Bold must be a valid font");
+        let regular = Font::from_bytes(SOURCE_HAN_REGULAR, FontSettings::default())
+            .expect("bundled Source Han Sans CN Regular must be a valid font");
+        let bold = Font::from_bytes(SOURCE_HAN_BOLD, FontSettings::default())
+            .expect("bundled Source Han Sans CN Bold must be a valid font");
+        // The bundled Source Han Sans covers Simplified Chinese (and common
+        // Latin / punctuation), so CJK is always available; a system CJK
+        // collection is still loaded as a last-resort fallback for rare
+        // glyphs the subset lacks.
         let mut entries = vec![digits, regular, bold];
 
-        let mut cjk_regular = None;
-        let mut cjk_bold = None;
+        let mut cjk_regular = Some(FACE_REGULAR);
+        let mut cjk_bold = Some(FACE_BOLD);
         if let Some(f) = load_cjk(true) {
             cjk_regular = Some(entries.len());
             entries.push(f);
@@ -152,12 +161,6 @@ impl Fonts {
         }
         if cjk_bold.is_none() {
             cjk_bold = cjk_regular;
-        }
-        if cjk_regular.is_none() {
-            log::warn!(
-                "no CJK font found - falling back to English UI labels (looked for {:?})",
-                cjk_candidates(true)
-            );
         }
         Self {
             entries,
@@ -175,9 +178,10 @@ impl Fonts {
             FontStyle::Bold => FACE_BOLD,
             FontStyle::Regular => FACE_REGULAR,
         };
-        // Noto Sans Regular carries the body text; Noto Sans Bold the labels.
-        // CJK falls back to the system collection, then Latin crosses over to
-        // the other weight before giving up.
+        // Every style is set in Source Han Sans CN (Regular = body, Bold =
+        // labels / titles / display). A character missing from the bundled
+        // subset first tries the system CJK collection, then the other
+        // weight, before giving up.
         let order: [Option<usize>; 4] = match style {
             FontStyle::Bold => [Some(FACE_BOLD), self.cjk_bold, self.cjk_regular, Some(FACE_REGULAR)],
             FontStyle::Regular => [Some(FACE_REGULAR), self.cjk_regular, self.cjk_bold, Some(FACE_BOLD)],
@@ -444,26 +448,34 @@ impl GlyphAtlas {
 impl GlyphAtlas {
     /// Paste a 24 x 24 icon coverage bitmap into the atlas and return its UV rect.
     fn add_icon(&mut self, bm: &[f32; 24 * 24]) -> Option<[f32; 4]> {
-        const ICON: u32 = 24;
+        self.add_image(24, 24, bm)
+    }
+
+    /// Paste a `w` x `h` coverage bitmap (row-major, 0..1) into the atlas.
+    fn add_image(&mut self, w: u32, h: u32, bm: &[f32]) -> Option<[f32; 4]> {
         const PAD: u32 = 1;
-        let alloc = ICON + PAD * 2;
-        if self.pen_x + alloc > self.size {
+        if bm.len() < (w * h) as usize || w == 0 || h == 0 {
+            return None;
+        }
+        let alloc_w = w + PAD * 2;
+        let alloc_h = h + PAD * 2;
+        if self.pen_x + alloc_w > self.size {
             self.pen_x = 0;
             self.pen_y += self.row_h;
             self.row_h = 0;
         }
-        if self.pen_y + alloc > self.size {
+        if self.pen_y + alloc_h > self.size {
             return None;
         }
         let x0 = self.pen_x + PAD;
         let y0 = self.pen_y + PAD;
-        self.pen_x += alloc;
-        self.row_h = self.row_h.max(alloc);
+        self.pen_x += alloc_w;
+        self.row_h = self.row_h.max(alloc_h);
         let size = self.size as usize;
-        for row in 0..ICON as usize {
+        for row in 0..h as usize {
             let dst = (y0 as usize + row) * size + x0 as usize;
-            for col in 0..ICON as usize {
-                self.pixels[dst + col] = (bm[row * ICON as usize + col] * 255.0 + 0.5) as u8;
+            for col in 0..w as usize {
+                self.pixels[dst + col] = (bm[row * w as usize + col] * 255.0 + 0.5) as u8;
             }
         }
         self.dirty = true;
@@ -471,8 +483,8 @@ impl GlyphAtlas {
         Some([
             x0 as f32 / sf,
             y0 as f32 / sf,
-            (x0 + ICON) as f32 / sf,
-            (y0 + ICON) as f32 / sf,
+            (x0 + w) as f32 / sf,
+            (y0 + h) as f32 / sf,
         ])
     }
 }
@@ -483,7 +495,53 @@ pub struct TextSystem {
     atlas: GlyphAtlas,
     /// UV rectangles of the design-system icons rasterised into the atlas.
     icons: [Option<[f32; 4]>; crate::icons::ALL_ICONS.len()],
+    /// UV rects of the pointer (vinette) radial fade images, pasted lazily.
+    pointer_images: [Option<[f32; 4]>; WHEEL_POINTER_STYLES],
     pub quads: Vec<UiQuad>,
+}
+
+/// Number of pointer styles the wheel offers: vinette (radial fade) and cone.
+pub const WHEEL_POINTER_STYLES: usize = 2;
+const POINTER_IMAGE_PX: u32 = 64;
+
+/// Coverage image for pointer style `k` on the `POINTER_IMAGE_PX` square:
+/// `u = 0` is the wide base, `u = 1` the tip, `v` across. The radial fade
+/// falls off from the base (opaque) to the tip (clear), the cone fades across
+/// its width as well.
+fn pointer_image(style: usize) -> Vec<u8> {
+    let n = POINTER_IMAGE_PX as usize;
+    let mut px = vec![0u8; n * n];
+    for y in 0..n {
+        for x in 0..n {
+            let u = (x as f32 + 0.5) / n as f32; // 0 base .. 1 tip
+            let v = (y as f32 + 0.5) / n as f32; // across
+            let along = (1.0 - u).powf(1.25) * 0.82 + 0.18 * (1.0 - u);
+            let across = if style == 0 {
+                1.0 - (2.0 * v - 1.0).abs().powf(1.6) * 0.45
+            } else {
+                // the cone narrows toward the tip
+                let half = 1.0 - u;
+                let d = ((2.0 * v - 1.0).abs() - half).abs();
+                (1.0 - d * 6.0).clamp(0.0, 1.0)
+            };
+            px[y * n + x] = (along * across * 255.0).clamp(0.0, 255.0) as u8;
+        }
+    }
+    px
+}
+
+impl TextSystem {
+    /// UV rect of pointer image `style`, pasted into the atlas on first use.
+    pub fn pointer_image_uv(&mut self, style: usize) -> Option<[f32; 4]> {
+        let k = style % WHEEL_POINTER_STYLES;
+        if let Some(uv) = self.pointer_images[k] {
+            return Some(uv);
+        }
+        let img = pointer_image(k);
+        let uv = self.atlas.add_image(POINTER_IMAGE_PX, POINTER_IMAGE_PX, &img.iter().map(|b| *b as f32 / 255.0).collect::<Vec<_>>());
+        self.pointer_images[k] = uv;
+        uv
+    }
 }
 
 impl TextSystem {
@@ -499,6 +557,7 @@ impl TextSystem {
             fonts,
             atlas,
             icons,
+            pointer_images: [None; WHEEL_POINTER_STYLES],
             quads: Vec::with_capacity(512),
         }
     }
@@ -521,6 +580,7 @@ impl TextSystem {
             fonts,
             atlas,
             icons,
+            pointer_images: [None; WHEEL_POINTER_STYLES],
             quads: Vec::with_capacity(512),
         }
     }
@@ -684,6 +744,8 @@ impl TextSystem {
             if let Some(slot) = self.atlas.get(&self.fonts, style, ch, px_i) {
                 glyphs.push((slot, pen));
                 pen += slot.advance + track;
+            } else if px >= 24.0 {
+                log::warn!("TEXT_MISS {text:?}: no slot for {ch:?} in {style:?}");
             }
         }
         let total = if glyphs.is_empty() { 0.0 } else { pen - track };
@@ -693,7 +755,6 @@ impl TextSystem {
             Align::Right => x - total,
         };
         let start = start.round();
-
         for (slot, rel) in glyphs {
             if slot.has_bitmap {
                 self.quads.push(UiQuad {
@@ -703,9 +764,9 @@ impl TextSystem {
                         slot.w,
                         slot.h,
                     ],
-                    uv: slot.uv,
+                    uv: [slot.uv[0], slot.uv[1], slot.uv[2] - slot.uv[0], slot.uv[3] - slot.uv[1]],
                     color,
-                    params: [0.0, 0.0, 0.0, 0.0],
+                    params: [0.0, 0.0, 0.0, 1.0],
                 });
             }
         }
@@ -717,8 +778,10 @@ impl TextSystem {
         let mut uv = [0.0f32; 4];
         for (k, &i) in crate::icons::ALL_ICONS.iter().enumerate() {
             if i as u8 == icon as u8 {
+                // Icons are stored as (u0, v0, u1, v1) corners; emit the
+                // "corner + span" format the shader reads.
                 match self.icons[k] {
-                    Some(r) => uv = r,
+                    Some(r) => uv = [r[0], r[1], r[2] - r[0], r[3] - r[1]],
                     None => return,
                 }
             }
@@ -727,7 +790,7 @@ impl TextSystem {
             rect: [cx - size * 0.5, cy - size * 0.5, size, size],
             uv,
             color,
-            params: [0.0, 0.0, 0.0, 0.0],
+            params: [0.0, 0.0, 0.0, 1.0],
         });
     }
 
@@ -739,6 +802,155 @@ impl TextSystem {
             color,
             params: [1.0, radius, 0.0, 0.0],
         });
+    }
+
+    /// A filled rectangle rotated by `angle` radians (screen space, positive
+    /// = clockwise in a y-down frame) around its centre `(cx, cy)`. The quad
+    /// carries the axis-aligned bounding box of the rotated rectangle (tests
+    /// see a rect); the fragment shader rotates the local offset back before
+    /// evaluating the rounded-box SDF. `rot_scale` < 1 squashes the box along
+    /// its local x axis (the foreshortened pointer cone).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rounded_rect_rot(&mut self, cx: f32, cy: f32, w: f32, h: f32, radius: f32, angle: f32, rot_scale: f32, color: [f32; 4]) {
+        let (s, c) = angle.sin_cos();
+        let lw = w * rot_scale;
+        let bw = (lw * c.abs() + h * s.abs()).max(1.0);
+        let bh = (lw * s.abs() + h * c.abs()).max(1.0);
+        self.quads.push(UiQuad {
+            rect: [cx - bw * 0.5, cy - bh * 0.5, bw, bh],
+            uv: [0.0, 3.5, 0.002, 3.5],
+            color,
+            params: [1.5, radius, angle, rot_scale],
+        });
+    }
+
+    /// Text rotated by `angle` radians around its centre `(cx, cy)`. The
+    /// glyphs are ordinary glyph quads plus a per-glyph rotation carried in
+    /// params.z/.w; the UI shader rotates each glyph around its centre. A
+    /// glyph missing from the atlas is skipped but its advance is kept, so
+    /// mixed CJK / Latin labels stay centred. Returns the advance width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_rotated(
+        &mut self,
+        text: &str,
+        cx: f32,
+        cy: f32,
+        px: f32,
+        style: FontStyle,
+        color: [f32; 4],
+        tracking_em: f32,
+        angle: f32,
+    ) -> f32 {
+        let px_i = px.round().max(1.0) as u32;
+        let track = tracking_em * px_i as f32;
+        let (ascent, descent) = self.line_metrics(text, px_i as f32, style);
+        let mut glyphs: Vec<(Option<GlyphSlot>, f32, f32)> = Vec::with_capacity(text.len());
+        let mut pen = 0.0f32;
+        for ch in text.chars() {
+            match self.atlas.get(&self.fonts, style, ch, px_i) {
+                Some(slot) => {
+                    let adv = slot.advance;
+                    glyphs.push((Some(slot), pen, adv));
+                    pen += adv + track;
+                }
+                None => {
+                    let adv = self.fallback_advance(ch, px_i as f32);
+                    glyphs.push((None, pen, adv));
+                    pen += adv + track;
+                }
+            }
+        }
+        let total = if glyphs.is_empty() { 0.0 } else { pen - track };
+        let base_y = ascent - (ascent + descent) * 0.5;
+        let (sa, ca) = angle.sin_cos();
+        for (slot, rel, _) in glyphs {
+            let Some(slot) = slot else { continue };
+            if !slot.has_bitmap {
+                continue;
+            }
+            // glyph centre in the unrotated text frame
+            let gx = -total * 0.5 + rel + slot.advance * 0.5;
+            let gy = base_y;
+            let qx = cx + gx * ca - gy * sa;
+            let qy = cy + gx * sa + gy * ca;
+            let (w, h) = (slot.w, slot.h);
+            let rw = (w * ca.abs() + h * sa.abs()).max(1.0);
+            let rh = (w * sa.abs() + h * ca.abs()).max(1.0);
+            self.quads.push(UiQuad {
+                rect: [qx - rw * 0.5, qy - rh * 0.5, rw, rh],
+                uv: [slot.uv[0], slot.uv[1], slot.uv[2] - slot.uv[0], slot.uv[3] - slot.uv[1]],
+                color,
+                params: [0.25, 0.0, angle, 1.0],
+            });
+        }
+        total
+    }
+
+    /// Atlas image (`uv` rect) fitted into a rotated, squashed rectangle:
+    /// local +x spans `w` scaled by `rot_scale`, local y spans `h`. `uv` is
+    /// the image's atlas rect `[u0, v0, u1, v1]` (as returned by
+    /// `pointer_image_uv`); the shader samples the image with the fragment's
+    /// position inside the unrotated local box.
+    #[allow(clippy::too_many_arguments)]
+    pub fn uv_rect_rot(&mut self, cx: f32, cy: f32, w: f32, h: f32, uv: [f32; 4], angle: f32, rot_scale: f32, color: [f32; 4]) {
+        let (s, c) = angle.sin_cos();
+        let lw = w * rot_scale;
+        let bw = (lw * c.abs() + h * s.abs()).max(1.0);
+        let bh = (lw * s.abs() + h * c.abs()).max(1.0);
+        // uv.xy = atlas corner, uv.zw = (du, dv) span of the image
+        let span = [uv[0], uv[1], uv[2] - uv[0], uv[3] - uv[1]];
+        self.quads.push(UiQuad {
+            rect: [cx - bw * 0.5, cy - bh * 0.5, bw, bh],
+            uv: span,
+            color,
+            params: [4.5, 0.0, angle, rot_scale],
+        });
+    }
+
+    /// Rotated icon: the atlas icon quad centred on `(cx, cy)`, rotated by
+    /// `angle` around its centre and squashed along its local x axis by
+    /// `rot_scale` (placed in the wheel's tilted plane). The atlas UVs are
+    /// remapped through the unrotated icon plane in the fragment shader.
+    #[allow(clippy::too_many_arguments)]
+    pub fn icon_rotated(&mut self, icon: crate::icons::Icon, cx: f32, cy: f32, size: f32, angle: f32, rot_scale: f32, color: [f32; 4]) {
+        let mut uv = [0.0f32; 4];
+        for (k, &i) in crate::icons::ALL_ICONS.iter().enumerate() {
+            if i as u8 == icon as u8 {
+                match self.icons[k] {
+                    Some(r) => uv = r,
+                    None => return,
+                }
+            }
+        }
+        let (s, c) = angle.sin_cos();
+        let lw = size * rot_scale;
+        let bw = (lw * c.abs() + size * s.abs()).max(1.0);
+        let bh = (lw * s.abs() + size * c.abs()).max(1.0);
+        // mode 0.3 = rotated icon: uv = (u0, v0, du, dv), the icon's atlas corner and span
+        let span = [uv[0], uv[1], uv[2] - uv[0], uv[3] - uv[1]];
+        self.quads.push(UiQuad {
+            rect: [cx - bw * 0.5, cy - bh * 0.5, bw, bh],
+            uv: span,
+            color,
+            params: [0.3, 0.0, angle, rot_scale],
+        });
+    }
+
+    /// Advance width of a character that has no glyph in the size's primary
+    /// font: a full-width em for CJK / wide characters, half an em otherwise.
+    fn fallback_advance(&self, ch: char, px: f32) -> f32 {
+        let wide = matches!(ch as u32, 0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6);
+        if ch == ' ' {
+            return px * 0.28;
+        }
+        if wide { px * 1.0 } else { px * 0.55 }
+    }
+
+    /// Disc of radius `r` centred at `(cx, cy)` (just a rounded rect with the
+    /// corner radius clamped to half the size by the shader).
+    #[allow(dead_code)]
+    pub fn disc(&mut self, cx: f32, cy: f32, r: f32, color: [f32; 4]) {
+        self.rounded_rect(cx - r, cy - r, r * 2.0, r * 2.0, r, color);
     }
 
     /// Rounded rectangle outline of the given thickness (drawn inside the rect).

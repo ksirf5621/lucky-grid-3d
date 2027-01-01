@@ -69,6 +69,7 @@ pub const CARD_PAD: f32 = 14.0;
 /// Canvas — the darkest step, behind the 3D stage.
 pub const G_LOWEST: [f32; 4] = [0.059, 0.059, 0.060, 1.0];
 /// Desk — the base the 3D stage sits on.
+#[allow(dead_code)]
 pub const G_LOW: [f32; 4] = [0.083, 0.081, 0.078, 1.0];
 /// Card — filled panels on the desk.
 pub const G_CONTAINER: [f32; 4] = [0.102, 0.099, 0.098, 1.0];
@@ -110,6 +111,7 @@ pub const G_MATERIALS: [(&str, [f32; 4]); 5] = [
 /// Canvas — the darkest step, behind the 3D stage.
 pub const SURF_LOWEST: [f32; 3] = [G_LOWEST[0], G_LOWEST[1], G_LOWEST[2]];
 /// Desk — the base the 3D stage sits on.
+#[allow(dead_code)]
 pub const SURF_LOW: [f32; 3] = [G_LOW[0], G_LOW[1], G_LOW[2]];
 /// Card — filled panels on the desk.
 pub const SURF_CONTAINER: [f32; 3] = [G_CONTAINER[0], G_CONTAINER[1], G_CONTAINER[2]];

@@ -16,6 +16,16 @@ pub enum Icon {
     Undo,
     Quit,
     Check,
+    /// Wheel mode: the fading "vinette" pointer (a soft downward dart).
+    PointerFade,
+    /// Wheel mode: the solid cone pointer.
+    PointerCone,
+    /// Wheel option editor: delete row.
+    Delete,
+    /// Wheel / numbers mode switch: a tiny wheel.
+    Wheel,
+    /// Numbers mode switch: a tiny grid.
+    Grid,
 }
 
 /// Rasterise an icon into a 24 x 24 coverage bitmap (row-major).
@@ -24,7 +34,7 @@ pub fn icon_bitmap(icon: Icon, stroke: f32) -> [f32; 24 * 24] {
 }
 
 /// Every icon in the set, in a fixed order.
-pub const ALL_ICONS: [Icon; 8] = [
+pub const ALL_ICONS: [Icon; 13] = [
     Icon::Play,
     Icon::Tune,
     Icon::Refresh,
@@ -33,6 +43,11 @@ pub const ALL_ICONS: [Icon; 8] = [
     Icon::Undo,
     Icon::Quit,
     Icon::Check,
+    Icon::PointerFade,
+    Icon::PointerCone,
+    Icon::Delete,
+    Icon::Wheel,
+    Icon::Grid,
 ];
 
 #[cfg(test)]

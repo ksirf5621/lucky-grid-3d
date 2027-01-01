@@ -34,7 +34,9 @@ mod design;
 mod gfx;
 mod icons;
 mod mesh;
+mod style;
 mod text;
+mod wheel;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,7 +54,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 use config::Preferences;
 use design::*;
-use gfx::{FrameData, Globals, GlowInstance, Renderer, SceneInstance};
+use gfx::{FrameData, Globals, GlowInstance, Renderer, SceneInstance, SceneKind, WheelInstance};
 use icons::Icon;
 use text::{Align, FontStyle, TextSystem};
 
@@ -261,31 +263,7 @@ fn is_drawn_tile(drawn: &[bool], selected: Option<usize>, phase: Phase, i: usize
     drawn && !rolling
 }
 
-fn hash01(x: f32) -> f32 {
-    let s = (x * 127.1 + 311.7).sin() * 43758.5453;
-    s - s.floor()
-}
-
-fn smooth01(x: f32) -> f32 {
-    let t = x.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// 0xRRGGBB → sRGB triple in 0..1.
-fn rgb_hex3(hex: u32) -> [f32; 3] {
-    [
-        ((hex >> 16) & 0xff) as f32 / 255.0,
-        ((hex >> 8) & 0xff) as f32 / 255.0,
-        (hex & 0xff) as f32 / 255.0,
-    ]
-}
-
-/// `#RRGGBB` (from the design lock) → sRGB triple.
-fn hex(s: &str) -> [f32; 3] {
-    let t = s.trim_start_matches('#');
-    let v = u32::from_str_radix(t, 16).unwrap_or(0);
-    rgb_hex3(v)
-}
+use style::{hash01, hex, rgb_hex, rgb_hex3, smooth01};
 
 // ---------------------------------------------------------------------------
 // Monet-style accent derivation (Material You / FLClash seed-colour approach)
@@ -302,10 +280,6 @@ const ACCENT_SEEDS: [u32; 5] = [0xf4b45f, 0x4f8cff, 0x3fbf8a, 0x9b78ff, 0xf25f8c
 const AUTO_SEEDS: [u32; 6] = [0x5b8cff, 0x38b6a0, 0xc777ff, 0xff7a5c, 0x4fa6ff, 0xe9b44c];
 
 
-
-fn rgb_hex(c: u32) -> [f32; 3] {
-    rgb_hex3(c & 0x00ff_ffff)
-}
 
 pub fn rgb_to_hsl(c: [f32; 3]) -> (f32, f32, f32) {
     let (r, g, b) = (c[0], c[1], c[2]);
@@ -423,6 +397,145 @@ enum EditField {
     Max,
 }
 
+/// The two draw tables the app offers: the number board (default) and the
+/// spinning wheel of custom options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Board,
+    Wheel,
+}
+
+/// Pointer (the fixed needle at the top of the wheel) styles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerStyle {
+    /// A soft additive radial fade fanning from the rim.
+    Vinnete,
+    /// A solid triangular cone with a round cap.
+    Cone,
+}
+
+/// Display name of a pointer style.
+impl PointerStyle {
+    fn label(self, cjk: bool) -> &'static str {
+        match (self, cjk) {
+            (PointerStyle::Vinnete, true) => "渐变指针",
+            (PointerStyle::Cone, true) => "锥形指针",
+            (PointerStyle::Vinnete, false) => "Fade",
+            (PointerStyle::Cone, false) => "Cone",
+        }
+    }
+}
+
+const POINTER_STYLES: [PointerStyle; 2] = [PointerStyle::Vinnete, PointerStyle::Cone];
+
+/// Long-press (seconds) on the draw key arms the spin through hold-release.
+const WHEEL_HOLD_SECS: f32 = 0.18;
+/// Fling speed (rad/s) below which a released wheel keeps its place (the
+/// nudge threshold).
+const WHEEL_FLICK_MIN: f32 = 0.25;
+/// How much of the finger's throw angle becomes the spin's directional
+/// nudge (1 = the full arc the finger travelled).
+const WHEEL_FLING_GAIN: f32 = 0.6;
+/// Limits of the directional nudge a throw adds to the rest pose (radians).
+const WHEEL_NUDGE_MAX: f32 = 0.9;
+/// Pointer travel (logical px) before a finger on the wheel turns it.
+const WHEEL_TURN_SLOP: f32 = 6.0;
+/// Throw speed (rad/s) above which letting go of a turning wheel spins it.
+const WHEEL_THROW_MIN_SPEED: f32 = 0.9;
+/// Largest wheel turn speed a gesture may measure (rad/s).
+const WHEEL_SPIN_MAX: f32 = 26.0;
+// The wheel's geometry, camera limits and rest pose live in `wheel.rs` (the
+// pure, unit-tested module); main.rs reads them through these aliases.
+use wheel::{
+    wheel_pointer_angle, wheel_rest_rot, WHEEL_CAMERA_DIST, WHEEL_FINAL_WINDOW, WHEEL_PITCH_MIN,
+    WHEEL_PITCH_REST, WHEEL_R, WHEEL_TOP_H, WHEEL_ZOOM_MIN,
+};
+
+/// One-finger / mouse turn of the wheel: the gesture grabs the rim at an
+/// angle, the wheel follows the finger 1:1, and a throw hands its speed on.
+#[derive(Clone, Copy, Debug)]
+struct WheelTurn {
+    /// Pointer angle (wheel space, screen-like radians) of the last pointer
+    /// sample, the wheel rotation there, the logical position the gesture
+    /// started at and the pointer's current logical position.
+    grab_angle: f32,
+    rot: f32,
+    start: Vec2,
+    pos: Vec2,
+    /// Measured throw speed (rad/s, signed the way `rot` moves) and the time
+    /// of the last movement; a throw only counts while it is fresh.
+    vel: f32,
+    last_t: f32,
+    /// Whether the gesture moved past the slop (then it is a turn, not a tap).
+    moved: bool,
+    /// Whether the finger went down on the wheel.
+    on_wheel: bool,
+}
+
+impl WheelTurn {
+    /// Pointer angle (radians, atan2 convention with y pointing down) of a
+    /// logical-pixel point around the wheel centre.
+    fn angle_at(view: &WheelView, p: Vec2) -> f32 {
+        (p.y - view.cy).atan2(p.x - view.cx)
+    }
+
+    /// Signed smallest difference a - b wrapped into (-pi, pi].
+    fn wrap(a: f32) -> f32 {
+        (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+    }
+
+    /// Advance the grab to the pointer's current position: returns the new
+    /// wheel rotation. A gesture that started off the wheel only grabs it
+    /// once the pointer is over the disc (an orbit that wandered onto it);
+    /// `slop` is the logical-pixel distance the pointer has to travel before
+    /// the gesture counts as a turn. Reaching the same pointer position
+    /// again returns the rotation captured there (no drift, no spin-up).
+    fn follow(&mut self, view: &WheelView, p: Vec2, now: f32, slop: f32, max_speed: f32) -> f32 {
+        if !self.on_wheel {
+            if (p - view.center()).length() > view.r_px * 1.04 {
+                return self.rot;
+            }
+            self.on_wheel = true;
+            self.start = p;
+        }
+        if !self.moved && (p - self.start).length() < slop {
+            // under the slop the wheel does not turn; the grab angle stays
+            // where the pointer went down so the whole travel counts once
+            // the gesture is a turn
+            return self.rot;
+        }
+        self.moved = true;
+        let dt = (now - self.last_t).clamp(1.0 / 240.0, 0.1);
+        if (p - self.pos).length() > 1e-3 {
+            let a = Self::angle_at(view, p);
+            let delta = Self::wrap(a - self.grab_angle);
+            let inst = delta / dt;
+            self.vel = (self.vel * 0.55 + inst * 0.45).clamp(-max_speed, max_speed);
+            self.last_t = now;
+            self.grab_angle = a;
+            self.rot += delta;
+        }
+        self.pos = p;
+        self.rot
+    }
+
+}
+
+/// Spin state of the wheel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WheelPhysics {
+    /// At rest, facing the last result (or sector 0).
+    Idle,
+    /// Decelerating spin from `start_rot` to `end_rot` over `dur` seconds.
+    Spinning {
+        start_rot: f32,
+        end_rot: f32,
+        target: usize,
+        t0: f32,
+        dur: f32,
+    },
+}
+
 /// Every clickable control on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UiAction {
@@ -448,6 +561,35 @@ enum UiAction {
     FocusMin,
     FocusMax,
     Preset(usize, usize),
+    // ---- wheel mode ----
+    /// Switch the draw table between the number board and the wheel.
+    ToggleMode,
+    /// Wheel: cycle the pointer style.
+    CyclePointer,
+    /// Wheel: open the option editor (adds one option).
+    EditOptions,
+    /// Wheel option editor: change one option's weight.
+    WheelWeight(usize),
+    /// Wheel option editor: delete an option.
+    WheelDelete(usize),
+    /// Wheel option editor: done button / scrim.
+    WheelEditClose,
+    /// Number board: open the number editor (edit the range as a list).
+    EditNumbers,
+    /// Number editor: done button / scrim.
+    NumberEditClose,
+    /// Wheel: click an option chip to edit that option in the sheet.
+    WheelChip(usize),
+    /// Wheel option editor: focus the new-option text box.
+    WheelEditFocus,
+    /// Wheel option editor: add the typed option.
+    WheelAdd,
+    /// Number editor: the two range text fields.
+    NumField(u8),
+    /// Number editor: apply the drafts.
+    NumApply,
+    /// Number editor: a quick range preset inside the sheet.
+    NumPreset(usize, usize),
 }
 
 /// Keyboard tab order — desktop order for the desk, sheet order while the
@@ -473,6 +615,7 @@ fn tab_order(prefs_open: bool, restore_ok: bool) -> Vec<UiAction> {
     }
     v.extend([
         UiAction::ResetCamera,
+        UiAction::ToggleMode,
         UiAction::Quit,
         UiAction::TogglePrefs,
         UiAction::MinDec,
@@ -551,6 +694,9 @@ struct CameraState {
     last_cursor: Vec2,
     last_move_time: f32,
     drag_vel: Vec2, // rad/s while dragging
+    /// True while the wheel table owns the camera (its pitch floor and rest
+    /// pose differ from the board's).
+    wheel: bool,
 }
 
 impl CameraState {
@@ -579,6 +725,7 @@ impl CameraState {
             last_cursor: Vec2::ZERO,
             last_move_time: 0.0,
             drag_vel: Vec2::ZERO,
+            wheel: false,
         }
     }
 
@@ -593,12 +740,54 @@ impl CameraState {
 
     /// Adapt the zoom limits and pan bounds to a new board size.
     fn set_board(&mut self, cols: usize, rows: usize) {
+        self.wheel = false;
         let (zoom_min, zoom_max) = zoom_limits_for(cols, rows);
         self.zoom_min = zoom_min;
         self.zoom_max = zoom_max;
         self.zoom_goal = self.zoom_goal.clamp(zoom_min, zoom_max);
         let (bw, bd) = board_dims(cols, rows);
         self.pan_bounds = Vec2::new(bw * 0.5, bd * 0.5);
+        let clamp = |p: Vec2| {
+            Vec2::new(
+                p.x.clamp(-self.pan_bounds.x, self.pan_bounds.x),
+                p.y.clamp(-self.pan_bounds.y, self.pan_bounds.y),
+            )
+        };
+        self.pan_goal = clamp(self.pan_goal);
+        self.pan = clamp(self.pan);
+    }
+
+    /// Lowest pitch the camera may rest at: the wheel keeps the disc
+    /// readable (a harder rubber band below it), the board goes lower.
+    fn pitch_floor(&self) -> f32 {
+        if self.wheel { WHEEL_PITCH_MIN } else { PITCH_MIN }
+    }
+
+    /// How much resistance the rubber band gives past the pitch floor.
+    fn pitch_dim(&self) -> f32 {
+        if self.wheel { 0.04 } else { PITCH_RUBBER_DIM }
+    }
+
+    /// Rest pitch for the active table.
+    fn rest_pitch(&self) -> f32 {
+        if self.wheel { WHEEL_PITCH_REST } else { DEFAULT_PITCH }
+    }
+
+    /// Fit the limits to the wheel disc: the orbit may swing around the
+    /// disc and zoom in close, the pan stays inside the disc's footprint,
+    /// and the resting pose settles more top-down than the board's.
+    fn wheel_fit(&mut self) {
+        self.wheel = true;
+        if self.pitch_rest < WHEEL_PITCH_REST {
+            self.pitch_rest = WHEEL_PITCH_REST;
+        }
+        if self.pitch_rest > PITCH_MAX {
+            self.pitch_rest = PITCH_MAX;
+        }
+        self.zoom_min = WHEEL_ZOOM_MIN;
+        self.zoom_max = ZOOM_OUT_MAX;
+        self.zoom_goal = self.zoom_goal.clamp(self.zoom_min, self.zoom_max);
+        self.pan_bounds = Vec2::new(WHEEL_R, WHEEL_R);
         let clamp = |p: Vec2| {
             Vec2::new(
                 p.x.clamp(-self.pan_bounds.x, self.pan_bounds.x),
@@ -618,7 +807,7 @@ impl CameraState {
             .rem_euclid(std::f32::consts::TAU)
             - std::f32::consts::PI;
         self.yaw_rest = self.yaw - off;
-        self.pitch_rest = DEFAULT_PITCH;
+        self.pitch_rest = self.rest_pitch();
         self.yaw_vel = 0.0;
         self.pitch_vel = 0.0;
         self.zoom_goal = DEFAULT_ZOOM;
@@ -655,7 +844,7 @@ impl CameraState {
         let dyaw = -total.x * CAMERA_YAW_PER_PX;
         let dpitch = -total.y * CAMERA_PITCH_PER_PX;
         self.yaw = self.yaw_rest + dyaw;
-        self.pitch = rubber_add(self.pitch_rest, dpitch, PITCH_MIN, PITCH_MAX, 0.35);
+        self.pitch = rubber_add(self.pitch_rest, dpitch, self.pitch_floor(), PITCH_MAX, 0.35);
         let dt_evt = now - self.last_move_time;
         if dt_evt > 1.0 / 240.0 {
             // only estimate a throw velocity once the finger has actually been
@@ -746,7 +935,7 @@ impl CameraState {
             let dyaw = -delta.x * CAMERA_YAW_PER_PX;
             let dpitch = -delta.y * CAMERA_PITCH_PER_PX;
             self.yaw += dyaw;
-            self.pitch = rubber_add(self.pitch, dpitch, PITCH_MIN, PITCH_MAX, PITCH_RUBBER_DIM);
+            self.pitch = rubber_add(self.pitch, dpitch, self.pitch_floor(), PITCH_MAX, self.pitch_dim());
             self.yaw_rest = self.yaw;
             self.pitch_rest = self.pitch;
             let dt_evt = (now - self.last_move_time).clamp(1.0 / 240.0, 0.1);
@@ -772,12 +961,12 @@ impl CameraState {
                 self.pitch_vel = v.y;
                 self.yaw_rest = self.yaw + v.x * ORBIT_PROJECT_TAU;
                 self.pitch_rest =
-                    (self.pitch + v.y * ORBIT_PROJECT_TAU).clamp(PITCH_MIN, PITCH_MAX);
+                    (self.pitch + v.y * ORBIT_PROJECT_TAU).clamp(self.pitch_floor(), PITCH_MAX);
             } else {
                 self.yaw_vel = 0.0;
                 self.pitch_vel = 0.0;
                 self.yaw_rest = self.yaw;
-                self.pitch_rest = self.pitch.clamp(PITCH_MIN, PITCH_MAX);
+                self.pitch_rest = self.pitch.clamp(self.pitch_floor(), PITCH_MAX);
             }
         }
         was_drag
@@ -843,7 +1032,7 @@ impl CameraState {
         // the camera never drifts or twists on its own, and the app can stop
         // rendering when nothing is moving.
         let yaw_goal = self.yaw_rest;
-        let pitch_goal = self.pitch_rest.clamp(PITCH_MIN, PITCH_MAX);
+        let pitch_goal = self.pitch_rest.clamp(self.pitch_floor(), PITCH_MAX);
         // Bounce (damping 0.82) only shows when the camera was thrown; otherwise
         // the spring arrives without overshoot. Reduced motion: critically damped.
         let (resp, damp) = if reduced_motion {
@@ -977,6 +1166,55 @@ fn hit_test(r: &[f32; 4], lx: f32, ly: f32, touch: bool) -> bool {
 }
 
 
+/// Logical-pixel framing of the wheel's top face for the UI pass: centre and
+/// rim radius, the texel-per-unit grab point (target), and the ground-plane
+/// screen axes used to tilt the projected labels with the camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WheelView {
+    cx: f32,
+    cy: f32,
+    r_px: f32,
+    tx: f32,
+    ty: f32,
+    /// World +X and +Z as screen directions (x, y with y pointing down).
+    right: [f32; 2],
+    up: [f32; 2],
+    yaw_off: f32,
+    pitch_off: f32,
+    zoom_rel: f32,
+    pitch_ratio: f32,
+}
+
+impl WheelView {
+    /// Centre of the wheel in logical pixels.
+    fn center(&self) -> Vec2 {
+        Vec2::new(self.cx, self.cy)
+    }
+
+    /// Whether a logical-pixel point lies on the wheel disc (with a little
+    /// grab margin around the rim).
+    fn contains(&self, p: Vec2) -> bool {
+        (p - self.center()).length() <= self.r_px * 1.06
+    }
+
+    /// Where the wheel's top-face point `(x, z)` (world units from the centre)
+    /// lands in logical pixels.
+    fn project(&self, x: f32, z: f32) -> (f32, f32) {
+        let k = self.r_px / WHEEL_R.max(0.01);
+        let sx = self.cx + (self.right[0] * x + self.up[0] * z) * k;
+        let sy = self.cy + (self.right[1] * x + self.up[1] * z) * k;
+        (sx, sy)
+    }
+
+    /// Text squash as the camera tilts from the default pitch toward the
+    /// top-down view (1) or the horizon (0.58): the wheel's radial labels sit
+    /// in the disc's plane, so near the horizon they converge on the hub.
+    fn foreshorten(&self) -> f32 {
+        let t = (self.pitch_ratio - 0.64) / 0.36;
+        (1.0 - 0.36 * t.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Clone)]
 struct UiSnapshot {
     time: f32,
@@ -1018,6 +1256,36 @@ struct UiSnapshot {
     /// vertical offset of the bottom-anchored dock (0 = resting on the bottom margin;
     /// grows when a short window cannot fit the whole column)
     dock_scroll: f32,
+    // ---- wheel mode ----
+    mode: Mode,
+    /// What the result card shows: the wheel label (None -> board number).
+    wheel_result: Option<String>,
+    /// Colour of the sector the result card shows (None when idle).
+    wheel_result_color: Option<[f32; 3]>,
+    wheel_rolling: bool,
+    /// Current wheel rotation (radians).
+    wheel_rot: f32,
+    /// Sector under the pointer while spinning / the settled winner.
+    wheel_selected: Option<usize>,
+    wheel_current: usize,
+    /// 0..1 landing pulse on the pointer (ring + scale).
+    wheel_land_s: f32,
+    wheel_options: Vec<wheel::WheelOption>,
+    wheel_history: Vec<String>,
+    /// 0..1 how much the result transition is mid-way (easing helper).
+    pointer_style: PointerStyle,
+    wheel_edit_open: bool,
+    wheel_edit_t: f32,
+    wheel_edit_row: usize,
+    wheel_draft: String,
+    wheel_drawn: Vec<bool>,
+    wheel_confirm_delete: Option<usize>,
+    num_edit_t: f32,
+    num_draft_min: String,
+    num_draft_max: String,
+    num_edit_field: u8,
+    /// Framing of the wheel's top face in logical pixels (wheel mode).
+    wheel_view: Option<WheelView>,
 }
 
 struct App {
@@ -1036,6 +1304,72 @@ struct App {
     selected: Option<usize>,
     history: Vec<usize>, // winning numbers (values), newest first
     status_time: f32,
+
+    // ---- wheel mode ----
+    mode: Mode,
+    wheel: Vec<wheel::WheelOption>,
+    wheel_history: Vec<String>,
+    /// Current wheel rotation (radians) and its spin state.
+    wheel_rot: f32,
+    wheel_physics: WheelPhysics,
+    /// Sector index of the last settled wheel result.
+    wheel_selected: Option<usize>,
+    /// Sector index currently under the pointer while spinning.
+    wheel_current: usize,
+    /// Drawn sectors of the current no-repeat round (wheel mode).
+    wheel_drawn: Vec<bool>,
+    /// Time of the last wheel settle (drives the highlight hold).
+    wheel_settle_time: f32,
+    pointer_style: PointerStyle,
+    /// Option editor open flag / ease / focused row.
+    wheel_edit_open: bool,
+    wheel_edit_t: f32,
+    wheel_edit_row: usize,
+    /// New option text being typed in the editor.
+    wheel_draft: String,
+    /// Number editor sheet (board mode): range text fields.
+    num_edit_open: bool,
+    num_edit_t: f32,
+    num_draft_min: String,
+    num_draft_max: String,
+    num_edit_field: u8, // 0 min, 1 max
+    /// A wheel option delete waits for a second click (within this time).
+    wheel_confirm_delete: Option<(usize, f32)>,
+    /// 0..1 settle highlight (full after a settle, eases out after the hold).
+    wheel_settle_t: f32,
+    /// Landing pulse on the pointer (1 right after the settle, decays).
+    wheel_land: f32,
+    wheel_land_s: f32,
+    /// True while the draw key is held (Space / click keys); a held key
+    /// repeats a spin as soon as the wheel settles again.
+    wheel_drawing: bool,
+    /// Number of wheel draws kicked off (tests).
+    #[cfg(test)]
+    wheel_draws: u32,
+    /// Fling speed of the wheel (rad/s, the sign of the turn it is doing);
+    /// the hold timer of the draw key while held.
+    wheel_rot_vel: f32,
+    wheel_hold_t: f32,
+    /// Clock time when the draw key went down.
+    wheel_press_at: f32,
+    /// One-finger / mouse turn of the wheel: which gesture owns the wheel
+    /// right now (`None` = the camera orbit does), the angle where the finger
+    /// grabbed it, the turn accumulated by the gesture, the finger's angular
+    /// speed and the time of its last movement.
+    wheel_turn: Option<WheelTurn>,
+    /// Whether the latest pointer-down touched the wheel and was consumed
+    /// (a turn or a grab), so the release must not orbit or redraw.
+    wheel_touch_claimed: bool,
+    /// True when the draw key was released and the wheel is idle: spin on
+    /// the next idle frame, but not before the beat in `wheel_spin_delay`.
+    /// Text box of the option editor has the keyboard.
+    wheel_draft_focus: bool,
+    /// One-finger / left-drag turning the wheel: pointer angle (radians) at
+    /// the drag start and whether the finger has moved past the slop yet.
+    wheel_drag: Option<(f32, bool)>,
+    /// Logical-pixel framing of the wheel for the UI pass of the current
+    /// frame (refreshed by `build_frame`).
+    wheel_view: Option<WheelView>,
 
     // smoothed highlight bloom that hugs the highlighted block
     halo_xz: Vec2,
@@ -1162,6 +1496,44 @@ impl App {
             selected: None,
             history: prefs.history,
             status_time: 0.0,
+            mode: if prefs.mode == 1 { Mode::Wheel } else { Mode::Board },
+            wheel: if prefs.wheel.len() >= wheel::MIN_OPTIONS {
+                prefs.wheel.clone()
+            } else {
+                wheel::default_options()
+            },
+            wheel_history: prefs.wheel_history.clone(),
+            wheel_rot: 0.0,
+            wheel_physics: WheelPhysics::Idle,
+            wheel_selected: None,
+            wheel_current: 0,
+            wheel_drawn: Vec::new(),
+            wheel_settle_time: -100.0,
+            pointer_style: if prefs.pointer_style == 1 { PointerStyle::Cone } else { PointerStyle::Vinnete },
+            wheel_edit_open: false,
+            wheel_edit_t: 0.0,
+            wheel_edit_row: usize::MAX,
+            wheel_draft: String::new(),
+            num_edit_open: false,
+            num_edit_t: 0.0,
+            num_draft_min: String::new(),
+            num_draft_max: String::new(),
+            num_edit_field: 0,
+            wheel_confirm_delete: None,
+            wheel_settle_t: 0.0,
+            wheel_land: 0.0,
+            wheel_land_s: 0.0,
+            wheel_drag: None,
+            wheel_drawing: false,
+            wheel_rot_vel: 0.0,
+            wheel_hold_t: 0.0,
+            wheel_press_at: 0.0,
+            wheel_turn: None,
+            wheel_touch_claimed: false,
+            #[cfg(test)]
+            wheel_draws: 0,
+            wheel_draft_focus: false,
+            wheel_view: None,
             halo_xz: Vec2::ZERO,
             halo_y: TILE_HEIGHT,
             halo_amt: 0.0,
@@ -1219,7 +1591,15 @@ impl App {
             pop_vel: 0.0,
         };
         app.rebuild_tiles();
-        app.fit_extent = auto_camera_distance(app.cols, app.rows);
+        if app.mode == Mode::Wheel {
+            app.apply_camera_table();
+        } else {
+            app.camera.set_board(app.cols, app.rows);
+        }
+        app.fit_extent = app.mode_fit();
+        app.wheel_drawn = vec![false; app.wheel.len()];
+        app.wheel_rot = wheel_rest_rot(app.wheel.len());
+        app.wheel_current = app.wheel_under_pointer();
         app.refresh_accent();
         // start the toggle knobs at their current values (no intro slide)
         app.toggle_t[0][0] = if app.no_repeat { 1.0 } else { 0.0 };
@@ -1282,7 +1662,62 @@ impl App {
     }
 
     fn is_rolling(&self) -> bool {
-        matches!(self.phase, Phase::Rolling { .. })
+        match self.mode {
+            Mode::Board => matches!(self.phase, Phase::Rolling { .. }),
+            Mode::Wheel => matches!(self.wheel_physics, WheelPhysics::Spinning { .. }),
+        }
+    }
+
+    /// Auto camera distance for the active table.
+    fn mode_fit(&self) -> f32 {
+        match self.mode {
+            Mode::Board => auto_camera_distance(self.cols, self.rows),
+            Mode::Wheel => WHEEL_CAMERA_DIST,
+        }
+    }
+
+    /// Camera limits / pan bounds for the active table.
+    fn apply_camera_table(&mut self) {
+        match self.mode {
+            Mode::Board => self.camera.set_board(self.cols, self.rows),
+            Mode::Wheel => self.camera.wheel_fit(),
+        }
+    }
+
+    /// The label the result card shows in wheel mode: the sector under the
+    /// pointer while spinning, else the settled winner.
+    fn wheel_result_label(&self) -> Option<String> {
+        let n = self.wheel_n();
+        match self.wheel_physics {
+            WheelPhysics::Spinning { .. } => self.wheel.get(self.wheel_current.min(n - 1)).map(|o| o.label.clone()),
+            WheelPhysics::Idle => self.wheel_selected.and_then(|i| self.wheel.get(i)).map(|o| o.label.clone()),
+        }
+    }
+
+    /// The sector colour the result card shows: the settled winner, or the
+    /// sector under the pointer while a spin runs.
+    fn wheel_result_color(&self) -> Option<[f32; 3]> {
+        let n = self.wheel_n();
+        if self.wheel_selected.is_some() && self.wheel_physics == WheelPhysics::Idle {
+            let idx = self.wheel_selected?;
+            self.wheel.get(idx).map(|o| wheel::sector_color(o, idx))
+        } else if matches!(self.wheel_physics, WheelPhysics::Spinning { .. }) {
+            let idx = self.wheel_current.min(n - 1);
+            self.wheel.get(idx).map(|o| wheel::sector_color(o, idx))
+        } else {
+            None
+        }
+    }
+
+    /// Sector count of the wheel.
+    fn wheel_n(&self) -> usize {
+        self.wheel.len().max(1)
+    }
+
+    /// The option currently under the pointer (while spinning) or the last
+    /// settled one.
+    fn wheel_under_pointer(&self) -> usize {
+        wheel::sector_at(self.wheel_rot, wheel_pointer_angle(), self.wheel_n())
     }
 
     fn roll_timing(&self) -> (f32, f32) {
@@ -1309,6 +1744,10 @@ impl App {
             accent_seed: self.accent_seed,
             accent_preset: self.accent_preset,
             history: self.history.clone(),
+            mode: if self.mode == Mode::Wheel { 1 } else { 0 },
+            wheel: self.wheel.clone(),
+            wheel_history: self.wheel_history.clone(),
+            pointer_style: if self.pointer_style == PointerStyle::Cone { 1 } else { 0 },
         }
     }
 
@@ -1330,6 +1769,215 @@ impl App {
     fn flush_prefs(&mut self) {
         if self.prefs_dirty {
             self.save_prefs();
+        }
+    }
+
+    /// Switch the draw table. Any running roll / spin stops; the camera
+    /// re-fits to the new table and the HUD follows the mode.
+    fn set_mode(&mut self, mode: Mode) {
+        if self.mode == mode {
+            return;
+        }
+        self.commit_edit();
+        self.finish_num_edit();
+        self.mode = mode;
+        self.phase = Phase::Idle;
+        self.wheel_physics = WheelPhysics::Idle;
+        self.halo_initialized = false;
+        self.wheel_edit_open = false;
+        self.wheel_edit_t = 0.0;
+        self.wheel_edit_row = usize::MAX;
+        self.wheel_draft.clear();
+        self.wheel_confirm_delete = None;
+        self.wheel_drag = None;
+        self.wheel_settle_t = 0.0;
+        self.wheel_land = 0.0;
+        self.wheel_land_s = 0.0;
+        self.apply_camera_table();
+        self.fit_extent = self.mode_fit();
+        self.scene_dirty = true;
+        self.mark_prefs_dirty();
+    }
+
+    /// Change the pointer style (cycles in UI order).
+    fn cycle_pointer(&mut self) {
+        let cur = POINTER_STYLES.iter().position(|p| *p == self.pointer_style).unwrap_or(0);
+        self.pointer_style = POINTER_STYLES[(cur + 1) % POINTER_STYLES.len()];
+        self.mark_prefs_dirty();
+    }
+
+    /// Start a fresh wheel round (every sector back in play).
+    fn wheel_new_round(&mut self) {
+        if self.wheel_drawn.iter().all(|d| !*d) {
+            return;
+        }
+        for d in self.wheel_drawn.iter_mut() {
+            *d = false;
+        }
+        self.scene_dirty = true;
+    }
+
+    /// Rebuild the per-sector round bookkeeping after the option list changed.
+    fn wheel_list_changed(&mut self) {
+        let n = self.wheel_n();
+        // keep the rotation on the resting angle of the new list
+        self.wheel_physics = WheelPhysics::Idle;
+        self.wheel_rot = wheel_rest_rot(n);
+        self.wheel_current = self.wheel_under_pointer();
+        self.wheel_selected = None;
+        self.wheel_drawn = vec![false; n];
+        self.wheel_confirm_delete = None;
+        self.wheel_drag = None;
+        if self.wheel_edit_row != usize::MAX {
+            self.wheel_edit_row = usize::MAX;
+        }
+        self.scene_dirty = true;
+        self.mark_prefs_dirty();
+    }
+
+    /// Add the typed draft as a new option (if the list has room).
+    fn wheel_add_option(&mut self) {
+        let label = wheel::normalize_label(&self.wheel_draft);
+        if label.is_empty() || self.wheel.len() >= wheel::MAX_OPTIONS {
+            return;
+        }
+        self.wheel.push(wheel::WheelOption::new(label));
+        self.wheel_draft.clear();
+        self.wheel_list_changed();
+    }
+
+    /// Apply `f` to option `i`. A weight-only change keeps the wheel pose.
+    fn wheel_update(&mut self, i: usize, f: impl FnOnce(&mut wheel::WheelOption)) {
+        if let Some(o) = self.wheel.get_mut(i) {
+            f(o);
+            o.weight = o.weight.clamp(1, wheel::MAX_WEIGHT);
+            self.scene_dirty = true;
+            self.mark_prefs_dirty();
+        }
+    }
+
+    /// Delete option `i` (never below the minimum). The button asks twice
+    /// (first click arms, the second within 3 s deletes).
+    fn wheel_delete(&mut self, i: usize) {
+        if i >= self.wheel.len() || self.wheel.len() <= wheel::MIN_OPTIONS {
+            return;
+        }
+        let now = self.time;
+        match self.wheel_confirm_delete {
+            Some((j, t)) if j == i && now - t <= 3.0 => {
+                self.wheel.remove(i);
+                self.wheel_list_changed();
+            }
+            _ => self.wheel_confirm_delete = Some((i, now)),
+        }
+    }
+
+    /// Wheel draw: lock the motion onto the next weighted target. The target
+    /// is picked before the wheel moves, the rotation lands on it from the
+    /// current pose, and `nudge` (radians, signed) is the fling a released
+    /// drag carries; a grab while spinning jumps into the final window.
+    fn start_wheel_spin(&mut self, nudge_rad: f32) {
+        if self.prefs_open {
+            self.set_prefs_open(false);
+        }
+        if self.wheel_edit_open {
+            self.wheel_edit_open = false;
+            self.wheel_draft_focus = false;
+        }
+        if let WheelPhysics::Spinning { t0, dur, .. } = self.wheel_physics {
+            // grabbing a spin: jump into its final window, where the wheel
+            // crawls the last fraction of a sector onto the target
+            let final_t = t0 + dur - WHEEL_FINAL_WINDOW;
+            if t0 < final_t {
+                self.wheel_physics = match self.wheel_physics {
+                    WheelPhysics::Spinning { start_rot, end_rot, target, dur, .. } => WheelPhysics::Spinning {
+                        start_rot,
+                        end_rot,
+                        target,
+                        t0: final_t,
+                        dur,
+                    },
+                    other => other,
+                };
+            }
+            self.scene_dirty = true;
+            return;
+        }
+        let n = self.wheel_n();
+        if n < wheel::MIN_OPTIONS {
+            return;
+        }
+        // no-repeat round: every sector drawn -> restart first
+        if self.no_repeat && self.wheel_drawn.iter().all(|d| *d) {
+            self.wheel_new_round();
+        }
+        let mut rng = rand::thread_rng();
+        // weighted pick over the sectors still in play
+        let weights: Vec<u32> = (0..n)
+            .map(|i| {
+                if !self.no_repeat || !self.wheel_drawn[i] {
+                    self.wheel[i].weight.max(1)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let any_free = weights.iter().any(|w| *w > 0);
+        let pool_weights: Vec<u32> = if any_free {
+            weights.iter().map(|w| if *w == 0 { 1 } else { *w }).collect()
+        } else {
+            self.wheel.iter().map(|o| o.weight.max(1)).collect()
+        };
+        let mut target = wheel::pick_weighted(&pool_weights, &mut rng);
+        if any_free && self.no_repeat && self.wheel_drawn[target] {
+            if let Some(j) = (0..n).find(|j| !self.wheel_drawn[*j]) {
+                target = j;
+            }
+        }
+        let angle = wheel_pointer_angle();
+        let want = wheel::rotation_for_sector(target, n, angle);
+        let nudge = nudge_rad.clamp(-WHEEL_NUDGE_MAX, WHEEL_NUDGE_MAX);
+        // the spin starts from the resting pose shifted by the fling, so a
+        // thrown wheel visibly carries the throw's direction before it
+        // settles; whole turns on top come from spin_target_rot
+        let start_rot = wheel_rest_rot(n) + nudge;
+        let extra = rng.gen_range(0.0f32..0.8);
+        let end_rot = wheel::spin_target_rot(start_rot, want, extra);
+        let dur = if self.reduced_motion { wheel::WHEEL_SPIN_TIME_REDUCED } else { wheel::WHEEL_SPIN_TIME };
+        self.wheel_selected = None;
+        self.wheel_physics = WheelPhysics::Spinning { start_rot, end_rot, target, t0: self.time, dur };
+        self.wheel_rot = start_rot;
+        self.wheel_rot_vel = 0.0;
+        self.status_time = self.time;
+        self.mark_prefs_dirty();
+        self.scene_dirty = true;
+    }
+
+    fn finish_num_edit(&mut self) {
+        if self.num_edit_open {
+            self.apply_num_edit();
+            self.num_edit_open = false;
+            self.num_edit_t = 0.0;
+        }
+    }
+
+    /// Parse the number editor drafts; valid drafts set the range (the sheet
+    /// stays open so both fields can be tweaked). Invalid input restores the
+    /// current values.
+    fn apply_num_edit(&mut self) {
+        let ok_min = self.num_draft_min.trim().parse::<usize>();
+        let ok_max = self.num_draft_max.trim().parse::<usize>();
+        match (ok_min, ok_max) {
+            (Ok(a), Ok(b)) => {
+                let r = Range::normalized(a, b);
+                self.set_range(r.min, r.max);
+                self.num_draft_min = r.min.to_string();
+                self.num_draft_max = r.max.to_string();
+            }
+            _ => {
+                self.num_draft_min = self.range.min.to_string();
+                self.num_draft_max = self.range.max.to_string();
+            }
         }
     }
 
@@ -1464,6 +2112,105 @@ impl App {
         self.mark_prefs_dirty();
     }
 
+    // ---- wheel gestures: one finger (or the mouse) turns the wheel -------
+
+    /// Pointer goes down on the empty screen while the wheel is the table.
+    /// A press on the disc turns the wheel; a press on the scene while a spin
+    /// runs grabs it and lands it right away; anywhere else the camera orbit
+    /// keeps the gesture. Returns true when the wheel claimed the gesture.
+    fn begin_wheel_gesture(&mut self) -> bool {
+        let (lx, ly) = self.cursor_logical();
+        let p = Vec2::new(lx, ly);
+        self.wheel_touch_claimed = self.begin_wheel_gesture_at(p);
+        self.wheel_touch_claimed
+    }
+
+    /// `begin_wheel_gesture` in logical pixels (shared by mouse and touch).
+    fn begin_wheel_gesture_at(&mut self, p: Vec2) -> bool {
+        if self.mode != Mode::Wheel {
+            return false;
+        }
+        let Some(view) = self.wheel_view else { return false };
+        // sheets own the pointer while they are open
+        if self.prefs_open || self.wheel_edit_t > 0.0 || self.num_edit_t > 0.0 {
+            return false;
+        }
+        if self.wheel_physics != WheelPhysics::Idle {
+            // a running spin: a press anywhere on the scene grabs it at once
+            self.press_consumed = true;
+            self.start_wheel_spin(0.0);
+            return true;
+        }
+        let on_wheel = view.contains(p);
+        if !on_wheel {
+            return false;
+        }
+        self.press_consumed = true;
+        let a = WheelTurn::angle_at(&view, p);
+        self.wheel_turn = Some(WheelTurn {
+            grab_angle: a,
+            rot: self.wheel_rot,
+            start: p,
+            pos: p,
+            vel: 0.0,
+            last_t: self.time,
+            moved: false,
+            on_wheel,
+        });
+        self.wheel_rot_vel = 0.0;
+        true
+    }
+
+    /// Continue a wheel turn to the pointer's new position (logical px).
+    fn drag_wheel_turn(&mut self, pos_logical: Vec2) {
+        let Some(view) = self.wheel_view else { return };
+        let Some(mut turn) = self.wheel_turn else { return };
+        let before = turn.on_wheel;
+        let rot = turn.follow(&view, pos_logical, self.time, WHEEL_TURN_SLOP, WHEEL_SPIN_MAX);
+        self.wheel_turn = Some(turn);
+        if turn.on_wheel && before {
+            self.wheel_rot = rot;
+            self.wheel_rot_vel = turn.vel;
+            if turn.moved {
+                self.wheel_current = self.wheel_under_pointer();
+                self.wheel_selected = None;
+                self.wheel_settle_t = 0.0;
+                self.wheel_land = 0.0;
+                self.wheel_land_s = 0.0;
+            }
+            self.scene_dirty = true;
+            self.request_frame();
+        }
+    }
+
+    /// Let go of the wheel: a still finger keeps the wheel where it is, a
+    /// throw hands its speed to the spin.
+    fn end_wheel_turn(&mut self) {
+        let Some(turn) = self.wheel_turn.take() else { return };
+        if !turn.moved && turn.on_wheel {
+            // a tap on the wheel spins it (or grabs a running spin)
+            self.wheel_rot_vel = 0.0;
+            if self.wheel_physics == WheelPhysics::Idle {
+                self.start_wheel_spin(0.0);
+            }
+            return;
+        }
+        let fresh = self.time - turn.last_t < 0.12;
+        let vel = if fresh && !self.reduced_motion { turn.vel } else { 0.0 };
+        // the wheel comes to rest at the angle it was let go (snapped to the
+        // last pointer angle so a tiny drift does not happen)
+        self.wheel_rot_vel = 0.0;
+        self.wheel_current = self.wheel_under_pointer();
+        if vel.abs() >= WHEEL_THROW_MIN_SPEED && self.wheel_physics == WheelPhysics::Idle {
+            let dir = if vel > 0.0 { 1.0 } else { -1.0 };
+            let nudge = dir * (vel.abs() * WHEEL_FLING_GAIN).min(WHEEL_NUDGE_MAX);
+            self.start_wheel_spin(nudge);
+        } else {
+            self.scene_dirty = true;
+            self.request_frame();
+        }
+    }
+
     fn begin_edit(&mut self, field: EditField) {
         self.commit_edit();
         let v = match field {
@@ -1528,6 +2275,25 @@ impl App {
     /// continues from whatever is on screen (springs and smoothing), so nothing
     /// jumps.
     fn request_draw(&mut self) {
+        if self.mode == Mode::Wheel {
+            match self.wheel_physics {
+                WheelPhysics::Spinning { .. } => {
+                    // a click while spinning grabs it into the final stretch
+                    self.start_wheel_spin(0.0);
+                }
+                WheelPhysics::Idle => {
+                    // a short tap settles right away; a long press waits for
+                    // the release so the user can watch where it stops
+                    self.wheel_drawing = true;
+                    self.wheel_press_at = self.time;
+                    self.status_time = self.time;
+                    // a released flick carries its speed into the spin (the
+                    // release handler reads wheel_rot_vel and picks the nudge)
+                    self.request_frame();
+                }
+            }
+            return;
+        }
         if self.prefs_open {
             self.set_prefs_open(false);
         }
@@ -1605,9 +2371,49 @@ impl App {
     /// Controls reachable with the keyboard in tab order: desktop order for
     /// the main screen, sheet order while the preferences sheet is open.
     fn tab_actions(&self) -> Vec<UiAction> {
-        let restore_ok = self.no_repeat
-            && (self.remaining() < self.range.count() || self.round_done_at.is_some());
-        tab_order(self.prefs_open, restore_ok)
+        if self.wheel_edit_open {
+            let mut v = vec![UiAction::TogglePrefs];
+            for i in 0..self.wheel.len() {
+                v.push(UiAction::WheelWeight(i));
+                v.push(UiAction::WheelDelete(i));
+            }
+            v.push(UiAction::WheelEditClose);
+            return v;
+        }
+        if self.num_edit_open {
+            return vec![UiAction::TogglePrefs, UiAction::FocusMin, UiAction::FocusMax, UiAction::NumberEditClose];
+        }
+        if self.prefs_open {
+            return tab_order(true, false);
+        }
+        let restore_ok = match self.mode {
+            Mode::Board => self.no_repeat && (self.remaining() < self.range.count() || self.round_done_at.is_some()),
+            Mode::Wheel => {
+                self.no_repeat && (self.wheel_drawn.iter().any(|d| *d) || self.round_done_at.is_some())
+            }
+        };
+        let mut v = vec![UiAction::Draw];
+        if restore_ok {
+            v.push(UiAction::ResetRound);
+        }
+        v.extend([UiAction::ResetCamera, UiAction::ToggleMode, UiAction::Quit, UiAction::TogglePrefs]);
+        match self.mode {
+            Mode::Board => {
+                v.extend([
+                    UiAction::EditNumbers,
+                    UiAction::MinDec,
+                    UiAction::MinInc,
+                    UiAction::FocusMin,
+                    UiAction::MaxDec,
+                    UiAction::MaxInc,
+                    UiAction::FocusMax,
+                ]);
+            }
+            Mode::Wheel => {
+                v.extend([UiAction::EditOptions, UiAction::CyclePointer]);
+            }
+        }
+        v
     }
 
     /// Move the keyboard focus (Tab / Shift+Tab, or arrow keys inside a row).
@@ -1627,6 +2433,40 @@ impl App {
     /// consumed (so the caller does not run its global shortcuts).
     fn handle_key(&mut self, key: &Key, event_loop: &ActiveEventLoop) -> bool {
         self.key_nav = true;
+        // text box of the wheel option editor: typing edits the draft
+        if self.mode == Mode::Wheel && self.wheel_edit_row == usize::MAX && self.wheel_draft_focus {
+            match key {
+                Key::Named(NamedKey::Enter) => {
+                    self.wheel_add_option();
+                    return true;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.wheel_draft.pop();
+                    return true;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.wheel_draft_focus = false;
+                    self.wheel_draft.clear();
+                    self.focus = None;
+                    return true;
+                }
+                Key::Named(NamedKey::Tab) => {
+                    self.wheel_draft_focus = false;
+                    self.key_nav = false;
+                    self.focus = None;
+                    return true;
+                }
+                Key::Character(ch) => {
+                    for c in ch.chars() {
+                        if !c.is_control() && self.wheel_draft.chars().count() < wheel::MAX_LABEL_CHARS {
+                            self.wheel_draft.push(c);
+                        }
+                    }
+                    return true;
+                }
+                _ => return true,
+            }
+        }
         // The focused control gets Enter / Space first (activates it).
         if let (Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space), Some(f)) =
             (key, self.focus)
@@ -1650,6 +2490,12 @@ impl App {
             Key::Named(NamedKey::Escape) => {
                 if self.prefs_open {
                     self.set_prefs_open(false);
+                    self.focus = None;
+                } else if self.wheel_edit_open {
+                    self.wheel_edit_open = false;
+                    self.focus = None;
+                } else if self.num_edit_open {
+                    self.finish_num_edit();
                     self.focus = None;
                 } else if self.focus.is_some() {
                     self.focus = None;
@@ -1788,8 +2634,91 @@ impl App {
         {
             return;
         }
+        // the wheel option editor is modal to the wheel screen
+        if self.wheel_edit_open
+            && !matches!(
+                action,
+                UiAction::TogglePrefs
+                    | UiAction::WheelWeight(_)
+                    | UiAction::WheelDelete(_)
+                    | UiAction::WheelEditClose
+                    | UiAction::EditOptions
+                    | UiAction::WheelEditFocus
+                    | UiAction::WheelAdd
+            )
+        {
+            return;
+        }
+        // the number editor is modal to the board screen
+        if self.num_edit_open
+            && !matches!(action, UiAction::TogglePrefs | UiAction::FocusMin | UiAction::FocusMax | UiAction::NumberEditClose | UiAction::EditNumbers)
+        {
+            return;
+        }
         match action {
             UiAction::Draw => self.request_draw(),
+            UiAction::ToggleMode => {
+                let next = if self.mode == Mode::Board { Mode::Wheel } else { Mode::Board };
+                self.set_mode(next);
+            }
+            UiAction::CyclePointer => self.cycle_pointer(),
+            UiAction::EditOptions => {
+                self.wheel_edit_open = !self.wheel_edit_open;
+                self.wheel_edit_row = usize::MAX;
+                self.wheel_draft_focus = self.wheel_edit_open;
+                self.wheel_draft.clear();
+                self.wheel_confirm_delete = None;
+            }
+            UiAction::WheelEditClose => {
+                self.wheel_edit_open = false;
+                self.wheel_edit_row = usize::MAX;
+                self.wheel_draft_focus = false;
+            }
+            UiAction::WheelWeight(i) => {
+                if let Some(o) = self.wheel.get(i) {
+                    // cycle 1 -> 2 -> 3 -> 5 -> 8 -> 12 -> 20 -> 1
+                    const STEPS: [u32; 7] = [1, 2, 3, 5,8,12,20];
+                    let cur = STEPS.iter().position(|w| *w >= o.weight).unwrap_or(0);
+                    let next = STEPS[(cur + 1) % STEPS.len()];
+                    self.wheel_update(i, |o| o.weight = next);
+                }
+            }
+            UiAction::WheelDelete(i) => self.wheel_delete(i),
+            UiAction::EditNumbers => {
+                self.num_edit_open = !self.num_edit_open;
+                self.num_edit_t = if self.num_edit_open { self.num_edit_t } else { 0.0 };
+                if self.num_edit_open {
+                    self.num_draft_min = self.range.min.to_string();
+                    self.num_draft_max = self.range.max.to_string();
+                    self.num_edit_field = 0;
+                }
+            }
+            UiAction::NumberEditClose => {
+                self.finish_num_edit();
+                self.focus = None;
+            }
+            UiAction::WheelChip(i) => {
+                // clicking an option chip opens the editor and focuses row i
+                self.wheel_edit_open = true;
+                self.wheel_edit_row = i;
+                self.wheel_draft_focus = false;
+                self.num_edit_open = false;
+            }
+            UiAction::WheelEditFocus => {
+                self.wheel_edit_row = usize::MAX;
+                self.wheel_draft_focus = true;
+                self.focus = None;
+            }
+            UiAction::WheelAdd => self.wheel_add_option(),
+            UiAction::NumField(idx) => {
+                self.num_edit_field = idx.min(1);
+            }
+            UiAction::NumApply => self.apply_num_edit(),
+            UiAction::NumPreset(min, max) => {
+                self.num_draft_min = min.to_string();
+                self.num_draft_max = max.to_string();
+                self.apply_num_edit();
+            }
             // Restore this round: every drawn number becomes available again
             // and the sunk blocks spring back up; the history log is kept.
             UiAction::ResetRound => {
@@ -1860,6 +2789,8 @@ impl App {
                 self.camera.dragging = false;
                 self.camera.panning = false;
             }
+            self.wheel_touch_claimed = false;
+            self.wheel_turn = None;
             self.pressed_action = None;
             self.touch.primary = Some(id);
             self.touch.start = pos;
@@ -1897,12 +2828,18 @@ impl App {
                 }
                 None => {
                     self.pressed_action = None;
-                    self.camera.begin_drag(self.touch_logical(pos), self.time);
-                    // While a roll is running, touching the board grabs it
-                    // right away (same as a mouse press).
-                    if self.is_rolling() {
-                        self.touch.consumed = true;
-                        self.request_draw();
+                    let lp = self.touch_logical(pos);
+                    if self.begin_wheel_gesture_at(lp) {
+                        // finger on the wheel: it turns the wheel from here
+                        self.wheel_touch_claimed = true;
+                    } else {
+                        self.camera.begin_drag(lp, self.time);
+                        // While a roll is running, touching the board grabs it
+                        // right away (same as a mouse press).
+                        if self.is_rolling() {
+                            self.touch.consumed = true;
+                            self.request_draw();
+                        }
                     }
                 }
             }
@@ -1916,6 +2853,18 @@ impl App {
             self.touch.consumed = true;
             self.camera.dragging = false;
             self.camera.panning = false;
+            // a wheel turn in progress is cancelled by a second finger (the
+            // wheel keeps the angle it was turned to, no throw)
+            if self.wheel_touch_claimed {
+                self.wheel_touch_claimed = false;
+                if let Some(t) = self.wheel_turn.take() {
+                    if t.on_wheel && t.moved {
+                        self.wheel_rot_vel = 0.0;
+                        self.wheel_current = self.wheel_under_pointer();
+                        self.scene_dirty = true;
+                    }
+                }
+            }
             let centroid = self.touch.centroid();
             let angle = self.touch.angle();
             self.touch.gesture_origin = Some(TouchGestureOrigin {
@@ -1969,6 +2918,14 @@ impl App {
         }
         let anchor = self.touch_logical(self.touch.start);
         let p = self.touch_logical(pos);
+        if self.wheel_touch_claimed {
+            // the wheel gesture owns this finger (turn it, or orbit the
+            // camera when the gesture started off the wheel)
+            self.cursor_pos = pos;
+            self.drag_wheel_turn(p);
+            self.touch.last_event = self.time;
+            return;
+        }
         if !self.touch.dragging {
             if (p - anchor).length() >= TOUCH_SLOP {
                 self.touch.dragging = true;
@@ -1996,6 +2953,14 @@ impl App {
 
         if self.touch.touches.is_empty() {
             // last finger lifted
+            if self.wheel_touch_claimed {
+                // a wheel gesture ends here: throw into the spin or keep place
+                self.wheel_touch_claimed = false;
+                self.camera.dragging = false;
+                self.touch.clear();
+                self.end_wheel_turn();
+                return;
+            }
             if press_action.is_some() {
                 // UI activation happens on lift, over the same control
                 let a = press_action.unwrap();
@@ -2048,13 +3013,330 @@ impl App {
         }
         self.camera.panning = false;
         self.pressed_action = None;
+        self.wheel_touch_claimed = false;
+        if let Some(t) = self.wheel_turn.take() {
+            if t.on_wheel && t.moved {
+                self.wheel_rot_vel = 0.0;
+                self.wheel_current = self.wheel_under_pointer();
+                self.scene_dirty = true;
+            }
+        }
         self.touch.clear();
     }
 
     fn update(&mut self, dt: f32) {
         self.time += dt;
-        let now = self.time;
+        if self.mode == Mode::Wheel {
+            self.update_wheel(dt);
+        } else {
+            self.update_board(dt);
+        }
+        // (shared tail below: preferences, pointer, sheets, springs, camera)
+        self.update_shared(dt);
+    }
 
+    /// One window event, shared by the real event loop and the tests.
+    fn handle_window_event(&mut self, event: WindowEvent, event_loop: &ActiveEventLoop) {
+        match event {
+            WindowEvent::Resized(size) => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.resize(size.width, size.height);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Released {
+                    if matches!(&event.logical_key, Key::Named(NamedKey::Space) | Key::Named(NamedKey::Enter)) {
+                        self.wheel_draw_release();
+                    }
+                    return;
+                }
+                if event.state != ElementState::Pressed || event.repeat {
+                    return;
+                }
+                self.wheel_draw_press();
+                if let Some(field) = self.edit_field {
+                    // typing into a range field: digits edit, Enter commits
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.edit_field = None;
+                            self.edit_buffer.clear();
+                        }
+                        Key::Named(NamedKey::Enter) => self.commit_edit(),
+                        Key::Named(NamedKey::Backspace) => {
+                            self.edit_buffer.pop();
+                            self.edit_fresh = false;
+                        }
+                        Key::Named(NamedKey::Tab) => {
+                            let next = if field == EditField::Min {
+                                EditField::Max
+                            } else {
+                                EditField::Min
+                            };
+                            self.commit_edit();
+                            self.begin_edit(next);
+                        }
+                        Key::Character(ch) => {
+                            for c in ch.chars() {
+                                self.edit_push_digit(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if self.handle_key(&event.logical_key, event_loop) {
+                    // handled by keyboard focus navigation
+                } else {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Space) | Key::Named(NamedKey::Enter) => {
+                            // no focus: Space / Enter starts a draw as before
+                            self.request_draw();
+                        }
+                        Key::Named(NamedKey::Escape) => event_loop.exit(),
+                        Key::Character(ch) => {
+                            if ch.eq_ignore_ascii_case("r") {
+                                self.camera.reset();
+                            } else if ch.eq_ignore_ascii_case("q") {
+                                event_loop.exit();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.shift_held = modifiers.state().shift_key();
+                self.key_mods = modifiers.state();
+            }
+            // A touchscreen often synthesises mouse events from its first
+            // finger. While a finger is down the touch state machine owns the
+            // interaction, so the synthetic mouse stream is ignored; the
+            // synthetic release that follows a touch is swallowed too, and
+            // cursor moves right after a touch are ignored so hover is calm.
+            WindowEvent::MouseInput { state, .. } if self.touch.active() => {
+                if state == ElementState::Pressed {
+                    self.swallow_mouse_release = true;
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                ..
+            } if self.swallow_mouse_release => {
+                self.swallow_mouse_release = false;
+            }
+            WindowEvent::CursorMoved { .. }
+                if self.touch.active() || self.time - self.last_touch_time < 0.25 => {}
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => match state {
+                ElementState::Pressed => {
+                    let (lx, ly) = self.cursor_logical();
+                    let action = self.action_at(lx, ly);
+                    // a pointer click hands keyboard focus to the clicked control
+                    self.key_nav = false;
+                    self.focus = action.filter(|a| !a.is_stepper());
+                    if self.edit_field.is_some() {
+                        let keep_editing = matches!(
+                            (self.edit_field, action),
+                            (Some(EditField::Min), Some(UiAction::FocusMin))
+                                | (Some(EditField::Max), Some(UiAction::FocusMax))
+                        );
+                        if !keep_editing {
+                            self.commit_edit();
+                            if action.is_none() {
+                                // clicking the scene just closes the editor
+                                self.press_consumed = true;
+                                return;
+                            }
+                        }
+                    }
+                    match action {
+                        Some(a) => {
+                            self.pressed_action = Some(a);
+                            self.press_consumed = true;
+                            if a.is_stepper() {
+                                self.apply_step(a);
+                                self.repeat_at = self.time + 0.4;
+                            }
+                        }
+                        None => {
+                            self.pressed_action = None;
+                            if self.shift_held {
+                                // Shift+drag pans the board across the view
+                                self.press_consumed = true;
+                                self.camera.begin_pan(self.cursor_pos, self.time);
+                            } else if self.begin_wheel_gesture() {
+                                // a finger on the wheel turns it (or grabs a
+                                // running spin); the camera is not involved
+                            } else {
+                                // Respond on pointer-down while a roll is running:
+                                // pressing the scene grabs the roll and lands it right
+                                // away. In the idle state a tap commits on release, so
+                                // dragging the camera away can cancel it.
+                                self.press_consumed = self.is_rolling();
+                                self.camera.begin_drag(self.cursor_pos, self.time);
+                                if self.press_consumed {
+                                    self.request_draw();
+                                }
+                            }
+                        }
+                    }
+                }
+                ElementState::Released => {
+                    if self.wheel_touch_claimed {
+                        // a wheel gesture: let go of the turn (a throw carries
+                        // on into the spin), nothing reaches the camera
+                        self.wheel_touch_claimed = false;
+                        self.camera.dragging = false;
+                        self.press_consumed = false;
+                        self.end_wheel_turn();
+                        return;
+                    }
+                    if let Some(a) = self.pressed_action.take() {
+                        self.press_consumed = false;
+                        if !a.is_stepper() {
+                            let (lx, ly) = self.cursor_logical();
+                            if self.action_at(lx, ly) == Some(a) {
+                                self.activate(a, event_loop);
+                            }
+                        }
+                    } else if self.camera.end_pan() {
+                        self.press_consumed = false;
+                    } else {
+                        let was_drag = self.camera.end_drag(self.time, self.reduced_motion);
+                        let consumed = self.press_consumed;
+                        self.press_consumed = false;
+                        if !was_drag && !consumed {
+                            self.request_draw();
+                        }
+                    }
+                }
+            },
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            }
+            | WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Middle,
+                ..
+            } => {
+                let (lx, ly) = self.cursor_logical();
+                match state {
+                    ElementState::Pressed => {
+                        if self.action_at(lx, ly).is_none() {
+                            self.camera.begin_pan(self.cursor_pos, self.time);
+                        }
+                    }
+                    ElementState::Released => {
+                        self.camera.end_pan();
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let p = Vec2::new(position.x as f32, position.y as f32);
+                // any pointer movement hands the highlight back to the mouse
+                self.key_nav = false;
+                if self.wheel_touch_claimed {
+                    if self.wheel_turn.as_ref().map(|t| t.on_wheel).unwrap_or(false) {
+                        self.cursor_pos = p;
+                        let sf = self.scale_factor.max(0.5);
+                        self.drag_wheel_turn(p / sf);
+                        return;
+                    }
+                }
+                if self.camera.panning {
+                    let wpp = self.pan_world_per_px();
+                    self.camera.pan_to(p, self.time, wpp);
+                } else if self.camera.dragging {
+                    self.camera.drag_to(p, self.time);
+                }
+                self.cursor_pos = p;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
+                };
+                if self.dock_overflow > 0.5 && self.dock_scroll > 0.0 {
+                    // the dock is taller than the window: wheel scrolls the
+                    // column up and down rather than zooming the board
+                    self.dock_scroll = (self.dock_scroll + dy * 40.0).clamp(0.0, self.dock_overflow);
+                } else {
+                    self.camera.zoom_by(dy);
+                }
+            }
+            WindowEvent::Touch(touch) => {
+                // Pen and finger both arrive here (winit promotes pen to
+                // Touch); a mouse never does. All dragging, orbiting, panning,
+                // zooming and tapping is handled by the touch state machine.
+                let pos = Vec2::new(touch.location.x as f32, touch.location.y as f32);
+                match touch.phase {
+                    TouchPhase::Started => self.touch_started(touch.id, pos),
+                    TouchPhase::Moved => self.touch_moved(touch.id, pos),
+                    TouchPhase::Ended => self.touch_ended(touch.id, event_loop),
+                    TouchPhase::Cancelled => self.touch_cancelled(),
+                }
+            }
+            WindowEvent::RedrawRequested => self.redraw(),
+            _ => {}
+        }
+    }
+
+    /// Space / Enter went down.
+    fn wheel_draw_press(&mut self) {
+        if self.mode == Mode::Wheel {
+            let in_text_box = self.wheel_edit_open
+                && (self.wheel_draft_focus || self.wheel_edit_row != usize::MAX);
+            if !in_text_box && self.edit_field.is_none() {
+                self.wheel_drawing = true;
+                self.wheel_press_at = self.time;
+            }
+        }
+    }
+
+    /// Space / Enter was released: see `wheel_draw_release`.
+    fn wheel_draw_release(&mut self) {
+        self.wheel_draw_release_with(&mut |_| {});
+    }
+
+    /// The draw key of wheel mode was released (Space / Enter). A tap on an
+    /// idle wheel starts the spin now (a flick adds its nudge); a hold has
+    /// already spun by itself; a spin in progress keeps running.
+    fn wheel_draw_release_with(&mut self, exit: &mut dyn FnMut(&ActiveEventLoop)) {
+        let _ = exit;
+        if !self.wheel_drawing {
+            return;
+        }
+        let was_tap = self.wheel_hold_t < WHEEL_HOLD_SECS;
+        self.wheel_drawing = false;
+        self.wheel_hold_t = 0.0;
+        if self.mode != Mode::Wheel {
+            return;
+        }
+        let in_text_box = self.wheel_edit_open
+            && (self.wheel_draft_focus || self.wheel_edit_row != usize::MAX);
+        if in_text_box || self.prefs_open || self.wheel_edit_open {
+            return;
+        }
+        if self.wheel_physics == WheelPhysics::Idle && was_tap {
+            let nudge = if self.wheel_rot_vel.abs() > WHEEL_FLICK_MIN {
+                let d = if self.wheel_rot_vel < 0.0 { 1.0 } else { -1.0 };
+                d * (self.wheel_rot_vel.abs() * WHEEL_FLING_GAIN).min(WHEEL_NUDGE_MAX)
+            } else {
+                0.0
+            };
+            self.wheel_count_draw();
+            self.start_wheel_spin(nudge);
+        }
+        self.request_frame();
+    }
+
+    /// Board-mode per-frame update: the roll state machine, block springs,
+    /// the highlight bloom and the round restart beat.
+    fn update_board(&mut self, dt: f32) {
+        let now = self.time;
         // ---- rolling state machine: rapid random flashes, slowing down,
         // then a final hop to the chosen target.
         let (roll_dur, final_win) = self.roll_timing();
@@ -2296,7 +3578,137 @@ impl App {
         } else if self.round_done_at.is_some() {
             self.round_done_at = None;
         }
+    }
 
+    /// Wheel-mode per-frame update: the spin curve, the landing, the settle
+    /// highlight and the no-repeat round beat.
+    fn update_wheel(&mut self, dt: f32) {
+        let now = self.time;
+        let n = self.wheel_n();
+        let angle = wheel_pointer_angle();
+        let mut settled: Option<usize> = None;
+        if let WheelPhysics::Spinning { start_rot, end_rot, target, t0, dur } = self.wheel_physics {
+            let s = ((now - t0) / dur).clamp(0.0, 1.0);
+            self.wheel_rot = start_rot + (end_rot - start_rot) * wheel::spin_curve(s, 3.2);
+            let cur = wheel::sector_at(self.wheel_rot, angle, n);
+            if cur != self.wheel_current {
+                self.wheel_current = cur;
+            }
+            if s >= 1.0 {
+                self.wheel_rot = end_rot;
+                settled = Some(target);
+                self.wheel_rot_vel = 0.0;
+            } else {
+                // instantaneous angular speed of the curve, for the fling
+                // hand-off and the motion blur below
+                let e = 1.0 - s;
+                let rate = 3.2 * e.powf(2.2) / dur;
+                self.wheel_rot_vel = (end_rot - start_rot) * rate;
+            }
+            self.scene_dirty = true;
+        }
+        if let Some(target) = settled {
+            self.wheel_physics = WheelPhysics::Idle;
+            self.wheel_current = target;
+            let prev = self.wheel_selected;
+            self.wheel_selected = Some(target);
+            self.wheel_settle_time = now;
+            self.status_time = now;
+            self.wheel_land = 1.0;
+            if prev != Some(target) && !self.reduced_motion {
+                self.pop_scale = 1.0;
+                self.pop_vel = 4.6;
+            }
+            if let Some(label) = self.wheel.get(target).map(|o| o.label.clone()) {
+                self.wheel_history.insert(0, label);
+                self.wheel_history.truncate(8);
+                let seen: Vec<String> = self.wheel_history.clone();
+                self.wheel_history = config::normalize_wheel_history(seen);
+            }
+            if self.no_repeat {
+                self.wheel_drawn[target] = true;
+                if self.wheel_drawn.iter().all(|d| *d) {
+                    self.round_done_at = Some(now);
+                }
+            }
+            self.mark_prefs_dirty();
+            self.scene_dirty = true;
+        }
+        // no-repeat round: every sector drawn -> fresh round after a beat
+        if self.no_repeat {
+            if let Some(done) = self.round_done_at {
+                if now >= done + 1.6 {
+                    self.round_done_at = None;
+                    self.wheel_new_round();
+                }
+            }
+        } else if self.round_done_at.is_some() {
+            self.round_done_at = None;
+        }
+        // settle highlight: full for a beat, then eases out so the wheel is
+        // ready for the next spin (the GPU highlight and the cursor marker
+        // both follow wheel_settle_t)
+        if self.wheel_selected.is_some() && self.wheel_physics == WheelPhysics::Idle {
+            let hold = if self.reduced_motion { 1.2 } else { 2.4 };
+            let el = now - self.wheel_settle_time;
+            let target_hl = if el <= hold { 1.0 } else { (1.0 - (el - hold) / 0.6).max(0.0) };
+            if (self.wheel_settle_t - target_hl).abs() < 0.002 {
+                self.wheel_settle_t = target_hl;
+            } else {
+                self.wheel_settle_t += (target_hl - self.wheel_settle_t) * (1.0 - (-dt * 9.0).exp());
+            }
+            self.scene_dirty = true;
+            if self.wheel_settle_t <= 0.003 && target_hl <= 0.0 {
+                self.wheel_selected = None;
+                self.wheel_settle_t = 0.0;
+            }
+        } else {
+            self.wheel_settle_t = 0.0;
+        }
+        // landing pulse on the pointer (1 right after the settle, decays)
+        if self.wheel_land > 0.0 {
+            self.wheel_land = (self.wheel_land - dt * 1.6).max(0.0);
+        }
+        self.wheel_land_s += (self.wheel_land - self.wheel_land_s) * (1.0 - (-dt * 10.0).exp());
+        if self.wheel_land <= 0.0 && self.wheel_land_s < 0.002 {
+            self.wheel_land_s = 0.0;
+        }
+        // a held draw key: after the hold the wheel starts to spin by itself
+        if self.wheel_drawing && self.wheel_physics == WheelPhysics::Idle {
+            self.wheel_hold_t += dt;
+            if self.wheel_hold_t >= WHEEL_HOLD_SECS && !self.wheel_edit_open && !self.prefs_open {
+                self.start_wheel_spin(0.0);
+            }
+            self.scene_dirty = true;
+        } else {
+            self.wheel_hold_t = 0.0;
+        }
+        // drag-on-wheel: the sector under the pointer follows the turn
+        if self.wheel_drag.is_some() {
+            let cur = wheel::sector_at(self.wheel_rot, wheel_pointer_angle(), n);
+            if cur != self.wheel_current {
+                self.wheel_current = cur;
+            }
+            self.scene_dirty = true;
+        }
+        // wheel edit sheet ease + option delete confirmation expiry
+        let target = if self.wheel_edit_open { 1.0 } else { 0.0 };
+        let rate = if target > self.wheel_edit_t { EASE_SHEET_IN } else { EASE_SHEET_OUT };
+        self.wheel_edit_t += (target - self.wheel_edit_t) * (1.0 - (-dt * rate).exp());
+        if (self.wheel_edit_t - target).abs() < 0.002 {
+            self.wheel_edit_t = target;
+        }
+        if let Some((_, t)) = self.wheel_confirm_delete {
+            if now - t > 3.0 {
+                self.wheel_confirm_delete = None;
+            }
+        }
+    }
+
+    /// Shared per-frame tail: deferred preference save, pointer feedback,
+    /// stepper auto-repeat, result pop spring, cursor, sheets and camera.
+    fn update_shared(&mut self, dt: f32) {
+        let now = self.time;
         // ---- deferred preference save (history changes on every settle; save
         // once the change has settled for a moment instead of every frame)
         if self.prefs_dirty && self.time - self.prefs_last_save >= 0.35 {
@@ -2414,6 +3826,14 @@ impl App {
 
         // ---- camera: 1:1 drag, momentum handoff, rubber-banded limits, springs
         self.camera.update(dt, now, self.reduced_motion);
+
+        // ---- sheet eases (both tables draw them in the UI pass)
+        let ntarget = if self.num_edit_open { 1.0 } else { 0.0 };
+        let nrate = if ntarget > self.num_edit_t { EASE_SHEET_IN } else { EASE_SHEET_OUT };
+        self.num_edit_t += (ntarget - self.num_edit_t) * (1.0 - (-dt * nrate).exp());
+        if (self.num_edit_t - ntarget).abs() < 0.002 {
+            self.num_edit_t = ntarget;
+        }
     }
 
     /// World units covered by one logical pixel at the camera target distance
@@ -2447,9 +3867,11 @@ impl App {
         };
         let fit = fit_aspect * fit_width;
 
+        let wheel_mode = self.mode == Mode::Wheel;
         // The model scales with the draw range: the camera glides to a
         // distance where the board fills the view, whatever the grid size.
-        let auto_dist = auto_camera_distance(cols, rows);
+        // The wheel has one fixed auto distance.
+        let auto_dist = if wheel_mode { WHEEL_CAMERA_DIST } else { auto_camera_distance(cols, rows) };
         if self.fit_extent <= 0.0 {
             self.fit_extent = auto_dist;
         }
@@ -2491,6 +3913,70 @@ impl App {
         // ---- geometry instances: board first, then the blocks
         let mut instances = std::mem::take(&mut self.instances_scratch);
         instances.clear();
+        let mut glows: Vec<GlowInstance> = Vec::with_capacity(32);
+        if wheel_mode {
+            let globals = Globals {
+                view_proj: view_proj.to_cols_array_2d(),
+                view: view.to_cols_array_2d(),
+                proj: proj.to_cols_array_2d(),
+                cam_pos: [eye.x, eye.y, eye.z, self.time],
+                viewport: [
+                    width as f32,
+                    height as f32,
+                    1.0 / width as f32,
+                    1.0 / height as f32,
+                ],
+                key_dir: [-0.42, 0.84, 0.52, 0.0],
+                accent: [self.accent[0], self.accent[1], self.accent[2], 1.0],
+            };
+            // logical-pixel framing for the UI pass: the wheel's top centre
+            // and the screen radius of its rim (the labels are placed in the
+            // wheel's own frame and projected through this framing)
+            let to_ndc = view_proj.project_point3(target_point);
+            let centre = Vec3::new(0.0, WHEEL_TOP_H, 0.0);
+            let cn = view_proj.project_point3(centre);
+            let rc = view_proj.project_point3(centre + Vec3::new(WHEEL_R, 0.0, 0.0));
+            let rs = view_proj.project_point3(centre + Vec3::new(0.0, 0.0, WHEEL_R));
+            let to_logical = |n: Vec3| -> (f32, f32) {
+                ((n.x * 0.5 + 0.5) * logical_w, (0.5 - n.y * 0.5) * logical_h)
+            };
+            // logical pixels: the UI pass draws in logical space and scales
+            // its quads by the device scale factor itself
+            let (tx, ty) = to_logical(to_ndc);
+            let (wx, wy) = to_logical(cn);
+            let (rx, _) = to_logical(rc);
+            let (_, rz) = to_logical(rs);
+            let r_px = ((rx - wx).powi(2) + (rz - wy).powi(2)).sqrt();
+            let fwd = -dir; // camera forward (eye -> target)
+            let right = fwd.cross(up).normalize_or_zero();
+            let up2 = right.cross(fwd).normalize_or_zero();
+            let yaw_off = (cam_yaw - DEFAULT_YAW + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            let pitch_off = cam_pitch - DEFAULT_PITCH;
+            let zoom_rel = cam_zoom;
+            self.wheel_view = Some(WheelView {
+                cx: wx,
+                cy: wy,
+                r_px,
+                tx,
+                ty,
+                right: [right.x, right.z],
+                up: [up2.x, up2.z],
+                yaw_off,
+                pitch_off,
+                zoom_rel,
+                pitch_ratio: cam_pitch.sin().max(0.05),
+            });
+            let wi = self.wheel_instance();
+            glows.extend(self.wheel_glows());
+            return FrameData {
+                globals,
+                kind: SceneKind::Wheel,
+                instances,
+                glows,
+                wheel: vec![wi],
+                upload_instances: true,
+            };
+        }
         instances.reserve(count + 1);
         let board = rgb_hex3(0x1b1b1e);
         instances.push(SceneInstance {
@@ -2550,7 +4036,6 @@ impl App {
         let gold_lin = acc_lin;
         let lc = cyan_lin.lerp(gold_lin, smooth01(self.halo_mix));
         let amt = self.halo_amt.clamp(0.0, 1.0);
-        let mut glows: Vec<GlowInstance> = Vec::with_capacity(32);
         // On a huge board the highlight block is only a few pixels wide at the
         // overview, so its bloom grows with the grid and stays visible.
         let beacon = (cols.max(rows) as f32 * 0.03).max(1.0);
@@ -2598,9 +4083,160 @@ impl App {
 
         FrameData {
             globals,
+            kind: SceneKind::Board,
             instances,
             glows,
+            wheel: Vec::new(),
             upload_instances: std::mem::take(&mut self.scene_dirty),
+        }
+    }
+
+    /// The wheel's instance for this frame: pose (centre / radius), the
+    /// animated sector rotation and the six palette colours. Sectors still in
+    /// play carry alpha 1, drawn ones (no-repeat round) 0.
+    fn wheel_instance(&self) -> WheelInstance {
+        let n = self.wheel_n();
+        let mut colors = [[0.0f32; 4]; wheel::WHEEL_COLORS];
+        for (k, c) in colors.iter_mut().enumerate() {
+            *c = [wheel::WHEEL_PALETTE[k][0], wheel::WHEEL_PALETTE[k][1], wheel::WHEEL_PALETTE[k][2], 1.0];
+        }
+        // a sector's palette slot is its colour index; drawn sectors dim
+        let mut live = [true; wheel::WHEEL_COLORS];
+        for (i, o) in self.wheel.iter().take(n).enumerate() {
+            let c = o.color.map(|c| c as usize % wheel::WHEEL_COLORS).unwrap_or(i % wheel::WHEEL_COLORS);
+            if self.no_repeat && self.wheel_drawn.get(i).copied().unwrap_or(false) {
+                live[c] = false;
+            }
+        }
+        for (k, c) in colors.iter_mut().enumerate() {
+            c[3] = if live[k] { 1.0 } else { 0.0 };
+        }
+        // settle highlight: holds for a beat after the spin lands
+        let hl_smooth = if self.wheel_selected.is_some() && self.wheel_physics == WheelPhysics::Idle {
+            smooth01(self.wheel_settle_t)
+        } else {
+            0.0
+        };
+        WheelInstance {
+            center: [0.0, WHEEL_TOP_H, 0.0, WHEEL_R],
+            params: [n as f32, self.wheel_rot, hl_smooth, 0.0],
+            colors,
+        }
+    }
+
+    /// Additive glows for wheel mode: the winning sector's marker glow at the
+    /// pointer and the drifting dust motes around the wheel.
+    fn wheel_glows(&self) -> Vec<GlowInstance> {
+        let mut glows = Vec::with_capacity(32);
+        let acc = Vec3::new(self.accent[0], self.accent[1], self.accent[2]);
+        // pointer position on the rim at the default view
+        let pa = wheel_pointer_angle();
+        let (pz, px) = pa.sin_cos();
+        if self.wheel_selected.is_some() && self.wheel_physics == WheelPhysics::Idle {
+            let hl = smooth01(self.wheel_settle_t);
+            let r = WHEEL_R * 0.80;
+            glows.push(GlowInstance {
+                center: [px * r, WHEEL_TOP_H + 0.05, pz * r, 1.5],
+                color: [acc.x, acc.y, acc.z, 0.20 * hl],
+                params: [2.2, 0.30, 0.0, 0.0],
+            });
+        }
+        let ext = WHEEL_R + 2.4;
+        for k in 0..26 {
+            let seed = k as f32;
+            let h1 = hash01(seed * 1.37 + 0.1);
+            let h2 = hash01(seed * 2.11 + 5.7);
+            let h3 = hash01(seed * 3.71 + 9.2);
+            let x = (h1 - 0.5) * 2.0 * ext + (self.time * 0.12 + h1 * 6.28).sin() * 0.35;
+            let y = 0.5 + h3 * 4.3 + (self.time * 0.22 + h2 * 6.28).sin() * 0.30;
+            let z = (h2 - 0.5) * 2.0 * ext + (self.time * 0.10 + h3 * 6.28).cos() * 0.35;
+            let twinkle = 0.55 + 0.45 * (self.time * (0.6 + h1 * 1.3) + h2 * 6.28).sin();
+            let radius = 0.018 + h3 * 0.026;
+            glows.push(GlowInstance {
+                center: [x, y, z, radius],
+                color: [0.62 + 0.38 * acc.x, 0.70 + 0.26 * acc.y, 0.82 + 0.16 * acc.z, 0.55 * twinkle],
+                params: [2.2, 0.0, 0.0, 0.0],
+            });
+        }
+        glows
+    }
+
+    /// Count a spin kicked off by a draw release (tests check the flow).
+    fn wheel_count_draw(&mut self) {
+        #[cfg(test)]
+        {
+            self.wheel_draws += 1;
+        }
+    }
+
+    /// Ask the window for another frame (no-op until the window exists).
+    fn request_frame(&mut self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// Snapshot of everything the UI pass reads (shared by redraw and the
+    /// headless frame dump).
+    fn snapshot(&self) -> UiSnapshot {
+        UiSnapshot {
+        time: self.time,
+        phase: self.phase,
+        range: self.range,
+        selected_value: self.selected.map(|i| self.range.value(i)),
+        history: self.history.clone(),
+        status_time: self.status_time,
+        scale: self.scale_factor,
+        edit_field: self.edit_field,
+        edit_buffer: self.edit_buffer.clone(),
+        hovered: self.hovered,
+        pressed: self.pressed_action,
+        hover_t: self.hover_t,
+        press_t: self.press_t,
+        pop_scale: self.pop_scale,
+        remaining: self.remaining(),
+        round_total: self.range.count(),
+        round_complete: self.round_done_at.is_some(),
+        no_repeat: self.no_repeat,
+        reduced_motion: self.reduced_motion,
+        touch_mode: self.touch_mode,
+        dock_scroll: self.dock_scroll.max(0.0),
+        accent: self.accent,
+        prefs_open: self.prefs_open,
+        prefs_t: self.prefs_t,
+        prefs_hovered: self.prefs_hovered,
+        accent_on: self.accent_on,
+        accent_preset: self.accent_preset,
+        accent_seed_hex: self
+            .accent_seed
+            .map(|c| format!("#{c:06x}"))
+            .unwrap_or_else(|| "auto".to_string()),
+        toggle_t: self.toggle_t,
+        preset_t: self.preset_t,
+        sheet_rect: std::cell::Cell::new(None),
+        focus: self.focus,
+        mode: self.mode,
+        wheel_result: self.wheel_result_label(),
+        wheel_result_color: self.wheel_result_color(),
+        wheel_rolling: matches!(self.wheel_physics, WheelPhysics::Spinning { .. }),
+        wheel_rot: self.wheel_rot,
+        wheel_selected: self.wheel_selected,
+        wheel_current: self.wheel_current,
+        wheel_land_s: self.wheel_land_s,
+        wheel_options: self.wheel.clone(),
+        wheel_history: self.wheel_history.clone(),
+        pointer_style: self.pointer_style,
+        wheel_edit_open: self.wheel_edit_open,
+        wheel_edit_t: self.wheel_edit_t,
+        wheel_edit_row: self.wheel_edit_row,
+        wheel_draft: self.wheel_draft.clone(),
+        wheel_drawn: self.wheel_drawn.clone(),
+        wheel_confirm_delete: self.wheel_confirm_delete.map(|(i, _)| i),
+        num_edit_t: self.num_edit_t,
+        num_draft_min: self.num_draft_min.clone(),
+        num_draft_max: self.num_draft_max.clone(),
+        num_edit_field: self.num_edit_field,
+        wheel_view: self.wheel_view,
         }
     }
 
@@ -2614,43 +4250,7 @@ impl App {
             return;
         };
         let (w, h) = renderer.size();
-        let ui = UiSnapshot {
-            time: self.time,
-            phase: self.phase,
-            range: self.range,
-            selected_value: self.selected.map(|i| self.range.value(i)),
-            history: self.history.clone(),
-            status_time: self.status_time,
-            scale: self.scale_factor,
-            edit_field: self.edit_field,
-            edit_buffer: self.edit_buffer.clone(),
-            hovered: self.hovered,
-            pressed: self.pressed_action,
-            hover_t: self.hover_t,
-            press_t: self.press_t,
-            pop_scale: self.pop_scale,
-            remaining: self.remaining(),
-            round_total: self.range.count(),
-            round_complete: self.round_done_at.is_some(),
-            no_repeat: self.no_repeat,
-            reduced_motion: self.reduced_motion,
-            touch_mode: self.touch_mode,
-            dock_scroll: self.dock_scroll.max(0.0),
-            accent: self.accent,
-            prefs_open: self.prefs_open,
-            prefs_t: self.prefs_t,
-            prefs_hovered: self.prefs_hovered,
-            accent_on: self.accent_on,
-            accent_preset: self.accent_preset,
-            accent_seed_hex: self
-                .accent_seed
-                .map(|c| format!("#{c:06x}"))
-                .unwrap_or_else(|| "auto".to_string()),
-            toggle_t: self.toggle_t,
-            preset_t: self.preset_t,
-            sheet_rect: std::cell::Cell::new(None),
-            focus: self.focus,
-        };
+        let ui = self.snapshot();
         let mut frame = self.build_frame(w, h, dt);
         // short window: how far the dock has to slide up (the wheel scrolls
         // the column between 0 and this overflow); measure before the frame
@@ -3378,6 +4978,12 @@ fn draw_ui_core_with_probes(
     let soft = INK_SECONDARY;
     let muted = design::INK_MUTED;
 
+    // wheel mode: its own screen, drawn by the wheel module below
+    if ui.mode == Mode::Wheel {
+        draw_wheel_screen(&mut d, &mut hits, lw, lh, dock_fit_off);
+        return hits;
+    }
+
     let rolling_num = match ui.phase {
         Phase::Rolling { current, .. } => Some(ui.range.value(current)),
         Phase::Idle => None,
@@ -3841,9 +5447,47 @@ fn draw_ui_core_with_probes(
     draw_secondary_icon(&mut d, &mut hits, UiAction::ResetCamera, Icon::Refresh, reset_label, reset_x, sec_row_y, reset_w, sec_h, false, true);
     draw_secondary_icon(&mut d, &mut hits, UiAction::Quit, Icon::Quit, quit_label, quit_x, sec_row_y, quit_w, sec_h, true, true);
 
+    // --------------------------------------------------- board/wheel switch
+    // top-right corner, below the result card: the wheel segment is tonal
+    // here (the board is the active table)
+    {
+        let h = 38.0;
+        let board_label = if cjk { "数字格" } else { "Numbers" };
+        let wheel_label = if cjk { "轮盘" } else { "Wheel" };
+        let wb = d.measure(board_label, TYPE_LABEL, FontStyle::Bold, 0.0) + 18.0 + 4.0 + 12.0 + SP_MD * 2.0;
+        let ww = d.measure(wheel_label, TYPE_LABEL, FontStyle::Bold, 0.0) + 18.0 + 4.0 + 12.0 + SP_MD * 2.0;
+        let total = wb + ww + 8.0;
+        let x0 = lw - margin - total;
+        let y0 = cy + card_h + SP_MD;
+        let hov = d.hover_amount(UiAction::ToggleMode);
+        let prs = d.press_amount(UiAction::ToggleMode);
+        let lift = design::lift(hov, prs);
+        d.rect(x0, y0, total, h, RADIUS_FULL, Material::Surface.fill(acc, lift));
+        let ac = Material::AccentContainer.fill(acc, 0.0);
+        let ac_ink = Material::AccentContainer.ink(acc, 0.0);
+        // numbers segment (active): grid icon + label on the accent container
+        let bw = d.measure(board_label, TYPE_LABEL, FontStyle::Bold, 0.0);
+        let bstart = x0 + 4.0 + (wb - (18.0 + 4.0 + bw)) * 0.5;
+        d.rect(x0 + 4.0, y0 + 4.0, wb, h - 8.0, (h - 8.0) * 0.5, ac);
+        d.icon(Icon::Grid, bstart + 9.0, y0 + h * 0.5, 18.0, ac_ink);
+        d.text_at(board_label, bstart + 22.0, y0 + h * 0.5, TYPE_LABEL, FontStyle::Bold, ac_ink, Align::Left);
+        // wheel segment: wheel icon + label
+        let seg_x = x0 + 4.0 + wb;
+        let ww2 = d.measure(wheel_label, TYPE_LABEL, FontStyle::Bold, 0.0);
+        let wstart = seg_x + (ww - (18.0 + 4.0 + ww2)) * 0.5;
+        d.icon(Icon::Wheel, wstart + 9.0, y0 + h * 0.5, 18.0, [soft[0], soft[1], soft[2], 0.9]);
+        d.text_at(wheel_label, wstart + 22.0, y0 + h * 0.5, TYPE_LABEL, FontStyle::Bold, soft, Align::Left);
+        if d.focused(UiAction::ToggleMode) {
+            focus_ring(&mut d, x0, y0, total, h, h * 0.5);
+        }
+        hits.push((UiAction::ToggleMode, [x0, y0, total, h]));
+    }
+
     // ------------------------------------------------- prefs sheet (modal)
     if ui.prefs_t > 0.004 {
         draw_prefs_sheet(&mut d, &mut hits, lw, lh);
+    } else if ui.num_edit_t > 0.004 {
+        draw_number_editor(&mut d, &mut hits, lw, lh);
     }
 
     // ------------------------------------------------------------- history
@@ -3872,6 +5516,1030 @@ fn draw_ui_core_with_probes(
     }
 
     hits
+}
+
+
+
+/// Default logical framing of the wheel (1280 x 800 default camera): used by
+/// the headless tests and as a fallback before the first frame.
+fn default_wheel_view() -> WheelView {
+    WheelView {
+        cx: 510.0,
+        cy: 352.0,
+        r_px: 190.0,
+        tx: 0.0,
+        ty: 0.0,
+        right: [0.958, 0.286],
+        up: [-0.286, 0.958],
+        yaw_off: 0.0,
+        pitch_off: 0.0,
+        zoom_rel: 1.0,
+        pitch_ratio: 0.621,
+    }
+}
+
+fn sector_color_for(ui: &UiSnapshot, i: usize) -> [f32; 3] {
+    ui.wheel_options
+        .get(i)
+        .map(|o| wheel::sector_color(o, i))
+        .unwrap_or(wheel::WHEEL_PALETTE[0])
+}
+
+fn dimmed_swatch(c: [f32; 3]) -> [f32; 3] {
+    let gray = c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114;
+    let d = [gray * 0.80 + 0.02, gray * 0.80 + 0.02, gray * 0.80 + 0.02];
+    [
+        c[0] + (d[0] - c[0]) * 0.55,
+        c[1] + (d[1] - c[1]) * 0.55,
+        c[2] + (d[2] - c[2]) * 0.55,
+    ]
+}
+
+fn step_of(ui: &UiSnapshot) -> f32 {
+    std::f32::consts::TAU / ui.wheel_options.len().max(1) as f32
+}
+
+/// Wheel scene in screen space: the sector labels and icon discs along each
+/// sector's mid radius, the hub emblem, and the pointer on top. The GPU
+/// plinth (sector colours, separators, rim, hub rings) sits underneath.
+fn draw_wheel_scene(d: &mut DrawUi) {
+    let ui = d.ui;
+    let s = d.s;
+    let n = ui.wheel_options.len().max(1);
+    let step = step_of(ui);
+    let rot = ui.wheel_rot;
+    let view = ui.wheel_view.unwrap_or_else(default_wheel_view);
+    let r_px = view.r_px;
+    let foreshorten = view.foreshorten().max(0.55);
+
+    // ---- sector labels and icon discs -----------------------------------
+    // The wheel's top face is a true circle in the default camera, so every
+    // item is laid out in disc space: a sector's mid direction `a` gives the
+    // radial unit (ca, sa); items sit on it at fixed fractions of the radius.
+    // Labels are oriented so their tops point away from the hub, keeping the
+    // near half of the wheel upright and turning the far half by pi
+    // (text rotated at the same angle reads upright because a rotation by
+    // `ang` maps the text's up direction (0,-1) to (sin ang, -cos ang)).
+    for (i, o) in ui.wheel_options.iter().enumerate() {
+        let mid_local = (i as f32 + 0.5) * step;
+        let a = mid_local + rot;
+        let (sa, ca) = a.sin_cos();
+        let drawn = ui.no_repeat && ui.wheel_drawn.get(i).copied().unwrap_or(false);
+        let selected = ui.wheel_selected == Some(i) && !ui.wheel_rolling;
+        let cursor = ui.wheel_rolling && ui.wheel_current == i;
+        // upright when the label's top points up (sa >= 0); the far half is
+        // turned around so it still reads from the near edge
+        let ang = if sa >= 0.0 { -a } else { std::f32::consts::PI - a };
+
+        // icon disc near the rim at 0.76 R: a pale disc drawn in the disc's
+        // own plane; the selected sector keeps the accent fill and a small
+        // arrow mark, the sector under the pointer a bright ring
+        let ir = (r_px * 0.095).clamp(7.0, 17.0);
+        let (ix, iy) = view.project(ca * 0.76 * r_px, sa * 0.76 * r_px);
+        let disc_col = if selected {
+            [d.acc[0], d.acc[1], d.acc[2], 1.0]
+        } else if cursor {
+            [0.99, 0.95, 0.86, 0.98]
+        } else if drawn {
+            [0.62, 0.60, 0.58, 0.50]
+        } else {
+            [0.99, 0.975, 0.94, 0.86]
+        };
+        d.text.icon_rotated(Icon::Check, ix * s, iy * s, ir * 2.0 * s, ang, foreshorten, disc_col);
+        if selected || cursor {
+            let mark = ir * 1.45;
+            d.text.icon_rotated(Icon::Play, ix * s, iy * s, mark * s, ang, foreshorten, [0.17, 0.12, 0.05, 0.92]);
+        }
+
+        // label along the mid radius, at 0.49 R, between hub and icon discs
+        let (lx, ly) = view.project(ca * 0.49 * r_px, sa * 0.49 * r_px);
+        let avail = (r_px * 0.30).min(r_px * 0.60 * step / 0.55);
+        let mut px = (0.185 * r_px).clamp(13.0, 23.0) * (if ui.touch_mode { TYPE_TOUCH_SCALE } else { 1.0 });
+        let wm = d.text.measure_tracked(&o.label, px * s, FontStyle::Bold, -0.01) / s;
+        if wm > avail {
+            px = (px * avail / wm).max(9.0);
+        }
+        let ink = if drawn { [0.24, 0.19, 0.12, 0.62] } else { [0.16, 0.12, 0.06, 1.0] };
+        d.text.text_rotated(&o.label, lx * s, ly * s, px * s, FontStyle::Bold, ink, -0.01, ang);
+    }
+
+    // ---- pointer --------------------------------------------------------
+    let pointer_scale = 1.0 + 0.10 * ui.wheel_land_s;
+    draw_wheel_pointer(d, &view, wheel_pointer_angle(), pointer_scale);
+
+    // ---- hub emblem -----------------------------------------------------
+    // the static hub rings come from the GPU; here the pivot the pointer
+    // turns on and the spinning ring while a spin runs
+    let hub = 0.222 * r_px;
+    let (hx, hy) = (view.cx, view.cy);
+    let _ = n;
+    if ui.wheel_rolling {
+        let ring_r = hub * 0.52;
+        d.text.rounded_outline(hx - ring_r, hy - ring_r, ring_r * 2.0, ring_r * 2.0, ring_r, 2.5 * s.max(0.5), [d.acc[0], d.acc[1], d.acc[2], 0.85]);
+        if !ui.reduced_motion {
+            let t = ui.time * 7.0;
+            for k in 0..3 {
+                let a = t + k as f32 * std::f32::consts::TAU / 3.0;
+                let (sx, sy) = (a.cos(), a.sin());
+                let dd = 3.0;
+                let fa = 0.25 + 0.65 * (0.5 + 0.5 * (t - k as f32 * 2.0).sin());
+                d.rect(hx + sx * ring_r - dd, hy + sy * ring_r - dd, dd * 2.0, dd * 2.0, dd, [0.95, 0.90, 0.80, fa]);
+            }
+        }
+    } else {
+        if ui.pointer_style == PointerStyle::Vinnete {
+            let core = hub * 0.30;
+            d.rect(hx - core, hy - core, core * 2.0, core * 2.0, core, [0.16, 0.12, 0.06, 0.55]);
+        }
+    }
+}
+
+/// The pointer: a radial fade (vinette) or a cone from the hub outward to a
+/// bead on the rim, at the pointer direction, plus a landing pulse ring.
+fn draw_wheel_pointer(d: &mut DrawUi, view: &WheelView, pa: f32, pulse_scale: f32) {
+    let ui = d.ui;
+    let s = d.s;
+    let acc = d.acc;
+    let r_px = view.r_px;
+    // the pointer is fixed in the world (it does not turn with the disc) at
+    // direction pa
+    let (ux, uz) = (pa.cos(), pa.sin());
+    let f = view.foreshorten().max(0.55);
+    let vinnete = ui.pointer_style == PointerStyle::Vinnete;
+
+    // landing pulse: a soft ring growing off the rim while the settle decays
+    if ui.wheel_land_s > 0.01 {
+        let pr = 1.03 + 0.09 * (1.0 - ui.wheel_land_s);
+        let ring_w = 5.0;
+        let a = 0.30 * ui.wheel_land_s;
+        for k in 0..28 {
+            let t = k as f32 / 28.0 * std::f32::consts::TAU;
+            let (sx, sy) = view.project(t.cos() * r_px * pr, t.sin() * r_px * pr);
+            d.rect(sx - ring_w * 0.5, sy - ring_w * 0.5, ring_w, ring_w, ring_w * 0.5, [acc[0] + 0.25, acc[1] + 0.22, acc[2] + 0.18, a]);
+        }
+    }
+
+    // screen angle of the axis pointing from the hub out toward the rim bead
+    let ax = ux * view.right[0] + uz * view.up[0];
+    let ay = ux * view.right[1] + uz * view.up[1];
+    let out_angle = ay.atan2(ax);
+
+    if vinnete {
+        // radial fade image on the wedge between the hub (0.30 R) and the
+        // rim; the quad lies in the disc's own plane: its local x runs along
+        // the pointer direction (image u: 0 = base at the hub, 1 = tip at
+        // the rim)
+        let r_base = r_px * 0.30;
+        let r_tip = r_px * 1.0 * pulse_scale;
+        let mid_r = (r_base + r_tip) * 0.5;
+        let (cxs, cys) = view.project(ux * mid_r, uz * mid_r);
+        let len = r_tip - r_base;
+        let wid = (r_px * 0.30 * step_of(ui).min(1.2) / 0.60).min(r_px * 0.50);
+        let _ = out_angle;
+        if let Some(uv) = d.text.pointer_image_uv(0) {
+            d.text.uv_rect_rot(cxs * s, cys * s, len * s, wid * s, uv, out_angle, f, [0.96, 0.92, 0.82, 0.46 * pulse_scale.min(1.0)]);
+        }
+        // the tip bead on the rim marks the landing point
+        let (rx, ry) = view.project(ux * r_px * 0.975, uz * r_px * 0.975);
+        let dr = r_px * 0.048 * pulse_scale;
+        d.rect(rx - dr, ry - dr, dr * 2.0, dr * 2.0, dr, [0.98, 0.95, 0.88, 0.96]);
+        let cr = dr * 0.46;
+        d.rect(rx - cr, ry - cr, cr * 2.0, cr * 2.0, cr, [0.16, 0.12, 0.06, 1.0]);
+    } else {
+        // cone: a tapered wedge lying over the disc, a dark dart pointing out
+        // to a bright bead on the rim (wide at the hub end, narrow at the rim)
+        let mid_r = 0.66 * pulse_scale;
+        let (cxs, cys) = view.project(ux * mid_r * r_px, uz * mid_r * r_px);
+        let len = r_px * 0.70 * pulse_scale;
+        let wid = (r_px * 0.34 * step_of(ui).min(1.0) / 0.48).min(r_px * 0.46) * pulse_scale;
+        // the shader fades the rounded rect along local +y: light at the top
+        // edge to clear at the bottom; squashed along local x it reads as a
+        // slanted dart, and the smaller second dart inside gives it depth
+        d.text.rounded_rect_rot(cxs * s, cys * s, len * s, wid * s, 3.0 * s, out_angle, f, [0.985, 0.955, 0.88, 0.97]);
+        let (c2x, c2y) = view.project(ux * 0.63 * pulse_scale * r_px, uz * 0.63 * pulse_scale * r_px);
+        d.text.rounded_rect_rot(c2x * s, c2y * s, len * 0.80 * s, wid * 0.34 * s, 2.0 * s, out_angle, f, [0.16, 0.12, 0.06, 0.82]);
+        let (rx, ry) = view.project(ux * r_px * 0.985, uz * r_px * 0.985);
+        let dr = r_px * 0.056 * pulse_scale;
+        d.rect(rx - dr, ry - dr, dr * 2.0, dr * 2.0, dr, [0.985, 0.955, 0.88, 1.0]);
+        let cr = dr * 0.42;
+        d.rect(rx - cr, ry - cr, cr * 2.0, cr * 2.0, cr, [0.16, 0.12, 0.06, 1.0]);
+    }
+}
+
+/// The wheel's main screen: title + subtitle, the board/wheel switch, the
+/// result card (winning label in its sector colour), the wheel scene, the
+/// options card, the status row, the action row and the history strip. The
+/// layout mirrors the board's centred column dock.
+fn draw_wheel_screen(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f32, lh: f32, dock_fit_off: DockGeom) {
+    let ui = d.ui;
+    let s = d.s;
+    let cjk = d.cjk;
+    let acc = d.acc;
+    let acc_ink = design::accent_bright(acc);
+    let white = INK_PRIMARY;
+    let soft = INK_SECONDARY;
+    let muted = design::INK_MUTED;
+    let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE }.min(((lw - 340.0) * 0.5).max(0.0));
+
+    let n = ui.wheel_options.len().max(1);
+    let rolling = ui.wheel_rolling;
+    let settled = !rolling && ui.wheel_result.is_some();
+    let result_active = rolling || settled;
+
+    // ---------------------------------------------------------------- title
+    let title = if cjk { "幸运轮盘" } else { "Lucky Wheel" };
+    d.text.text_tracked(title, margin * s, (margin - 6.0) * s, d.type_px(TYPE_DISPLAY) * s, FontStyle::Bold, white, Align::Left, -0.022);
+    let subtitle = if cjk {
+        format!("共 {} 个选项 · 等分扇区，权重决定概率", n)
+    } else {
+        format!("{} options · equal sectors, weights decide the odds", n)
+    };
+    let sub_top = margin - 6.0 + d.type_lg(TYPE_DISPLAY) * 1.18 + SP_XS;
+    d.text.text(&subtitle, margin * s, sub_top * s, d.type_px(TYPE_SUBTITLE), FontStyle::Regular, soft, Align::Left);
+
+    // ------------------------------------------------------ result card
+    let card_w = 296.0;
+    let card_h = 200.0;
+    let ccx = lw - margin - card_w;
+    let ccy = margin - 8.0;
+    let raised = Material::SurfaceRaised.fill(acc, 0.0);
+    let card_fill = mix([raised[0], raised[1], raised[2]], acc, if result_active { 0.06 } else { 0.0 });
+    d.rect(ccx, ccy, card_w, card_h, RADIUS_LG, rgba(card_fill, 1.0));
+    let pick_color = ui.wheel_result_color;
+    let dot_col = if let Some(c) = pick_color.filter(|_| result_active) {
+        rgba(c, 1.0)
+    } else if result_active {
+        rgba(acc, 1.0)
+    } else {
+        [muted[0], muted[1], muted[2], 1.0]
+    };
+    d.rect(ccx + SP_XL, ccy + SP_XL + 2.0, 8.0, 8.0, 4.0, dot_col);
+    let card_label = if cjk { "本次抽中" } else { "CURRENT PICK" };
+    d.text_at(card_label, ccx + SP_XL + 16.0, ccy + SP_XL + 6.0, TYPE_SUBTITLE, FontStyle::Regular, soft, Align::Left);
+
+    let center_x = ccx + card_w * 0.5;
+    let center_y = ccy + 104.0;
+    let result_label = ui.wheel_result.clone().unwrap_or_else(|| "?".to_string());
+    let max_w = card_w - SP_XL * 2.0;
+    let big_text = result_label.clone();
+    let mut big_px = if result_label == "?" { 86.0 } else { 60.0 };
+    let big_color: [f32; 4];
+    let px_final: f32;
+    if result_label == "?" {
+        big_color = [muted[0], muted[1], muted[2], 0.9];
+        px_final = 86.0;
+    } else {
+        let w_at = d.measure(&result_label, big_px, FontStyle::Bold, -0.02);
+        if w_at > max_w {
+            big_px = (big_px * max_w / w_at).max(22.0);
+        }
+        let sector = pick_color.unwrap_or(acc);
+        if rolling {
+            let pulse = if ui.reduced_motion { 0.0 } else { 0.10 * (ui.time * 22.0).sin() };
+            let k = 0.90 + pulse;
+            big_color = [(sector[0] * k).min(1.0), (sector[1] * k).min(1.0), (sector[2] * k).min(1.0), 1.0];
+            px_final = big_px;
+        } else {
+            big_color = [sector[0], sector[1], sector[2], 1.0];
+            px_final = big_px * ui.pop_scale;
+        }
+    }
+    let big_top = d.text.centered_top(&big_text, px_final * s, FontStyle::Bold, center_y * s);
+    d.text.text_tracked(&big_text, center_x * s, big_top, px_final * s, FontStyle::Bold, big_color, Align::Center, -0.02);
+
+    let (status, status_color) = if rolling {
+        (if cjk { "正在抽取，请稍候…".to_string() } else { "Drawing...".to_string() }, [0.98, 0.93, 0.84, 1.0])
+    } else if settled {
+        (if cjk { format!("恭喜！{} 被选中", result_label) } else { format!("{} selected!", result_label) }, acc_ink)
+    } else {
+        (if cjk { "准备好了吗？点击下方按钮开始".to_string() } else { "Ready? Click Start below".to_string() }, soft)
+    };
+    d.text_at(&status, center_x, ccy + 176.0, TYPE_LABEL, FontStyle::Regular, status_color, Align::Center);
+
+    // ---------------------------------------------------------- wheel scene
+    draw_wheel_scene(d);
+
+    // --------------------------------------------------- board/wheel switch
+    // top-right corner, below the result card: a two-segment segmented button
+    {
+        let h = 38.0;
+        let board_label = cjk.then(|| "数字格").unwrap_or("Numbers").to_string();
+        let wheel_label = if cjk { "轮盘" } else { "Wheel" };
+        let seg_w = |d: &mut DrawUi, l: &str| -> f32 { d.measure(l, TYPE_LABEL, FontStyle::Bold, 0.0) + 20.0 + SP_LG + 8.0 };
+        let wb = d.measure(&board_label, TYPE_LABEL, FontStyle::Bold, 0.0) + 18.0 + 4.0 + 12.0 + SP_MD * 2.0;
+        let ww = d.measure(wheel_label, TYPE_LABEL, FontStyle::Bold, 0.0) + 18.0 + 4.0 + 12.0 + SP_MD * 2.0;
+        let _ = seg_w;
+        let total = wb + ww + 8.0;
+        let x0 = lw - margin - total;
+        let y0 = ccy + card_h + SP_MD;
+        let hov = d.hover_amount(UiAction::ToggleMode);
+        let prs = d.press_amount(UiAction::ToggleMode);
+        let lift = design::lift(hov, prs);
+        d.rect(x0, y0, total, h, RADIUS_FULL, Material::Surface.fill(acc, lift));
+        let ac = Material::AccentContainer.fill(acc, 0.0);
+        let ac_ink = Material::AccentContainer.ink(acc, 0.0);
+        let seg_x = x0 + 4.0 + wb;
+        d.rect(seg_x, y0 + 4.0, ww, h - 8.0, (h - 8.0) * 0.5, ac);
+        // numbers segment: grid icon + label
+        let bw = d.measure(&board_label, TYPE_LABEL, FontStyle::Bold, 0.0);
+        let bstart = x0 + 4.0 + (wb - (18.0 + 4.0 + bw)) * 0.5;
+        d.icon(Icon::Grid, bstart + 9.0, y0 + h * 0.5, 18.0, [soft[0], soft[1], soft[2], 0.9]);
+        d.text_at(&board_label, bstart + 22.0, y0 + h * 0.5, TYPE_LABEL, FontStyle::Bold, soft, Align::Left);
+        // wheel segment: wheel icon + label on the accent container
+        let ww2 = d.measure(wheel_label, TYPE_LABEL, FontStyle::Bold, 0.0);
+        let wstart = seg_x + (ww - (18.0 + 4.0 + ww2)) * 0.5;
+        d.icon(Icon::Wheel, wstart + 9.0, y0 + h * 0.5, 18.0, ac_ink);
+        d.text_at(wheel_label, wstart + 22.0, y0 + h * 0.5, TYPE_LABEL, FontStyle::Bold, ac_ink, Align::Left);
+        if d.focused(UiAction::ToggleMode) {
+            focus_ring(d, x0, y0, total, h, h * 0.5);
+        }
+        hits.push((UiAction::ToggleMode, [x0, y0, total, h]));
+    }
+
+    // ---------------------------------------------------------- options card
+    let card_pad = CARD_PAD + 2.0;
+    let chip_h = CTRL_CHIP;
+    let chip_gap = SP_SM - 2.0;
+    let btn_h = CTRL_PRIMARY;
+    let sec_h = CTRL_SECONDARY;
+    let round_h = 42.0;
+    let row_gap = GROUP_GAP;
+    let gap_btn = GUTTER;
+
+    let key_label = if cjk { "空格" } else { "SPACE" };
+    let main_ready = if cjk { "开始抽取" } else { "START DRAW" };
+    let main_again = if cjk { "再抽一次" } else { "DRAW AGAIN" };
+    let roll_main = if cjk { "正在抽取" } else { "DRAWING" };
+    let main_rolling_w = format!("{}...", roll_main);
+    let sub_commit = if cjk { "点击立即揭晓" } else { "click to reveal" };
+    let reset_label = if cjk { "复位视角" } else { "Reset view" };
+    let quit_label = if cjk { "退出" } else { "Quit" };
+    let restore_label = if cjk { "还原本轮" } else { "Restore round" };
+    let key_w = d.measure(key_label, TYPE_CAPTION, FontStyle::Bold, 0.06) + SP_XL;
+    let w_main_show = d.measure(main_ready, TYPE_SUBTITLE, FontStyle::Bold, 0.0).max(d.measure(main_again, TYPE_SUBTITLE, FontStyle::Bold, 0.0));
+    let w_main_roll = d.measure(&main_rolling_w, TYPE_SUBTITLE, FontStyle::Bold, 0.0);
+    let w_sub_commit = d.measure(sub_commit, TYPE_LABEL, FontStyle::Regular, 0.0);
+    let icon_slot = 24.0 + SP_SM;
+    let pad_x = SP_XL;
+    let draw_w = if rolling {
+        pad_x + 10.0 + SP_MD + w_main_roll + SP_MD + w_sub_commit + pad_x
+    } else {
+        pad_x + icon_slot + w_main_show + SP_SM + key_w + pad_x
+    };
+    let sec_pad = SP_XL;
+    let icon_w = 18.0 + SP_SM;
+    let restore_nat_w = d.measure(restore_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + sec_pad * 2.0;
+    let reset_nat_w = d.measure(reset_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + sec_pad * 2.0;
+    let quit_nat_w = d.measure(quit_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + 2.0 * sec_pad;
+    let action_row_nat_w = draw_w + gap_btn * 3.0 + restore_nat_w + reset_nat_w + quit_nat_w;
+
+    let r_label = if cjk { "选项" } else { "OPTIONS" };
+    let r_label_w = d.measure(r_label, TYPE_CAPTION, FontStyle::Bold, 0.05);
+    let row_w = lw - margin * 2.0;
+    let inner_max = (row_w - card_pad * 2.0).max(160.0);
+    let edit_label = if cjk { "编辑选项" } else { "Edit" };
+    let ptr_label = if cjk { "指示样式" } else { "Pointer" };
+    let chip_edit_w = 20.0 + d.measure(edit_label, TYPE_LABEL, FontStyle::Bold, 0.02) + SP_XL + 4.0;
+    let chip_ptr_w = 20.0 + d.measure(ptr_label, TYPE_LABEL, FontStyle::Bold, 0.02) + SP_XL + 4.0;
+    let row1_w = 22.0 + r_label_w + SP_LG + chip_edit_w + chip_gap + chip_ptr_w;
+
+    let mut chip_ws: Vec<f32> = Vec::with_capacity(n);
+    for o in ui.wheel_options.iter() {
+        let w = d.measure(&o.label, TYPE_LABEL, FontStyle::Bold, 0.02);
+        let ww = if o.weight > 1 { SP_XS + 26.0 } else { 0.0 };
+        chip_ws.push((w + SP_LG + 20.0 + ww).min(inner_max));
+    }
+    let chips_wrap = |max_inner: f32| -> (f32, usize) {
+        let mut rows: Vec<f32> = Vec::new();
+        let mut cur = 0.0f32;
+        for &wch in &chip_ws {
+            let next = if cur == 0.0 { wch } else { cur + chip_gap + wch };
+            if cur > 0.0 && next > max_inner {
+                rows.push(cur);
+                cur = wch;
+            } else {
+                cur = next;
+            }
+        }
+        rows.push(cur);
+        (rows.iter().copied().fold(0.0, f32::max), rows.len())
+    };
+    let (chips_natural_w, _) = chips_wrap(1e6);
+    let (chips_row_w, _chips_rows) = if chips_natural_w <= inner_max {
+        (chips_natural_w, 1usize)
+    } else {
+        chips_wrap(row1_w.min(inner_max))
+    };
+
+    let drawn_n = ui.wheel_drawn.iter().filter(|d| **d).count();
+    let remaining = n.saturating_sub(drawn_n);
+    let round_complete = ui.no_repeat && remaining == 0;
+    let round_label = if !ui.no_repeat {
+        if cjk { "不重复已关闭，可重复抽中".to_string() } else { "Repeats allowed".to_string() }
+    } else if round_complete {
+        if cjk { "本轮已抽完，下一抽开始新一轮".to_string() } else { "Round complete · next draw starts a new round".to_string() }
+    } else if cjk {
+        format!("本轮剩余 {} / {} · 已抽 {}", remaining, n, drawn_n)
+    } else {
+        format!("{} of {} left · {} drawn", remaining, n, drawn_n)
+    };
+    let round_active = round_complete;
+    let round_material = if round_active { Material::AccentContainer } else { Material::Surface };
+
+    let prefs_label = if cjk { "偏好设置" } else { "Preferences" };
+    let active_cnt = (ui.no_repeat as u8) + (ui.reduced_motion as u8) + (ui.accent_on as u8);
+    let badge = format!("{active_cnt}/3");
+    let prefs_label_w = d.measure(prefs_label, TYPE_SUBTITLE, FontStyle::Bold, 0.0);
+    let badge_w_full = d.measure(&badge, TYPE_CAPTION, FontStyle::Bold, 0.0) + 16.0;
+    let prefs_btn_w = SP_XL + 18.0 + SP_SM + prefs_label_w + SP_MD + badge_w_full + SP_MD;
+    let round_long_w = d.measure(&round_label, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
+
+    let dock_top = dock_fit_off.card.map_or(0.0, |c| c[1]);
+    let dock_scroll = (margin * 0.5 - dock_top).max(0.0) + ui.dock_scroll.max(0.0);
+
+    let status_min_w = round_long_w + GUTTER + prefs_btn_w;
+    let mut inner_w = row1_w.max(chips_row_w).min(inner_max);
+    let status_side_min = (lw - status_min_w) * 0.5;
+    let status_long_fits = status_side_min >= margin.min(16.0);
+    if status_long_fits {
+        inner_w = inner_w.max(status_min_w - card_pad * 2.0);
+    }
+    let r_card_w = inner_w + card_pad * 2.0;
+    let (round_label, prefs_label, prefs_btn_w) = if status_long_fits {
+        (round_label, prefs_label.to_string(), prefs_btn_w)
+    } else {
+        let short_launch = SP_XL + 18.0 + SP_MD + badge_w_full + SP_MD;
+        let short_round = if !ui.no_repeat {
+            if cjk { "可重复抽中".to_string() } else { "Repeats".to_string() }
+        } else if round_complete {
+            if cjk { "本轮已抽完".to_string() } else { "Round done".to_string() }
+        } else if cjk {
+            format!("剩余 {} / {}", remaining, n)
+        } else {
+            format!("{} / {} left", remaining, n)
+        };
+        let short_w = d.measure(&short_round, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
+        if short_w + GUTTER + short_launch <= r_card_w + 0.5 {
+            (short_round, String::new(), short_launch)
+        } else {
+            (round_label, prefs_label.to_string(), prefs_btn_w)
+        }
+    };
+    let round_w = d.measure(&round_label, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
+
+    let hist_label = if cjk { "最近抽中" } else { "RECENT" };
+    let hist_label_w = d.measure(hist_label, TYPE_CAPTION, FontStyle::Bold, 0.05);
+    let hist_lead_w = 20.0 + hist_label_w + SP_MD;
+    let hist_gap = SP_SM;
+    let hist_has = !ui.wheel_history.is_empty();
+
+    let stack_w = r_card_w;
+    let action_wraps = action_row_nat_w > stack_w + 0.5;
+    let stack_left = (lw - stack_w) * 0.5;
+    let r_card_h = card_pad + 10.0 + STEPPER_H + SP_MD * 0.5 + chip_h + 10.0 + card_pad;
+
+    let btn_y = lh - margin - btn_h + dock_scroll;
+    let mut cursor = btn_y;
+    let sec_row_y = if action_wraps { btn_y - row_gap - sec_h } else { btn_y + (btn_h - sec_h) * 0.5 };
+    if action_wraps {
+        cursor = sec_row_y;
+    }
+    let status_y = cursor - row_gap - round_h;
+    cursor = status_y;
+    let launcher_x = (stack_left + stack_w - prefs_btn_w).max(stack_left + round_w + GUTTER);
+    let launcher_w = stack_left + stack_w - launcher_x;
+    let hist_bottom = cursor - row_gap;
+    let hist_row_y = hist_bottom - chip_h * 0.5;
+    let card_bottom = if hist_bottom > 0.0 { hist_bottom - chip_h - row_gap } else { cursor - row_gap };
+    let bar_y = card_bottom - r_card_h;
+    let bar_x = stack_left;
+    let btn_x0 = stack_left;
+    let r_card_fill = Material::SurfaceRaised.fill(acc, 0.0);
+    d.rect(bar_x, bar_y, r_card_w, r_card_h, RADIUS_LG, [r_card_fill[0], r_card_fill[1], r_card_fill[2], 1.0]);
+    #[cfg(test)]
+    if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
+        out.dock_top = bar_y;
+        out.card = Some([bar_x, bar_y, r_card_w, r_card_h]);
+        out.stack_w = stack_w;
+        out.stack_left = stack_left;
+        out.hist_row = Some([stack_left, hist_row_y - chip_h * 0.5, stack_w, chip_h]);
+    }
+
+    // ---- options card rows ------------------------------------------------
+    let row_cy = bar_y + card_pad + 10.0 + STEPPER_H * 0.5;
+    let mut x = bar_x + card_pad;
+    d.icon(Icon::Tune, x + 9.0, row_cy, 18.0, [muted[0], muted[1], muted[2], 1.0]);
+    d.text_tr(r_label, x + 22.0, row_cy, TYPE_CAPTION, FontStyle::Bold, muted, Align::Left, 0.05);
+    x += 22.0 + r_label_w + SP_LG;
+    // edit chip
+    {
+        let action = UiAction::EditOptions;
+        let hov = d.hover_amount(action);
+        let prs = d.press_amount(action);
+        let lift = design::lift(hov, prs);
+        let open = ui.wheel_edit_open;
+        let material = if open { Material::AccentContainer } else { Material::Surface };
+        let inset = prs * 1.2;
+        let cy0 = row_cy - STEPPER_H * 0.5;
+        d.rect(x + inset, cy0 + inset, chip_edit_w - inset * 2.0, STEPPER_H - inset * 2.0, STEPPER_H * 0.5, material.fill(acc, lift));
+        let ink = material.ink(acc, lift);
+        d.icon(Icon::Plus, x + 4.0 + 10.0, row_cy, 16.0, [ink[0], ink[1], ink[2], 0.95]);
+        d.text_tr(edit_label, x + 20.0, row_cy, TYPE_LABEL, FontStyle::Bold, ink, Align::Left, 0.02);
+        if d.focused(action) {
+            focus_ring(d, x, cy0, chip_edit_w, STEPPER_H, STEPPER_H * 0.5);
+        }
+        hits.push((action, [x, cy0, chip_edit_w, STEPPER_H]));
+    }
+    x += chip_edit_w + chip_gap;
+    // pointer style chip
+    {
+        let action = UiAction::CyclePointer;
+        let hov = d.hover_amount(action);
+        let prs = d.press_amount(action);
+        let lift = design::lift(hov, prs);
+        let inset = prs * 1.2;
+        let cy0 = row_cy - STEPPER_H * 0.5;
+        let fill = Material::Surface.fill(acc, lift);
+        let ink = Material::Surface.ink(acc, lift);
+        d.rect(x + inset, cy0 + inset, chip_ptr_w - inset * 2.0, STEPPER_H - inset * 2.0, STEPPER_H * 0.5, fill);
+        let icon = match ui.pointer_style {
+            PointerStyle::Vinnete => Icon::PointerFade,
+            PointerStyle::Cone => Icon::PointerCone,
+        };
+        d.icon(icon, x + 4.0 + 10.0, row_cy, 16.0, [ink[0], ink[1], ink[2], 0.95]);
+        let ptr_name = ui.pointer_style.label(cjk);
+        d.text_tr(ptr_name, x + 20.0, row_cy, TYPE_LABEL, FontStyle::Bold, ink, Align::Left, 0.02);
+        let _ = ptr_label;
+        if d.focused(action) {
+            focus_ring(d, x, cy0, chip_ptr_w, STEPPER_H, STEPPER_H * 0.5);
+        }
+        hits.push((action, [x, cy0, chip_ptr_w, STEPPER_H]));
+    }
+
+    // option chips: colour swatch + label (+ weight badge when > 1)
+    let chips_y = bar_y + card_pad + 10.0 + STEPPER_H + SP_MD * 0.5;
+    let chips_base_x = bar_x + card_pad;
+    let chips_max_x = bar_x + r_card_w - card_pad + 0.01;
+    let mut cxp = chips_base_x;
+    let mut crow = 0usize;
+    let result_now = ui.wheel_result.as_deref();
+    for (i, o) in ui.wheel_options.iter().enumerate() {
+        let wch = chip_ws[i];
+        if cxp > chips_base_x && cxp + wch > chips_max_x {
+            cxp = chips_base_x;
+            crow += 1;
+        }
+        let cy0 = chips_y + crow as f32 * (chip_h + SP_SM);
+        let action = UiAction::WheelChip(i);
+        let hov = d.hover_amount(action);
+        let prs = d.press_amount(action);
+        let lift = design::lift(hov, prs);
+        let inset = prs * 1.2;
+        let drawn = ui.no_repeat && ui.wheel_drawn.get(i).copied().unwrap_or(false);
+        let active = (settled || rolling) && result_now == Some(o.label.as_str());
+        let material = if active { Material::AccentContainer } else { Material::Surface };
+        let mut fill = material.fill(acc, lift);
+        if drawn && !active {
+            fill = [fill[0] * 0.72, fill[1] * 0.72, fill[2] * 0.72, 0.80];
+        }
+        d.rect(cxp + inset, cy0 + inset, wch - inset * 2.0, chip_h - inset * 2.0, chip_h * 0.5, fill);
+        let ink = material.ink(acc, lift);
+        let sw = sector_color_for(ui, i);
+        let sw_col = if drawn && !active { dimmed_swatch(sw) } else { sw };
+        let sw_r = 5.0;
+        let sw_cx = cxp + SP_LG + sw_r;
+        d.rect(sw_cx - sw_r, cy0 + chip_h * 0.5 - sw_r, sw_r * 2.0, sw_r * 2.0, sw_r, [sw_col[0], sw_col[1], sw_col[2], 1.0]);
+        let ink_a = if drawn && !active { 0.55 } else { ink[3] };
+        d.text_tr(&o.label, cxp + SP_LG + sw_r * 2.0 + 6.0, cy0 + chip_h * 0.5, TYPE_LABEL, FontStyle::Bold, [ink[0], ink[1], ink[2], ink_a], Align::Left, 0.02);
+        if o.weight > 1 {
+            let bx = cxp + wch - SP_LG - 26.0;
+            let bh = 18.0;
+            let bfill = mix(SURF_HIGH, acc, if active { 0.30 } else { 0.16 });
+            d.rect(bx, cy0 + chip_h * 0.5 - bh * 0.5, 26.0, bh, bh * 0.5, [bfill[0], bfill[1], bfill[2], 1.0]);
+            let wt = format!("x{}", o.weight);
+            d.text_at(&wt, bx + 13.0, cy0 + chip_h * 0.5, TYPE_MICRO, FontStyle::Bold, [ink[0], ink[1], ink[2], ink_a], Align::Center);
+        }
+        if d.focused(action) {
+            focus_ring(d, cxp, cy0, wch, chip_h, chip_h * 0.5);
+        }
+        hits.push((action, [cxp, cy0, wch, chip_h]));
+        cxp += wch + chip_gap;
+    }
+
+    // ---- status row -----------------------------------------------------
+    let pill_fill = round_material.fill(acc, 0.0);
+    d.rect(stack_left, status_y, round_w, round_h, RADIUS_FULL, pill_fill);
+    #[cfg(test)]
+    if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
+        out.round_pill = Some([stack_left, status_y, round_w, round_h]);
+        out.prefs_pill = Some([launcher_x, status_y, launcher_w, round_h]);
+    }
+    d.text_at(&round_label, stack_left + round_w * 0.5, status_y + round_h * 0.5, TYPE_LABEL, FontStyle::Bold, round_material.ink(acc, 0.0), Align::Center);
+    let prefs_focused = d.focused(UiAction::TogglePrefs);
+    draw_launcher_pill(d, hits, launcher_x, status_y, launcher_w, round_h, &prefs_label, &badge, prefs_focused);
+
+    // ---- action row ------------------------------------------------------
+    let roll_dots = 1 + ((ui.time - ui.status_time) * 3.0).clamp(0.0, 9.0).floor() as usize % 3;
+    let main_rolling = format!("{}{}", roll_main, ".".repeat(roll_dots));
+    let draw_hover = d.hover_amount(UiAction::Draw);
+    let draw_press = d.press_amount(UiAction::Draw);
+    let draw_lift = design::lift(draw_hover, draw_press);
+    let on_accent = ON_ACCENT;
+    let draw_focused = d.focused(UiAction::Draw);
+    let draw_full_w = stack_w;
+    let sec_inner = (stack_w - card_pad * 2.0).max(0.0);
+    let (restore_w, reset_w, quit_w) = if action_wraps {
+        let cap = (sec_inner - gap_btn * 2.0) / 3.0;
+        let nat_sum = restore_nat_w + gap_btn + reset_nat_w + gap_btn + quit_nat_w;
+        if restore_nat_w.max(reset_nat_w).max(quit_nat_w) <= cap {
+            (cap, cap, cap)
+        } else if nat_sum > sec_inner {
+            let room = sec_inner - gap_btn * 2.0;
+            let k = (room / (restore_nat_w + reset_nat_w + quit_nat_w)).max(0.0);
+            (restore_nat_w * k, reset_nat_w * k, quit_nat_w * k)
+        } else {
+            (restore_nat_w, reset_nat_w, quit_nat_w)
+        }
+    } else {
+        (restore_nat_w, reset_nat_w, quit_nat_w)
+    };
+    let sec_row_x0 = if action_wraps {
+        let total = restore_w + gap_btn + reset_w + gap_btn + quit_w;
+        stack_left + card_pad + ((stack_w - card_pad * 2.0) - total).max(0.0) * 0.5
+    } else {
+        stack_left + (stack_w - (restore_w + gap_btn + reset_w + gap_btn + quit_w)).max(0.0) * 0.5
+    };
+    #[cfg(test)]
+    if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
+        out.action_row = Some([btn_x0, btn_y, draw_full_w, btn_h]);
+        out.sec_row = Some([sec_row_x0, sec_row_y, stack_w, sec_h]);
+        out.actions_wrap = action_wraps;
+    }
+    draw_primary_button(d, hits, UiAction::Draw, btn_x0, btn_y, draw_full_w, btn_h, draw_hover, draw_press, draw_focused, |d, ox, cy0| {
+        if rolling {
+            let dot_pulse = 0.55 + 0.45 * (ui.time * 9.0).sin().abs();
+            d.rect(ox + pad_x, cy0 - 5.0, 10.0, 10.0, 5.0, [on_accent[0], on_accent[1], on_accent[2], dot_pulse]);
+            let main_x = ox + pad_x + 10.0 + SP_MD;
+            d.text_at(&main_rolling, main_x, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
+            let sub_col = [on_accent[0] + 0.10 * (1.0 - draw_hover), on_accent[1] + 0.10 * (1.0 - draw_hover), on_accent[2] + 0.10 * (1.0 - draw_hover), 1.0];
+            d.text_at(sub_commit, main_x + w_main_roll + SP_MD, cy0, TYPE_LABEL, FontStyle::Regular, sub_col, Align::Left);
+        } else {
+            let label = if round_complete && ui.no_repeat {
+                if cjk { "新一轮" } else { "NEW ROUND" }
+            } else if settled {
+                main_again
+            } else {
+                main_ready
+            };
+            d.icon(Icon::Play, ox + pad_x + 9.0, cy0, 20.0, on_accent);
+            let label_w = d.measure(label, TYPE_SUBTITLE, FontStyle::Bold, 0.0);
+            let label_end = ox + pad_x + icon_slot + label_w;
+            let key_h = CTRL_BADGE + 4.0;
+            let key_x = ox + draw_full_w - pad_x * 0.5 - key_w;
+            let show_key = key_x >= label_end + SP_SM - 0.5;
+            if show_key {
+                d.text_at(label, ox + pad_x + icon_slot, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
+                d.rect(key_x, cy0 - key_h * 0.5, key_w, key_h, key_h * 0.5, [on_accent[0], on_accent[1], on_accent[2], 0.20 + 0.12 * draw_lift]);
+                d.text_tr(key_label, key_x + key_w * 0.5, cy0, TYPE_CAPTION, FontStyle::Bold, on_accent, Align::Center, 0.06);
+            } else {
+                d.text_at(label, ox + (draw_full_w - label_w) * 0.5, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
+            }
+        }
+    });
+    let restore_x = sec_row_x0;
+    let reset_x = restore_x + restore_w + gap_btn;
+    let quit_x = reset_x + reset_w + gap_btn;
+    let restore_enabled = ui.no_repeat && (remaining < n || round_complete);
+    draw_secondary_icon(d, hits, UiAction::ResetRound, Icon::Undo, restore_label, restore_x, sec_row_y, restore_w, sec_h, false, restore_enabled);
+    draw_secondary_icon(d, hits, UiAction::ResetCamera, Icon::Refresh, reset_label, reset_x, sec_row_y, reset_w, sec_h, false, true);
+    draw_secondary_icon(d, hits, UiAction::Quit, Icon::Quit, quit_label, quit_x, sec_row_y, quit_w, sec_h, true, true);
+
+    // ----------------------------------------------------------- history
+    let hist_x = stack_left;
+    let hist_row_right = stack_left + stack_w;
+    d.icon(Icon::Check, hist_x + 8.0, hist_row_y, 16.0, muted);
+    d.text_tr(hist_label, hist_x + 20.0, hist_row_y, TYPE_CAPTION, FontStyle::Bold, muted, Align::Left, 0.05);
+    let chips_x = hist_x + hist_lead_w;
+    if !hist_has {
+        let empty = if cjk { "暂无记录" } else { "No draws yet" };
+        d.text_at(empty, chips_x, hist_row_y, TYPE_BODY, FontStyle::Regular, muted, Align::Left);
+    } else {
+        let avail = (hist_row_right - chips_x).max(0.0);
+        let pop = 1.0 + (ui.pop_scale - 1.0) * 0.6;
+        let mut hx = chips_x;
+        for (k, label) in ui.wheel_history.iter().take(6).enumerate() {
+            let scale = if k == 0 { pop } else { 1.0 };
+            let cw = (d.measure(label, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_LG * 2.0).min(150.0) * scale;
+            let ch = chip_h * scale;
+            if hx + cw > chips_x + avail + 0.5 && k > 0 {
+                break;
+            }
+            let y = hist_row_y - ch * 0.5;
+            let material = if k == 0 { Material::AccentContainer } else { Material::Surface };
+            d.rect(hx, y, cw, ch, ch * 0.5, material.fill(acc, 0.0));
+            d.text_at(label, hx + cw * 0.5, hist_row_y, TYPE_LABEL, FontStyle::Bold, material.ink(acc, 0.0), Align::Center);
+            hx += cw + hist_gap;
+        }
+    }
+
+    // --------------------------------------------------- modal overlays
+    if ui.prefs_t > 0.004 {
+        draw_prefs_sheet(d, hits, lw, lh);
+    } else if ui.wheel_edit_t > 0.004 {
+        draw_wheel_editor(d, hits, lw, lh);
+    }
+}
+
+/// Wheel option editor: a modal sheet listing every option with its colour
+/// swatch, a weight cycle button and a two-step delete button, plus the
+/// "add option" text box at the bottom.
+fn draw_wheel_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f32, lh: f32) {
+    let ui = d.ui;
+    let cjk = d.cjk;
+    let t = smooth01(ui.wheel_edit_t);
+    let sheet_w = 440.0_f32.min(lw - 24.0).max(300.0);
+    let row_h = 46.0;
+    let n = ui.wheel_options.len();
+    let header_h = 64.0;
+    let footer_h = 78.0;
+    let list_h = n as f32 * row_h;
+    let sheet_h = (header_h + list_h + footer_h + 8.0).min(lh - 24.0).max(260.0);
+    let sheet_x = (lw - sheet_w) * 0.5;
+    let sheet_y = (lh - sheet_h) * 0.5;
+    let yoff = (1.0 - t) * 14.0;
+    let sx = sheet_x;
+    let sy0 = sheet_y + yoff;
+    // scrim; clicking outside closes the editor
+    d.rect(0.0, 0.0, lw, lh, 0.0, [0.0, 0.0, 0.0, SCRIM_ALPHA * t]);
+    hits.push((UiAction::WheelEditClose, [0.0, 0.0, lw, lh]));
+    ui.sheet_rect.set(Some([sx, sy0, sheet_w, sheet_h]));
+    let fill = Material::SurfaceRaised.fill(d.acc, 0.0);
+    d.rect(sx, sy0, sheet_w, sheet_h, RADIUS_XL, [fill[0], fill[1], fill[2], t]);
+    hits.push((UiAction::WheelEditClose, [sx, sy0, sheet_w, sheet_h]));
+
+    let px0 = sx + SP_XL;
+    let inner_w = sheet_w - SP_XL * 2.0;
+    // header
+    let head_cy = sy0 + 30.0;
+    d.text_at(if cjk { "编辑选项" } else { "Edit options" }, px0, head_cy, TYPE_TITLE, FontStyle::Bold, [INK_PRIMARY[0], INK_PRIMARY[1], INK_PRIMARY[2], t], Align::Left);
+    let done = if cjk { "完成" } else { "Done" };
+    let done_w = d.measure(done, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
+    let done_x = sx + sheet_w - SP_XL - done_w;
+    let done_y = head_cy - 17.0;
+    {
+        let hov = if d.ui.hovered == Some(UiAction::WheelEditClose) { d.ui.hover_t } else { 0.0 };
+        let prs = if d.ui.pressed == Some(UiAction::WheelEditClose) { d.ui.press_t } else { 0.0 };
+        let f = Material::AccentContainer.fill(d.acc, hov * 0.6 + prs);
+        d.rect(done_x, done_y, done_w, 34.0, 17.0, [f[0], f[1], f[2], t]);
+        let ink = acc_ink_text(d.acc);
+        d.text_at(done, done_x + done_w * 0.5, head_cy, TYPE_LABEL, FontStyle::Bold, [ink[0], ink[1], ink[2], t], Align::Center);
+        if d.focused(UiAction::WheelEditClose) {
+            focus_ring(d, done_x, done_y, done_w, 34.0, 17.0);
+        }
+        hits.push((UiAction::WheelEditClose, [done_x, done_y, done_w, 34.0]));
+    }
+    // column sub-header
+    let col_cy = sy0 + 54.0;
+    let col_ink = [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], t];
+    d.text_tr(if cjk { "选项" } else { "OPTION" }, px0 + 22.0, col_cy, TYPE_CAPTION, FontStyle::Bold, col_ink, Align::Left, 0.05);
+    let wpill = 56.0;
+    let del_w = 34.0;
+    let row_right = sx + sheet_w - SP_XL;
+    let wt_x = row_right - del_w - SP_SM - wpill;
+    if cjk {
+        d.text_tr("权重", wt_x + wpill * 0.5, col_cy, TYPE_CAPTION, FontStyle::Bold, col_ink, Align::Center, 0.05);
+    } else {
+        d.text_tr("ODDS", wt_x + wpill * 0.5, col_cy, TYPE_CAPTION, FontStyle::Bold, col_ink, Align::Center, 0.05);
+    }
+
+    // rows (clipped to the list area by a simple count limit on short sheets)
+    let list_top = sy0 + header_h;
+    let rows_fit = (((sheet_h - header_h - footer_h) / row_h).floor() as usize).clamp(1, n.max(1));
+    let scrolled = n.saturating_sub(rows_fit);
+    for (i, o) in ui.wheel_options.iter().enumerate().skip(scrolled) {
+        let ry = list_top + (i - scrolled) as f32 * row_h;
+        let rcy = ry + row_h * 0.5;
+        if rcy > sy0 + sheet_h - footer_h {
+            break;
+        }
+        // row surface: a tonal capsule inset in the sheet
+        let row_fill = Material::Surface.fill(d.acc, 0.0);
+        d.rect(px0, ry + 3.0, inner_w, row_h - 6.0, RADIUS_MD, [row_fill[0], row_fill[1], row_fill[2], 0.55 * t]);
+        // swatch
+        let sw = sector_color_for(ui, i);
+        let drawn = ui.no_repeat && ui.wheel_drawn.get(i).copied().unwrap_or(false);
+        let swc = if drawn { dimmed_swatch(sw) } else { sw };
+        let swr = 7.0;
+        d.rect(px0 + 12.0, rcy - swr, swr * 2.0, swr * 2.0, swr, [swc[0], swc[1], swc[2], t]);
+        // label (truncated to what fits between the swatch and weight button)
+        let label_max = (wt_x - (px0 + 12.0 + swr * 2.0 + SP_SM)) - SP_SM;
+        let mut label = o.label.clone();
+        let mut px = TYPE_SUBTITLE;
+        let wl = d.measure(&label, px, FontStyle::Bold, 0.0);
+        if wl > label_max {
+            px = (px * label_max / wl).max(9.0);
+        }
+        let _ = &mut label;
+        d.text_at(&label, px0 + 12.0 + swr * 2.0 + SP_SM, rcy, px, FontStyle::Bold, [INK_PRIMARY[0], INK_PRIMARY[1], INK_PRIMARY[2], t], Align::Left);
+        // weight cycle button: "xN"
+        let wa = UiAction::WheelWeight(i);
+        let wh = if d.ui.hovered == Some(wa) { d.ui.hover_t } else { 0.0 };
+        let wp = if d.ui.pressed == Some(wa) { d.ui.press_t } else { 0.0 };
+        let wlft = design::lift(wh, wp);
+        let wfill = Material::Surface.fill(d.acc, wlft);
+        let wcy0 = rcy - 15.0;
+        d.rect(wt_x, wcy0, wpill, 30.0, 15.0, [wfill[0], wfill[1], wfill[2], t]);
+        let w_txt = format!("x{}", o.weight);
+        let wink: [f32; 3] = if o.weight > 1 { acc_ink_text(d.acc) } else { [INK_SECONDARY[0], INK_SECONDARY[1], INK_SECONDARY[2]] };
+        d.text_at(&w_txt, wt_x + wpill * 0.5, rcy, TYPE_LABEL, FontStyle::Bold, [wink[0], wink[1], wink[2], t], Align::Center);
+        if d.focused(wa) {
+            focus_ring(d, wt_x, wcy0, wpill, 30.0, 15.0);
+        }
+        hits.push((wa, [wt_x, wcy0, wpill, 30.0]));
+        // delete button: icon-only, turns danger-red while armed
+        let da = UiAction::WheelDelete(i);
+        let dh = if d.ui.hovered == Some(da) { d.ui.hover_t } else { 0.0 };
+        let dp = if d.ui.pressed == Some(da) { d.ui.press_t } else { 0.0 };
+        let dlft = design::lift(dh, dp);
+        let armed = ui.wheel_confirm_delete == Some(i);
+        let dx0 = row_right - del_w;
+        let dy0 = rcy - 15.0;
+        let can_delete = n > wheel::MIN_OPTIONS;
+        let dfill = if armed {
+            let k = 0.92 + 0.08 * dlft;
+            [DANGER[0] * k, DANGER[1] * k, DANGER[2] * k, t]
+        } else if can_delete {
+            let f = Material::Surface.fill(d.acc, dlft);
+            [f[0], f[1], f[2], t]
+        } else {
+            [SURF_CONTAINER[0], SURF_CONTAINER[1], SURF_CONTAINER[2], 0.6 * t]
+        };
+        d.rect(dx0, dy0, del_w, 30.0, 15.0, dfill);
+        let dink = if armed { [0.12, 0.05, 0.04, t] } else if can_delete { [INK_SECONDARY[0], INK_SECONDARY[1], INK_SECONDARY[2], 0.9 * t] } else { [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], 0.4 * t] };
+        d.icon(if armed { Icon::Check } else { Icon::Delete }, dx0 + del_w * 0.5, rcy, 17.0, dink);
+        if d.focused(da) && can_delete {
+            focus_ring(d, dx0, dy0, del_w, 30.0, 15.0);
+        }
+        if can_delete {
+            hits.push((da, [dx0, dy0, del_w, 30.0]));
+        }
+    }
+    if scrolled > 0 {
+        // a hint that older options sit above the visible rows
+        let hint = if cjk { format!("+{}", scrolled) } else { format!("+{}", scrolled) };
+        let _ = hint;
+    }
+
+    // footer: new-option text box + add button
+    let fy = sy0 + sheet_h - footer_h;
+    if cjk || true {
+        let box_h = 42.0;
+        let box_y = fy + 12.0;
+        let add_w = 64.0;
+        let box_w = inner_w - add_w - SP_SM;
+        let focused = ui.wheel_edit_row == usize::MAX;
+        let field_fill = if focused { rgba(accent_container(d.acc), t) } else { let c = Material::Recessed.fill(d.acc, 0.0); [c[0], c[1], c[2], t] };
+        d.rect(px0, box_y, box_w, box_h, RADIUS_XS, field_fill);
+        let ink = if focused { accent_damp(d.acc, t) } else { [INK_SECONDARY[0], INK_SECONDARY[1], INK_SECONDARY[2], 0.9 * t] };
+        let placeholder = if cjk { "输入新选项名称…" } else { "New option name…" };
+        let draft = ui.wheel_draft.clone();
+        let shown = if draft.is_empty() { placeholder } else { &draft };
+        let show_ink = if draft.is_empty() { [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], 0.8 * t] } else { ink };
+        d.text_at(shown, px0 + 14.0, box_y + box_h * 0.5, TYPE_SUBTITLE, if draft.is_empty() { FontStyle::Regular } else { FontStyle::Bold }, show_ink, Align::Left);
+        if focused {
+            let tw = if draft.is_empty() { 0.0 } else { d.measure(&draft, TYPE_SUBTITLE, FontStyle::Bold, 0.0) };
+            let cx_caret = px0 + 14.0 + tw + 2.0;
+            if (ui.time * 1.7).fract() < 0.62 {
+                d.rect(cx_caret, box_y + box_h * 0.5 - 9.0, 1.6, 18.0, 0.8, [d.acc[0], d.acc[1], d.acc[2], t]);
+            }
+            focus_ring(d, px0, box_y, box_w, box_h, RADIUS_XS);
+        }
+        // the text box swallows clicks (keyboard focus goes to it)
+        hits.push((UiAction::WheelEditFocus, [px0, box_y, box_w, box_h]));
+        let can_add = !wheel::normalize_label(&draft).is_empty() && n < wheel::MAX_OPTIONS;
+        let ax = px0 + box_w + SP_SM;
+        let ah = if d.ui.hovered == Some(UiAction::EditOptions) { d.ui.hover_t } else { 0.0 };
+        let ap = if d.ui.pressed == Some(UiAction::EditOptions) { d.ui.press_t } else { 0.0 };
+        let alift = design::lift(ah, ap);
+        let ab = Material::Accent.fill(d.acc, alift);
+        let ac = if can_add { d.acc } else { mix(SURF_HIGH, d.acc, 0.25) };
+        let _ = ab;
+        d.rect(ax, box_y, add_w, box_h, RADIUS_XS, if can_add { [ac[0], ac[1], ac[2], t] } else { [ac[0], ac[1], ac[2], 0.55 * t] });
+        let on_a = if can_add { [ON_ACCENT[0], ON_ACCENT[1], ON_ACCENT[2], t] } else { [ON_ACCENT[0], ON_ACCENT[1], ON_ACCENT[2], 0.45 * t] };
+        d.icon(Icon::Plus, ax + add_w * 0.5, box_y + box_h * 0.5, 20.0, on_a);
+        if d.focused(UiAction::WheelAdd) && can_add {
+            focus_ring(d, ax, box_y, add_w, box_h, RADIUS_XS);
+        }
+        if can_add {
+            hits.push((UiAction::WheelAdd, [ax, box_y, add_w, box_h]));
+        }
+    }
+    let _ = fy;
+}
+
+fn accent_damp(accent: [f32; 3], t: f32) -> [f32; 4] {
+    let c = design::accent_bright(accent);
+    [c[0], c[1], c[2], t]
+}
+
+/// Number editor (board mode): a compact modal sheet to type the range as a
+/// pair of text fields, with quick range presets.
+fn draw_number_editor(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f32, lh: f32) {
+    let ui = d.ui;
+    let cjk = d.cjk;
+    let t = smooth01(ui.num_edit_t);
+    let sheet_w = 380.0_f32.min(lw - 24.0).max(280.0);
+    let sheet_h = 268.0;
+    let sheet_x = (lw - sheet_w) * 0.5;
+    let sheet_y = (lh - sheet_h) * 0.5;
+    let sy0 = sheet_y + (1.0 - t) * 14.0;
+    let sx = sheet_x;
+    // scrim; clicks outside close the editor
+    d.rect(0.0, 0.0, lw, lh, 0.0, [0.0, 0.0, 0.0, SCRIM_ALPHA * t]);
+    hits.push((UiAction::NumberEditClose, [0.0, 0.0, lw, lh]));
+    ui.sheet_rect.set(Some([sx, sy0, sheet_w, sheet_h]));
+    let fill = Material::SurfaceRaised.fill(d.acc, 0.0);
+    d.rect(sx, sy0, sheet_w, sheet_h, RADIUS_XL, [fill[0], fill[1], fill[2], t]);
+    hits.push((UiAction::NumberEditClose, [sx, sy0, sheet_w, sheet_h]));
+    let px0 = sx + SP_XL;
+    let inner_w = sheet_w - SP_XL * 2.0;
+    let head_cy = sy0 + 30.0;
+    d.text_at(if cjk { "编辑号码范围" } else { "Edit number range" }, px0, head_cy, TYPE_TITLE, FontStyle::Bold, [INK_PRIMARY[0], INK_PRIMARY[1], INK_PRIMARY[2], t], Align::Left);
+    let done = if cjk { "完成" } else { "Done" };
+    let done_w = d.measure(done, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
+    let done_x = sx + sheet_w - SP_XL - done_w;
+    let done_y = head_cy - 17.0;
+    {
+        let hov = if d.ui.hovered == Some(UiAction::NumberEditClose) { d.ui.hover_t } else { 0.0 };
+        let prs = if d.ui.pressed == Some(UiAction::NumberEditClose) { d.ui.press_t } else { 0.0 };
+        let f = Material::AccentContainer.fill(d.acc, hov * 0.6 + prs);
+        d.rect(done_x, done_y, done_w, 34.0, 17.0, [f[0], f[1], f[2], t]);
+        let ink = acc_ink_text(d.acc);
+        d.text_at(done, done_x + done_w * 0.5, head_cy, TYPE_LABEL, FontStyle::Bold, [ink[0], ink[1], ink[2], t], Align::Center);
+        if d.focused(UiAction::NumberEditClose) {
+            focus_ring(d, done_x, done_y, done_w, 34.0, 17.0);
+        }
+        hits.push((UiAction::NumberEditClose, [done_x, done_y, done_w, 34.0]));
+    }
+    // two fields side by side
+    let field_y = sy0 + 64.0;
+    let field_h = 56.0;
+    let gap = SP_MD;
+    let fw = (inner_w - gap) * 0.5;
+    let drafts: [(&str, &str, u8); 2] = [
+        (if cjk { "起始号码" } else { "FROM" }, &ui.num_draft_min, 0),
+        (if cjk { "结束号码" } else { "TO" }, &ui.num_draft_max, 1),
+    ];
+    for (k, (cap, draft, idx)) in drafts.iter().enumerate() {
+        let fx = px0 + k as f32 * (fw + gap);
+        d.text_tr(cap, fx + 2.0, field_y - 12.0, TYPE_CAPTION, FontStyle::Bold, [design::INK_MUTED[0], design::INK_MUTED[1], design::INK_MUTED[2], t], Align::Left, 0.05);
+        let focused = ui.num_edit_field == *idx;
+        let ffill = if focused { rgba(accent_container(d.acc), t) } else { let c = Material::Recessed.fill(d.acc, 0.0); [c[0], c[1], c[2], t] };
+        d.rect(fx, field_y, fw, field_h, RADIUS_XS, ffill);
+        let ink = if focused { accent_damp(d.acc, t) } else { [INK_PRIMARY[0], INK_PRIMARY[1], INK_PRIMARY[2], t] };
+        let shown = if draft.is_empty() { "—".to_string() } else { (*draft).to_string() };
+        d.text_at(&shown, fx + fw * 0.5, field_y + field_h * 0.5, TYPE_TITLE, FontStyle::Bold, ink, Align::Center);
+        if focused {
+            focus_ring(d, fx, field_y, fw, field_h, RADIUS_XS);
+            let tw = if draft.is_empty() { 6.0 } else { d.measure(&shown, TYPE_TITLE, FontStyle::Bold, 0.0) };
+            if (ui.time * 1.7).fract() < 0.62 {
+                d.rect(fx + fw * 0.5 + tw * 0.5 + 3.0, field_y + field_h * 0.5 - 12.0, 1.8, 24.0, 0.9, [d.acc[0], d.acc[1], d.acc[2], t]);
+            }
+        }
+        hits.push((UiAction::NumField(*idx), [fx, field_y, fw, field_h]));
+    }
+    // quick presets: a row of chips
+    let chips_y = field_y + field_h + SP_LG;
+    let chip_h = CTRL_CHIP;
+    let chip_gap = SP_SM;
+    let mut cx = px0;
+    let presets: [(&str, usize, usize); 4] = [("1–10", 1, 10), ("1–36", 1, 36), ("1–100", 1, 100), ("1–999", 1, 999)];
+    for (label, a, b) in presets.iter() {
+        let w = d.measure(label, TYPE_LABEL, FontStyle::Bold, 0.02) + SP_LG + 12.0;
+        if cx + w > px0 + inner_w + 0.5 {
+            break;
+        }
+        let action = UiAction::NumPreset(*a, *b);
+        let hov = if d.ui.hovered == Some(action) { d.ui.hover_t } else { 0.0 };
+        let prs = if d.ui.pressed == Some(action) { d.ui.press_t } else { 0.0 };
+        draw_chip(d, hits, action, label, cx, chips_y, w, chip_h, false, hov, prs);
+        cx += w + chip_gap;
+    }
+    // apply button: the accent capsule
+    let ay = sy0 + sheet_h - SP_XL - 42.0;
+    let active = !ui.num_draft_min.is_empty() && !ui.num_draft_max.is_empty();
+    let ab = if active { Material::Accent.fill(d.acc, 0.0) } else { Material::Surface.fill(d.acc, 0.0) };
+    d.rect(px0, ay, inner_w, 42.0, 21.0, [ab[0], ab[1], ab[2], if active { t } else { 0.5 * t }]);
+    let apply_label = if cjk { "应用" } else { "Apply" };
+    let aink = if active { [ON_ACCENT[0], ON_ACCENT[1], ON_ACCENT[2], t] } else { [INK_MUTED[0], INK_MUTED[1], INK_MUTED[2], 0.6 * t] };
+    d.text_at(apply_label, px0 + inner_w * 0.5, ay + 21.0, TYPE_SUBTITLE, FontStyle::Bold, aink, Align::Center);
+    if active {
+        if d.focused(UiAction::NumApply) {
+            focus_ring(d, px0, ay, inner_w, 42.0, 21.0);
+        }
+        hits.push((UiAction::NumApply, [px0, ay, inner_w, 42.0]));
+    }
+    let _ = sheet_y;
 }
 
 
@@ -3920,12 +6588,6 @@ impl ApplicationHandler for App {
                 self.renderer = None;
                 event_loop.exit();
             }
-            WindowEvent::Resized(size) => {
-                self.touch_cancelled();
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.resize(size.width, size.height);
-                }
-            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale_factor = scale_factor as f32;
                 if let Some(window) = &self.window {
@@ -3935,217 +6597,7 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state != ElementState::Pressed || event.repeat {
-                    return;
-                }
-                if let Some(field) = self.edit_field {
-                    // typing into a range field: digits edit, Enter commits
-                    match &event.logical_key {
-                        Key::Named(NamedKey::Escape) => {
-                            self.edit_field = None;
-                            self.edit_buffer.clear();
-                        }
-                        Key::Named(NamedKey::Enter) => self.commit_edit(),
-                        Key::Named(NamedKey::Backspace) => {
-                            self.edit_buffer.pop();
-                            self.edit_fresh = false;
-                        }
-                        Key::Named(NamedKey::Tab) => {
-                            let next = if field == EditField::Min {
-                                EditField::Max
-                            } else {
-                                EditField::Min
-                            };
-                            self.commit_edit();
-                            self.begin_edit(next);
-                        }
-                        Key::Character(ch) => {
-                            for c in ch.chars() {
-                                self.edit_push_digit(c);
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if self.handle_key(&event.logical_key, event_loop) {
-                    // handled by keyboard focus navigation
-                } else {
-                    match &event.logical_key {
-                        Key::Named(NamedKey::Space) | Key::Named(NamedKey::Enter) => {
-                            // no focus: Space / Enter starts a draw as before
-                            self.request_draw();
-                        }
-                        Key::Named(NamedKey::Escape) => event_loop.exit(),
-                        Key::Character(ch) => {
-                            if ch.eq_ignore_ascii_case("r") {
-                                self.camera.reset();
-                            } else if ch.eq_ignore_ascii_case("q") {
-                                event_loop.exit();
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            WindowEvent::ModifiersChanged(modifiers) => {
-                self.shift_held = modifiers.state().shift_key();
-                self.key_mods = modifiers.state();
-            }
-            // A touchscreen often synthesises mouse events from its first
-            // finger. While a finger is down the touch state machine owns the
-            // interaction, so the synthetic mouse stream is ignored; the
-            // synthetic release that follows a touch is swallowed too, and
-            // cursor moves right after a touch are ignored so hover is calm.
-            WindowEvent::MouseInput { state, .. } if self.touch.active() => {
-                if state == ElementState::Pressed {
-                    self.swallow_mouse_release = true;
-                }
-            }
-            WindowEvent::MouseInput {
-                state: ElementState::Released,
-                ..
-            } if self.swallow_mouse_release => {
-                self.swallow_mouse_release = false;
-            }
-            WindowEvent::CursorMoved { .. }
-                if self.touch.active() || self.time - self.last_touch_time < 0.25 => {}
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => match state {
-                ElementState::Pressed => {
-                    let (lx, ly) = self.cursor_logical();
-                    let action = self.action_at(lx, ly);
-                    // a pointer click hands keyboard focus to the clicked control
-                    self.key_nav = false;
-                    self.focus = action.filter(|a| !a.is_stepper());
-                    if self.edit_field.is_some() {
-                        let keep_editing = matches!(
-                            (self.edit_field, action),
-                            (Some(EditField::Min), Some(UiAction::FocusMin))
-                                | (Some(EditField::Max), Some(UiAction::FocusMax))
-                        );
-                        if !keep_editing {
-                            self.commit_edit();
-                            if action.is_none() {
-                                // clicking the scene just closes the editor
-                                self.press_consumed = true;
-                                return;
-                            }
-                        }
-                    }
-                    match action {
-                        Some(a) => {
-                            self.pressed_action = Some(a);
-                            self.press_consumed = true;
-                            if a.is_stepper() {
-                                self.apply_step(a);
-                                self.repeat_at = self.time + 0.4;
-                            }
-                        }
-                        None => {
-                            self.pressed_action = None;
-                            if self.shift_held {
-                                // Shift+drag pans the board across the view
-                                self.press_consumed = true;
-                                self.camera.begin_pan(self.cursor_pos, self.time);
-                            } else {
-                                // Respond on pointer-down while a roll is running:
-                                // pressing the scene grabs the roll and lands it right
-                                // away. In the idle state a tap commits on release, so
-                                // dragging the camera away can cancel it.
-                                self.press_consumed = self.is_rolling();
-                                self.camera.begin_drag(self.cursor_pos, self.time);
-                                if self.press_consumed {
-                                    self.request_draw();
-                                }
-                            }
-                        }
-                    }
-                }
-                ElementState::Released => {
-                    if let Some(a) = self.pressed_action.take() {
-                        self.press_consumed = false;
-                        if !a.is_stepper() {
-                            let (lx, ly) = self.cursor_logical();
-                            if self.action_at(lx, ly) == Some(a) {
-                                self.activate(a, event_loop);
-                            }
-                        }
-                    } else if self.camera.end_pan() {
-                        self.press_consumed = false;
-                    } else {
-                        let was_drag = self.camera.end_drag(self.time, self.reduced_motion);
-                        let consumed = self.press_consumed;
-                        self.press_consumed = false;
-                        if !was_drag && !consumed {
-                            self.request_draw();
-                        }
-                    }
-                }
-            },
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Right,
-                ..
-            }
-            | WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Middle,
-                ..
-            } => {
-                let (lx, ly) = self.cursor_logical();
-                match state {
-                    ElementState::Pressed => {
-                        if self.action_at(lx, ly).is_none() {
-                            self.camera.begin_pan(self.cursor_pos, self.time);
-                        }
-                    }
-                    ElementState::Released => {
-                        self.camera.end_pan();
-                    }
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                let p = Vec2::new(position.x as f32, position.y as f32);
-                // any pointer movement hands the highlight back to the mouse
-                self.key_nav = false;
-                if self.camera.panning {
-                    let wpp = self.pan_world_per_px();
-                    self.camera.pan_to(p, self.time, wpp);
-                } else if self.camera.dragging {
-                    self.camera.drag_to(p, self.time);
-                }
-                self.cursor_pos = p;
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
-                };
-                if self.dock_overflow > 0.5 && self.dock_scroll > 0.0 {
-                    // the dock is taller than the window: wheel scrolls the
-                    // column up and down rather than zooming the board
-                    self.dock_scroll = (self.dock_scroll + dy * 40.0).clamp(0.0, self.dock_overflow);
-                } else {
-                    self.camera.zoom_by(dy);
-                }
-            }
-            WindowEvent::Touch(touch) => {
-                // Pen and finger both arrive here (winit promotes pen to
-                // Touch); a mouse never does. All dragging, orbiting, panning,
-                // zooming and tapping is handled by the touch state machine.
-                let pos = Vec2::new(touch.location.x as f32, touch.location.y as f32);
-                match touch.phase {
-                    TouchPhase::Started => self.touch_started(touch.id, pos),
-                    TouchPhase::Moved => self.touch_moved(touch.id, pos),
-                    TouchPhase::Ended => self.touch_ended(touch.id, event_loop),
-                    TouchPhase::Cancelled => self.touch_cancelled(),
-                }
-            }
-            WindowEvent::RedrawRequested => self.redraw(),
-            _ => {}
+            event => self.handle_window_event(event, event_loop),
         }
     }
 
@@ -4159,6 +6611,24 @@ impl ApplicationHandler for App {
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // Headless UI frame dump for visual QA: LUCKY_DUMP_FRAME=/tmp/ui.rgba
+    // renders one frame's UI quads (board screen, 1280x800 logical at scale 1)
+    // into an offscreen sRGB target and writes raw RGBA8 rows there.
+    if let Some(path) = std::env::var_os("LUCKY_DUMP_FRAME") {
+        let mut app = App::new();
+        if std::env::var("LUCKY_DUMP_WHEEL").is_ok() {
+            app.mode = Mode::Wheel;
+            app.wheel_rot = wheel_rest_rot(app.wheel.len());
+        }
+        let (w, h) = (1280u32, 800u32);
+        let ui = app.snapshot();
+        let pixels = Renderer::dump_png(w, h, |text| {
+            draw_ui(text, &ui, w as f32, h as f32);
+        })?;
+        std::fs::write(&path, &pixels)?;
+        log::info!("wrote {} bytes to {}", pixels.len(), path.to_string_lossy());
+        return Ok(());
+    }
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::new();
@@ -4209,6 +6679,28 @@ mod tests {
             reduced_motion: false,
             touch_mode: false,
             dock_scroll: 0.0,
+            mode: Mode::Board,
+            wheel_result: None,
+            wheel_result_color: None,
+            wheel_rolling: false,
+            wheel_rot: 0.0,
+            wheel_selected: None,
+            wheel_current: 0,
+            wheel_land_s: 0.0,
+            wheel_options: wheel::default_options(),
+            wheel_history: vec![],
+            pointer_style: PointerStyle::Vinnete,
+            wheel_edit_open: false,
+            wheel_edit_t: 0.0,
+            wheel_edit_row: usize::MAX,
+            wheel_draft: String::new(),
+            wheel_drawn: vec![false; 8],
+            wheel_confirm_delete: None,
+            num_edit_t: 0.0,
+            num_draft_min: String::new(),
+            num_draft_max: String::new(),
+            num_edit_field: 0,
+            wheel_view: None,
         }
     }
 
@@ -4753,6 +7245,11 @@ mod tests {
             assert!(side >= margin.min(16.0).min(15.0) - 0.5, "card outside margins at {lw}: {card:?} side {side} margin {margin}");
             let pad = CARD_PAD + 2.0;
             for (a, r) in &hits {
+                // the board/wheel switch sits under the result card in the
+                // top-right corner, not inside the dock card
+                if *a == UiAction::ToggleMode {
+                    continue;
+                }
                 if r[1] >= card[1] && r[1] + r[3] <= card[1] + card[3] {
                     assert!(
                         r[0] >= card[0] + pad - 0.5 && r[0] + r[2] <= card[0] + card[2] - pad + 0.5,
@@ -5561,6 +8058,366 @@ mod tests {
         app.focus = Some(UiAction::ClosePrefs);
         app.set_prefs_open(false);
         assert_eq!(app.focus, Some(UiAction::ClosePrefs));
+    }
+
+    // ---- wheel mode: gestures, hold-to-draw, layout -----------------------
+
+    fn wheel_app() -> App {
+        let mut app = App::new();
+        app.set_mode(Mode::Wheel);
+        app.time = 1.0;
+        let view = default_wheel_view();
+        app.wheel_view = Some(view);
+        app
+    }
+
+    /// A stand-in event loop for events that never ask it to exit.
+    fn fake_event_loop() -> &'static ActiveEventLoop {
+        struct SendLoop(*const ActiveEventLoop);
+        unsafe impl Send for SendLoop {}
+        unsafe impl Sync for SendLoop {}
+        static LOOP: std::sync::OnceLock<SendLoop> = std::sync::OnceLock::new();
+        let l = LOOP.get_or_init(|| SendLoop(Box::leak(Box::new(unsafe { std::mem::zeroed::<ActiveEventLoop>() })) as *const _));
+        unsafe { &*l.0 }
+    }
+
+    fn wheel_settle(app: &mut App) {
+        for _ in 0..400 {
+            app.update(1.0 / 60.0);
+            if matches!(app.wheel_physics, WheelPhysics::Idle) {
+                break;
+            }
+        }
+    }
+
+    /// A tap on the draw key spins the wheel and settles on the sector under
+    /// the pointer; a long hold spins by itself while the key is still down.
+    #[test]
+    fn wheel_draw_tap_spins_and_hold_spins() {
+        let mut app = wheel_app();
+        app.request_draw();
+        assert!(app.wheel_drawing, "a press arms the draw");
+        assert_eq!(app.wheel_physics, WheelPhysics::Idle, "the tap has not spun yet");
+        app.wheel_draw_release();
+        assert!(matches!(app.wheel_physics, WheelPhysics::Spinning { .. }), "release starts the spin");
+        wheel_settle(&mut app);
+        let target = app.wheel_selected.expect("settled winner");
+        let under = wheel::sector_at(app.wheel_rot, wheel_pointer_angle(), app.wheel.len());
+        assert_eq!(under, target, "the pointer must land on the winner");
+        assert!(app.wheel_rot_vel.abs() < 1e-6);
+        assert_eq!(app.wheel_history.first().map(|s| s.as_str()), Some(app.wheel[target].label.as_str()));
+
+        // long press: after the hold the wheel spins while the key is held
+        wheel_settle(&mut app);
+        app.request_draw();
+        assert_eq!(app.wheel_physics, WheelPhysics::Idle);
+        for _ in 0..24 {
+            app.update(1.0 / 60.0);
+        }
+        let t0 = match app.wheel_physics {
+            WheelPhysics::Spinning { t0, .. } => t0,
+            _ => panic!("hold spins by itself"),
+        };
+        app.wheel_draw_release();
+        // releasing after the hold must not start a second spin
+        match app.wheel_physics {
+            WheelPhysics::Spinning { t0: t1, .. } => assert_eq!(t0, t1),
+            _ => panic!("spin should still run"),
+        }
+        assert!(!app.wheel_drawing);
+    }
+
+    /// Turning the wheel with a finger follows the arc 1:1 and a throw hands
+    /// its speed to the spin; a still release keeps the angle.
+    /// Mouse and touch turn the wheel through the real event path: press on
+    /// the rim, drag a quarter turn, release fast enough to throw it.
+    #[test]
+    fn wheel_mouse_and_touch_turn_the_wheel_through_events() {
+        // without a real event loop the Esc/Quit paths are never reached
+        let loop_ = fake_event_loop();
+        for touch in [false, true] {
+            let mut app = wheel_app();
+            // the view the UI pass produces for a 942x1012 window
+            let frame = app.build_frame(942, 1012, 1.0 / 60.0);
+            assert_eq!(frame.kind, SceneKind::Wheel);
+            let view = app.wheel_view.expect("wheel framing set");
+            let rot0 = app.wheel_rot;
+            let r = view.r_px;
+            let at = |a: f32| Vec2::new(view.cx + r * 0.8 * a.cos(), view.cy + r * 0.8 * a.sin());
+            let p0 = at(0.0);
+            let mk_pos = |p: Vec2| winit::dpi::PhysicalPosition::new(p.x as f64, p.y as f64);
+            if touch {
+                app.handle_window_event(WindowEvent::Touch(winit::event::Touch { device_id: winit::event::DeviceId::dummy(), phase: TouchPhase::Started, location: mk_pos(p0), force: None, id: 1 }), loop_);
+            } else {
+                app.handle_window_event(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p0) }, loop_);
+                app.cursor_pos = p0;
+                app.handle_window_event(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Left }, loop_);
+            }
+            assert!(app.wheel_touch_claimed, "touch={touch}: the press on the disc claims the gesture (p0 {p0:?} view {view:?} mode {:?} edit_t {} prefs {} num {} touches {} turn {:?})", app.mode, app.wheel_edit_t, app.prefs_open, app.num_edit_t, app.touch.touches.len(), app.wheel_turn.is_some());
+            let steps = 8;
+            for k in 1..=steps {
+                app.time += 0.016;
+                let p = at(-std::f32::consts::FRAC_PI_2 * k as f32 / steps as f32);
+                if touch {
+                    app.handle_window_event(WindowEvent::Touch(winit::event::Touch { device_id: winit::event::DeviceId::dummy(), phase: TouchPhase::Moved, location: mk_pos(p), force: None, id: 1 }), loop_);
+                } else {
+                    app.handle_window_event(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p) }, loop_);
+                }
+            }
+            let turned = app.wheel_rot - rot0;
+            assert!((turned + std::f32::consts::FRAC_PI_2).abs() < 0.05, "touch={touch}: quarter turn measured {turned}");
+            assert!(app.wheel_rot_vel < -1.0, "touch={touch}: throw speed {}", app.wheel_rot_vel);
+            assert_eq!(app.wheel_physics, WheelPhysics::Idle, "the wheel follows the finger without spinning yet");
+            app.time += 0.01;
+            if touch {
+                app.handle_window_event(WindowEvent::Touch(winit::event::Touch { device_id: winit::event::DeviceId::dummy(), phase: TouchPhase::Ended, location: mk_pos(at(-std::f32::consts::FRAC_PI_2)), force: None, id: 1 }), loop_);
+            } else {
+                app.handle_window_event(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Released, button: MouseButton::Left }, loop_);
+            }
+            match app.wheel_physics {
+                WheelPhysics::Spinning { start_rot, end_rot, .. } => {
+                    let rest = wheel_rest_rot(app.wheel.len());
+                    // the throw was a counter-clockwise turn (negative):
+                    // the spin starts behind the rest pose by the nudge
+                    assert!(start_rot < rest - 0.1, "touch={touch}: nudge missing: {} vs rest {rest}", start_rot);
+                    assert!(end_rot > start_rot);
+                }
+                _ => panic!("touch={touch}: a throw should spin the wheel"),
+            }
+        }
+        // a slow drag to a new angle and a still release keeps the wheel there
+        let mut app = wheel_app();
+        app.build_frame(942, 1012, 1.0 / 60.0);
+        let mk_pos = |p: Vec2| winit::dpi::PhysicalPosition::new(p.x as f64, p.y as f64);
+        let view = app.wheel_view.expect("framing after a frame");
+        let rot0 = app.wheel_rot;
+        let r = view.r_px;
+        let p0 = Vec2::new(view.cx + r * 0.8, view.cy);
+        app.handle_window_event(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p0) }, loop_);
+        app.cursor_pos = p0;
+        app.handle_window_event(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Left }, loop_);
+        let a = 0.7f32;
+        let p1 = Vec2::new(view.cx + r * 0.8 * a.cos(), view.cy + r * 0.8 * a.sin());
+        app.handle_window_event(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p1) }, loop_);
+        app.time += 0.5; // the finger rests before lifting
+        app.handle_window_event(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Released, button: MouseButton::Left }, loop_);
+        assert_eq!(app.wheel_physics, WheelPhysics::Idle, "a still release does not spin");
+        assert!((app.wheel_rot - rot0 - a).abs() < 0.01, "the wheel stays where the finger left it");
+    }
+
+    #[test]
+    fn wheel_turn_follows_the_finger_and_throws_into_a_spin() {
+        let app = wheel_app();
+        let view = app.wheel_view.unwrap();
+        let r = view.r_px;
+        // finger down on the rim at angle 0 (right of centre), drag a quarter
+        // turn to the top (angle -pi/2 in screen coordinates)
+        let p0 = Vec2::new(view.cx + r, view.cy);
+        assert!(view.contains(p0));
+        let mut turn = WheelTurn {
+            grab_angle: WheelTurn::angle_at(&view, p0),
+            rot: app.wheel_rot,
+            start: p0,
+            pos: p0,
+            vel: 0.0,
+            last_t: app.time,
+            moved: false,
+            on_wheel: true,
+        };
+        let rot0 = app.wheel_rot;
+        // first a small move under the slop does nothing
+        let p1 = Vec2::new(view.cx + r, view.cy - 3.0);
+        let r1 = turn.follow(&view, p1, app.time + 0.01, WHEEL_TURN_SLOP, WHEEL_SPIN_MAX);
+        assert!(!turn.moved && (r1 - rot0).abs() < 1e-6);
+        // then a fast quarter turn around the rim
+        let steps = 6;
+        for k in 1..=steps {
+            let a = -std::f32::consts::FRAC_PI_2 * k as f32 / steps as f32;
+            let p = Vec2::new(view.cx + r * a.cos(), view.cy + r * a.sin());
+            turn.follow(&view, p, app.time + 0.01 + 0.02 * k as f32, WHEEL_TURN_SLOP, WHEEL_SPIN_MAX);
+        }
+        assert!(turn.moved);
+        let expect = -std::f32::consts::FRAC_PI_2;
+        assert!((turn.rot - rot0 - expect).abs() < 0.02, "turn {} vs expected {}", turn.rot - rot0, expect);
+        assert!(turn.vel < -1.0, "a fast turn measures a negative throw speed: {}", turn.vel);
+        // re-reporting the same position never spins the speed up or drifts
+        let vel_before = turn.vel;
+        for _ in 0..10 {
+            turn.follow(&view, turn.pos, app.time + 0.3, WHEEL_TURN_SLOP, WHEEL_SPIN_MAX);
+        }
+        assert_eq!(turn.vel, vel_before);
+    }
+
+    /// A thrown wheel carries its direction: the spin starts behind the throw
+    /// (a negative nudge starts the wheel at rest pose minus the throw).
+    #[test]
+    fn wheel_throw_nudge_shifts_the_spin_start() {
+        let mut app = wheel_app();
+        let rest = wheel_rest_rot(app.wheel.len());
+        app.start_wheel_spin(-0.5);
+        match app.wheel_physics {
+            WheelPhysics::Spinning { start_rot, end_rot, .. } => {
+                assert!((start_rot - (rest - 0.5)).abs() < 1e-5);
+                assert!(end_rot > start_rot, "the spin always turns forward");
+            }
+            _ => panic!("expected spin"),
+        }
+        // a nudge is clamped to its limit
+        let mut app2 = wheel_app();
+        app2.start_wheel_spin(-99.0);
+        match app2.wheel_physics {
+            WheelPhysics::Spinning { start_rot, .. } => assert!((start_rot - (rest - WHEEL_NUDGE_MAX)).abs() < 1e-5),
+            _ => panic!("expected spin"),
+        }
+    }
+
+    /// The wheel camera keeps a readable pitch floor, its own rest pitch, and
+    /// pan bounds inside the disc; switching back restores the board limits.
+    #[test]
+    fn wheel_camera_limits_and_reset() {
+        let mut app = wheel_app();
+        assert!(app.camera.wheel);
+        assert!((app.camera.pitch_floor() - WHEEL_PITCH_MIN).abs() < 1e-6);
+        assert!((app.camera.pan_bounds.x - WHEEL_R).abs() < 1e-6);
+        assert!((app.camera.rest_pitch() - WHEEL_PITCH_REST).abs() < 1e-6);
+        // dragging far down must not take the pitch below the floor once relaxed
+        app.camera.drag_to(Vec2::new(0.0, 0.0), 1.0);
+        app.camera.drag_to(Vec2::new(0.0, 900.0), 1.05);
+        assert!(app.camera.pitch < WHEEL_PITCH_MIN, "rubber band gives a little");
+        assert!(app.camera.pitch > WHEEL_PITCH_MIN - 0.25, "but resists hard on the wheel");
+        app.camera.dragging = false;
+        for _ in 0..120 {
+            app.camera.update(1.0 / 60.0, 2.0, false);
+        }
+        assert!(app.camera.pitch >= WHEEL_PITCH_MIN - 1e-4);
+        // reset returns to the wheel's rest pitch
+        app.camera.reset();
+        for _ in 0..240 {
+            app.camera.update(1.0 / 60.0, 3.0, false);
+        }
+        assert!((app.camera.pitch - WHEEL_PITCH_REST).abs() < 0.01);
+        // and the board gets its own limits back
+        app.set_mode(Mode::Board);
+        assert!(!app.camera.wheel);
+        assert!(app.camera.rest_pitch() < WHEEL_PITCH_REST);
+    }
+
+    /// Wheel screen: controls stay in the window, the dock keeps its column,
+    /// and the wheel framing is derived from the camera on device pixels.
+    #[test]
+    fn desktop_wheel_screen_stays_inside_the_window() {
+        for &(lw, lh) in &[(942.0, 1012.0), (1280.0, 800.0), (1920.0, 1080.0), (760.0, 900.0), (560.0, 800.0), (480.0, 760.0)] {
+            let mut ui = test_snapshot();
+            ui.mode = Mode::Wheel;
+            ui.wheel_result = None;
+            ui.wheel_options = wheel::default_options();
+            let (hits, quads, g) = draw_headless(&ui, lw, lh);
+            assert_all_inside_window(&hits, &quads, lw, lh);
+            for a in [UiAction::Draw, UiAction::ResetCamera, UiAction::Quit, UiAction::ToggleMode, UiAction::EditOptions, UiAction::CyclePointer, UiAction::TogglePrefs] {
+                hit(&hits, a);
+            }
+            // the restore button is live only once a no-repeat round has drawn
+            assert!(hits.iter().all(|h| h.0 != UiAction::ResetRound));
+            let mut drawn_ui = ui.clone();
+            drawn_ui.no_repeat = true;
+            drawn_ui.wheel_drawn = vec![true, false, false, false, false, false, false, false];
+            let (hits2, _q2, _g2) = draw_headless(&drawn_ui, lw, lh);
+            hit(&hits2, UiAction::ResetRound);
+            // the switch sits below the result card in the top-right corner
+            let mode = hit(&hits, UiAction::ToggleMode);
+            assert!(mode[0] + mode[2] <= lw + 0.01 && mode[1] > 200.0);
+            // the status row never pushes the launcher outside the column
+            if let (Some(round), Some(prefs)) = (g.round_pill, g.prefs_pill) {
+                assert!(prefs[0] >= round[0] + round[2] - 0.5);
+                assert!(prefs[0] + prefs[2] <= lw + 0.01);
+            }
+        }
+    }
+
+    /// Wheel result card: settled winner is drawn in its sector colour,
+    /// rolling shows the live pick, idle shows the placeholder.
+    #[test]
+    fn desktop_wheel_result_card_colours() {
+        let mut ui = test_snapshot();
+        ui.mode = Mode::Wheel;
+        // idle: "?" placeholder, muted
+        // draw_headless drops quad colours, so read the colour off the shared
+        // text system's own quad stream for the idle placeholder frame
+        let idle_quads: Vec<(Rect, bool, [f32; 4])> = {
+            let mut guard = shared_headless().lock().unwrap_or_else(|e| e.into_inner());
+            let text = &mut *guard;
+            let first_new = text.quads.len();
+            let geom = std::cell::RefCell::new(DockGeom::default());
+            let _h = draw_ui_with_geom(text, &ui, 942.0, 1012.0, 1.0, ui.accent, &geom);
+            text.quads[first_new..]
+                .iter()
+                .map(|q| (q.rect, q.params[0] == 0.0, q.color))
+                .collect()
+        };
+        // the idle frame's big glyphs include the 44 px display title
+        // (INK_PRIMARY); the "?" placeholder is the one glyph taller than 60
+        let big_idle: Vec<_> = idle_quads.iter().filter(|q| q.1 && q.0[3] > 60.0).collect();
+        assert!(big_idle.iter().any(|q| q.0[3] > 60.0), "placeholder big glyph present");
+        // `muted` is INK_MUTED ([0.576, 0.573, 0.553, 1.0]) drawn at 0.9 alpha
+        // so the idle "?" sits below the bright ink of a live result
+        assert!(
+            big_idle.iter().all(|q| q.2[0] < 0.85 && q.2[3] < 1.0),
+            "placeholder is muted: {:?}",
+            big_idle.iter().map(|q| q.2).collect::<Vec<_>>()
+        );
+        // settled: winner label in its sector colour
+        ui.wheel_result = Some("奶茶".to_string());
+        let sector = wheel::WHEEL_PALETTE[0];
+        ui.wheel_result_color = Some(sector);
+        ui.wheel_rolling = false;
+        let _ = draw_headless(&ui, 942.0, 1012.0);
+        // the big winner label uses the tracked text path (mode 0.25), so
+        // look at every glyph quad whose colour is the sector's
+        let interp: Vec<(Rect, [f32; 4])> = {
+            let mut guard = shared_headless().lock().unwrap_or_else(|e| e.into_inner());
+            let text = &mut *guard;
+            let first_new = text.quads.len();
+            let geom = std::cell::RefCell::new(DockGeom::default());
+            let _h = draw_ui_with_geom(text, &ui, 942.0, 1012.0, 1.0, ui.accent, &geom);
+            text.quads[first_new..].iter().map(|q| (q.rect, q.color)).collect()
+        };
+        let close = interp.iter().any(|(_, c)| (c[0] - sector[0]).abs() < 0.02 && (c[1] - sector[1]).abs() < 0.02 && (c[2] - sector[2]).abs() < 0.02);
+        assert!(close, "big label takes the sector colour");
+    }
+
+    /// The option editor sheet opens over the wheel with its rows and the
+    /// new-option box, and stays inside the window.
+    #[test]
+    fn desktop_wheel_editor_sheet_layout() {
+        let mut ui = test_snapshot();
+        ui.mode = Mode::Wheel;
+        ui.wheel_edit_open = true;
+        ui.wheel_edit_t = 1.0;
+        let (hits, quads, _g) = draw_headless(&ui, 942.0, 1012.0);
+        assert_all_inside_window(&hits, &quads, 942.0, 1012.0);
+        hit(&hits, UiAction::WheelEditFocus);
+        hit(&hits, UiAction::WheelEditClose);
+        for i in 0..ui.wheel_options.len() {
+            hit(&hits, UiAction::WheelWeight(i));
+        }
+    }
+
+    /// The number editor sheet opens over the board and stays inside the window.
+    #[test]
+    fn desktop_number_editor_sheet_layout() {
+        for &(lw, lh) in &[(942.0, 1012.0), (560.0, 800.0), (480.0, 760.0)] {
+            let mut ui = test_snapshot();
+            ui.mode = Mode::Board;
+            ui.num_edit_t = 1.0;
+            ui.num_draft_min = "1".to_string();
+            ui.num_draft_max = "36".to_string();
+            let (hits, quads, _g) = draw_headless(&ui, lw, lh);
+            assert_all_inside_window(&hits, &quads, lw, lh);
+            hit(&hits, UiAction::NumField(0));
+            hit(&hits, UiAction::NumField(1));
+            hit(&hits, UiAction::NumApply);
+            hit(&hits, UiAction::NumberEditClose);
+        }
     }
 
 }

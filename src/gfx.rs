@@ -13,7 +13,7 @@ use crate::text::{TextSystem, UiQuad, DIGIT_ATLAS_H, DIGIT_ATLAS_W};
 /// Uniform block shared by every 3D pipeline. Keep in sync with `Globals` in
 /// `shaders/scene.wgsl` (all fields are 16-byte aligned).
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
 pub struct Globals {
     pub view_proj: [[f32; 4]; 4],
     pub view: [[f32; 4]; 4],
@@ -62,10 +62,44 @@ impl GlowInstance {
     };
 }
 
+/// The wheel instance. Keep in sync with `WheelIn` in scene.wgsl.
+/// Colours are sRGB with alpha 1 (in play) or 0 (drawn in the no-repeat round).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+pub struct WheelInstance {
+    pub center: [f32; 4], // xyz = wheel centre, w = radius
+    pub params: [f32; 4], // sector count, sector rotation (radians), settle highlight
+    pub colors: [[f32; 4]; 6],
+}
+
+impl WheelInstance {
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<WheelInstance>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![
+            3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4,
+            8 => Float32x4, 9 => Float32x4, 10 => Float32x4
+        ],
+    };
+}
+
+/// What the 3D pass shows this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SceneKind {
+    /// The number board: the slab tiles (empty instance list and the flat
+    /// board in `build_frame` simply draws nothing beyond the background).
+    Board,
+    /// The spinning wheel: one `WheelInstance`.
+    Wheel,
+}
+
 pub struct FrameData {
     pub globals: Globals,
+    pub kind: SceneKind,
     pub instances: Vec<SceneInstance>,
     pub glows: Vec<GlowInstance>,
+    /// The wheel (when `kind == SceneKind::Wheel`).
+    pub wheel: Vec<WheelInstance>,
     /// False when the instance data is unchanged since the last frame, so the
     /// (multi-megabyte) instance upload can be skipped while the scene is idle.
     pub upload_instances: bool,
@@ -111,7 +145,8 @@ const ADDITIVE_BLEND: wgpu::BlendState = wgpu::BlendState {
 };
 
 pub struct Renderer {
-    surface: wgpu::Surface<'static>,
+    /// `None` for the windowless frame dump.
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -124,11 +159,14 @@ pub struct Renderer {
     tile_pipeline: wgpu::RenderPipeline,
     bg_pipeline: wgpu::RenderPipeline,
     glow_pipeline: wgpu::RenderPipeline,
+    wheel_pipeline: wgpu::RenderPipeline,
     slab_mesh: GpuMesh,
+    wheel_mesh: GpuMesh,
     instance_buf: wgpu::Buffer,
     instance_capacity: usize,
     glow_buf: wgpu::Buffer,
     glow_capacity: usize,
+    wheel_instance_buf: wgpu::Buffer,
 
     // UI resources
     ui_pipeline: wgpu::RenderPipeline,
@@ -157,7 +195,15 @@ impl Renderer {
             ..Default::default()
         });
         let surface = instance.create_surface(window.clone())?;
+        Self::new_with_surface(instance, surface, width, height).await
+    }
 
+    async fn new_with_surface(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -166,27 +212,8 @@ impl Renderer {
             })
             .await
             .ok_or_else(|| anyhow!("no suitable GPU adapter found"))?;
-
-        let info = adapter.get_info();
-        log::info!(
-            "GPU: {} | backend: {:?} | driver: {} {}",
-            info.name,
-            info.backend,
-            info.driver,
-            info.driver_info
-        );
-
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("lucky-grid device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults()
-                        .using_resolution(adapter.limits()),
-                },
-                None,
-            )
-            .await?;
+        log_adapter(&adapter);
+        let (device, queue) = request_device(&adapter).await?;
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -210,9 +237,27 @@ impl Renderer {
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
-        surface.configure(&device, &config);
-        let depth_view = create_depth_view(&device, width, height);
+        // assemble(); the surface is configured once the renderer exists
+        let r = Self::assemble_impl(Some(surface), device, queue, format, width, height, config);
+        if let Some(surface) = r.surface.as_ref() {
+            surface.configure(&r.device, &r.config);
+        }
+        Ok(r)
+    }
 
+    /// Shared device/queue/pipeline setup: the windowed renderer and the
+    /// headless frame dump both come through here. `surface` is `None` for
+    /// the dump; the windowed caller configures its surface afterwards.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_impl(
+        surface: Option<wgpu::Surface<'static>>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        config: wgpu::SurfaceConfiguration,
+    ) -> Self {
         // ---- text system + static digit atlas (with a mip chain so numbers
         // stay smooth at any zoom level, from a 6 x 6 board to 182 x 181)
         let text = TextSystem::new(&device, &queue);
@@ -463,6 +508,34 @@ impl Renderer {
             multiview: None,
         });
 
+        let wheel_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("wheel pipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &scene_shader,
+                entry_point: "vs_wheel",
+                compilation_options: Default::default(),
+                buffers: &[Vertex::LAYOUT, WheelInstance::LAYOUT],
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Less)),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_shader,
+                entry_point: "fs_wheel",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+        });
+
         let glow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("glow pipeline"),
             layout: Some(&scene_layout),
@@ -520,6 +593,12 @@ impl Renderer {
         });
 
         let slab_mesh = GpuMesh::upload(&device, "slab", &mesh::slab());
+        let wheel_mesh = GpuMesh::upload(&device, "wheel", &mesh::wheel());
+        let wheel_instance_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wheel instance"),
+            contents: bytemuck::bytes_of(&WheelInstance::zeroed()),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
 
         let instance_capacity = 64;
         let instance_buf = create_dynamic_buffer(
@@ -543,7 +622,8 @@ impl Renderer {
             wgpu::BufferUsages::VERTEX,
         );
 
-        Ok(Self {
+        let depth_view = create_depth_view(&device, width, height);
+        let renderer = Self {
             surface,
             device,
             queue,
@@ -555,11 +635,14 @@ impl Renderer {
             tile_pipeline,
             bg_pipeline,
             glow_pipeline,
+            wheel_pipeline,
             slab_mesh,
+            wheel_mesh,
             instance_buf,
             instance_capacity,
             glow_buf,
             glow_capacity,
+            wheel_instance_buf,
             ui_pipeline,
             ui_bind_group,
             ui_globals_buf,
@@ -567,7 +650,245 @@ impl Renderer {
             ui_capacity,
             _num_atlas: num_atlas,
             text,
-        })
+        };
+        renderer
+    }
+
+    /// Headless renderer for the frame dump (`LUCKY_DUMP_FRAME`), which the
+    /// visual QA tests use: draws `draw`'s UI into an offscreen sRGB texture
+    /// and returns the RGBA8 pixels (top-down rows). The scene is cleared to
+    /// the board's dark backdrop colour so the dump mirrors the windowed look
+    /// of the screen-space UI layer.
+    pub fn dump_png(width: u32, height: u32, draw: impl FnOnce(&mut TextSystem)) -> Result<Vec<u8>> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .ok_or_else(|| anyhow!("no suitable GPU adapter found"))?;
+        log_adapter(&adapter);
+        let (device, queue) = pollster::block_on(request_device(&adapter))?;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        let mut renderer = Self::assemble_impl(None, device, queue, format, width, height, config);
+        renderer.text.begin_frame();
+        draw(&mut renderer.text);
+        let frame = FrameData {
+            globals: Globals::default(),
+            kind: SceneKind::Board,
+            instances: Vec::new(),
+            glows: Vec::new(),
+            wheel: Vec::new(),
+            upload_instances: false,
+        };
+        renderer.dump_frame(&frame)
+    }
+
+    /// Dump the UI quads to an offscreen sRGB texture and read back RGBA8.
+    fn dump_frame(&mut self, frame: &FrameData) -> Result<Vec<u8>> {
+        let (width, height) = self.size;
+        self.text.upload(&self.queue);
+
+        // upload the quad stream exactly like the windowed path
+        self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&frame.globals));
+        let quad_count = self.text.quads.len();
+        if quad_count > self.ui_capacity {
+            self.ui_capacity = quad_count.next_power_of_two();
+            self.ui_quad_buf = create_dynamic_buffer(
+                &self.device,
+                "ui quads",
+                self.ui_capacity * std::mem::size_of::<UiQuad>(),
+                wgpu::BufferUsages::VERTEX,
+            );
+        }
+        if quad_count > 0 {
+            self.queue
+                .write_buffer(&self.ui_quad_buf, 0, bytemuck::cast_slice(&self.text.quads));
+        }
+        self.queue
+            .write_buffer(&self.wheel_instance_buf, 0, bytemuck::bytes_of(&WheelInstance::zeroed()));
+        let ui_viewport: [f32; 4] = [
+            width as f32,
+            height as f32,
+            1.0 / width as f32,
+            1.0 / height as f32,
+        ];
+        self.queue
+            .write_buffer(&self.ui_globals_buf, 0, bytemuck::cast_slice(&ui_viewport));
+
+        // offscreen sRGB target with copy-out
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dump target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let padded = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dump readback"),
+            size: (padded * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dump encoder") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dump pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.006,
+                            g: 0.006,
+                            b: 0.006,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            // draw only the screen-space UI layer (glyph + shape quads)
+            if quad_count > 0 {
+                pass.set_pipeline(&self.ui_pipeline);
+                pass.set_bind_group(0, &self.ui_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.ui_quad_buf.slice(..));
+                pass.draw(0..6, 0..quad_count as u32);
+            }
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyBuffer {
+                buffer: &readback,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()??;
+        let data = readback.slice(..).get_mapped_range();
+        let mut out = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height as usize {
+            out.extend_from_slice(&data[row * padded as usize..row * padded as usize + width as usize * 4]);
+        }
+        drop(data);
+        readback.unmap();
+        Ok(out)
+    }
+
+    /// Record the scene + UI passes of one frame into `pass` (the caller
+    /// owns the render pass descriptor). Shared by the windowed present path
+    /// and the headless dump so both draw the same pixels.
+    fn record_frame<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, frame: &FrameData, quad_count: usize) {
+
+        // 1. background gradient
+        pass.set_pipeline(&self.bg_pipeline);
+        pass.set_bind_group(0, &self.scene_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+
+        // 2. opaque board + tiles, or the spinning wheel
+        match frame.kind {
+            SceneKind::Board => {
+                if !frame.instances.is_empty() {
+                    pass.set_pipeline(&self.tile_pipeline);
+                    pass.set_bind_group(0, &self.scene_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.slab_mesh.vertex.slice(..));
+                    pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                    pass.set_index_buffer(self.slab_mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(
+                        0..self.slab_mesh.index_count,
+                        0,
+                        0..frame.instances.len() as u32,
+                    );
+                }
+            }
+            SceneKind::Wheel => {
+                pass.set_pipeline(&self.wheel_pipeline);
+                pass.set_bind_group(0, &self.scene_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.wheel_mesh.vertex.slice(..));
+                // one static instance buffer holding the frame's wheel
+                pass.set_vertex_buffer(1, self.wheel_instance_buf.slice(..));
+                pass.set_index_buffer(self.wheel_mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.wheel_mesh.index_count, 0, 0..1);
+            }
+        }
+
+        // 3. additive glow billboards
+        if !frame.glows.is_empty() {
+            pass.set_pipeline(&self.glow_pipeline);
+            pass.set_bind_group(0, &self.scene_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.glow_buf.slice(..));
+            pass.draw(0..6, 0..frame.glows.len() as u32);
+        }
+
+        // 4. screen-space UI
+        if quad_count > 0 {
+            pass.set_pipeline(&self.ui_pipeline);
+            pass.set_bind_group(0, &self.ui_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.ui_quad_buf.slice(..));
+            pass.draw(0..6, 0..quad_count as u32);
+        }
+    }
+
+    fn configure_surface(&self) {
+        if let Some(surface) = self.surface.as_ref() {
+            surface.configure(&self.device, &self.config);
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -581,7 +902,7 @@ impl Renderer {
         self.size = (width, height);
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        self.configure_surface();
         self.depth_view = create_depth_view(&self.device, width, height);
     }
 
@@ -630,6 +951,16 @@ impl Renderer {
                 .write_buffer(&self.glow_buf, 0, bytemuck::cast_slice(&frame.glows));
         }
 
+        match frame.kind {
+            SceneKind::Wheel => {
+                if let Some(w) = frame.wheel.first() {
+                    self.queue
+                        .write_buffer(&self.wheel_instance_buf, 0, bytemuck::bytes_of(w));
+                }
+            }
+            SceneKind::Board => {}
+        }
+
         let ui_viewport: [f32; 4] = [
             width as f32,
             height as f32,
@@ -658,11 +989,19 @@ impl Renderer {
         }
 
         // ---- acquire frame
-        let output = match self.surface.get_current_texture() {
+        let surface = self.surface.as_ref().expect("windowed renderer");
+        let output = match surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.config);
-                self.surface.get_current_texture()?
+                self.configure_surface();
+                match self.surface.as_ref().expect("windowed renderer").get_current_texture() {
+                    Ok(frame) => frame,
+                    Err(wgpu::SurfaceError::OutOfMemory) => return Err(anyhow!("surface out of memory")),
+                    Err(err) => {
+                        log::warn!("skipping frame: {err:?}");
+                        return Ok(());
+                    }
+                }
             }
             Err(wgpu::SurfaceError::OutOfMemory) => {
                 return Err(anyhow!("surface out of memory"));
@@ -704,45 +1043,38 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-
-            // 1. background gradient
-            pass.set_pipeline(&self.bg_pipeline);
-            pass.set_bind_group(0, &self.scene_bind_group, &[]);
-            pass.draw(0..3, 0..1);
-
-            // 2. opaque board + tiles
-            pass.set_pipeline(&self.tile_pipeline);
-            pass.set_bind_group(0, &self.scene_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.slab_mesh.vertex.slice(..));
-            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-            pass.set_index_buffer(self.slab_mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(
-                0..self.slab_mesh.index_count,
-                0,
-                0..frame.instances.len() as u32,
-            );
-
-            // 3. additive glow billboards
-            if !frame.glows.is_empty() {
-                pass.set_pipeline(&self.glow_pipeline);
-                pass.set_bind_group(0, &self.scene_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.glow_buf.slice(..));
-                pass.draw(0..6, 0..frame.glows.len() as u32);
-            }
-
-            // 4. screen-space UI
-            if quad_count > 0 {
-                pass.set_pipeline(&self.ui_pipeline);
-                pass.set_bind_group(0, &self.ui_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.ui_quad_buf.slice(..));
-                pass.draw(0..6, 0..quad_count as u32);
-            }
+            self.record_frame(&mut pass, frame, quad_count);
         }
 
         self.queue.submit(Some(encoder.finish()));
         output.present();
         Ok(())
     }
+}
+
+fn log_adapter(adapter: &wgpu::Adapter) {
+    let info = adapter.get_info();
+    log::info!(
+        "GPU: {} | backend: {:?} | driver: {} {}",
+        info.name,
+        info.backend,
+        info.driver,
+        info.driver_info
+    );
+}
+
+async fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)> {
+    Ok(adapter
+        .request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("lucky-grid device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits()),
+            },
+            None,
+        )
+        .await?)
 }
 
 fn create_dynamic_buffer(
