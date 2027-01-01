@@ -225,9 +225,11 @@ fn load_cjk(regular: bool) -> Option<Font> {
 
 struct GlyphAtlas {
     size: u32,
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    sampler: wgpu::Sampler,
+    /// GPU handles; `None` in the headless (test) atlas, which measures text
+    /// but never uploads pixels.
+    texture: Option<wgpu::Texture>,
+    view: Option<wgpu::TextureView>,
+    sampler: Option<wgpu::Sampler>,
     pixels: Vec<u8>,
     pen_x: u32,
     pen_y: u32,
@@ -238,7 +240,12 @@ struct GlyphAtlas {
 
 impl GlyphAtlas {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let size = UI_ATLAS_SIZE;
+        let mut atlas = Self::headless();
+        let size = atlas.size;
+        // The GPU path uses the real atlas size; the headless atlas is
+        // smaller (measurement only) and never uploads.
+        atlas.size = UI_ATLAS_SIZE;
+        atlas.pixels = vec![0u8; (atlas.size * atlas.size) as usize];
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ui glyph atlas"),
             size: wgpu::Extent3d {
@@ -265,10 +272,10 @@ impl GlyphAtlas {
         });
         let mut atlas = Self {
             size,
-            texture,
-            view,
-            sampler,
-            pixels: vec![0u8; (size * size) as usize],
+            texture: Some(texture),
+            view: Some(view),
+            sampler: Some(sampler),
+            pixels: atlas.pixels,
             pen_x: 0,
             pen_y: 0,
             row_h: 0,
@@ -279,13 +286,34 @@ impl GlyphAtlas {
         atlas
     }
 
+    /// Measurement-only atlas: rasterises glyphs to know their metrics and
+    /// advance, but owns no GPU resources. Used by the headless UI tests.
+    fn headless() -> Self {
+        let size = UI_ATLAS_SIZE;
+        Self {
+            size,
+            texture: None,
+            view: None,
+            sampler: None,
+            pixels: vec![0u8; (size * size) as usize],
+            pen_x: 0,
+            pen_y: 0,
+            row_h: 0,
+            cache: HashMap::new(),
+            dirty: false,
+        }
+    }
+
     fn upload(&mut self, queue: &wgpu::Queue) {
         if !self.dirty {
             return;
         }
+        let Some(texture) = self.texture.as_ref() else {
+            return;
+        };
         queue.write_texture(
             wgpu::ImageCopyTexture {
-                texture: &self.texture,
+                texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -474,16 +502,44 @@ impl TextSystem {
         }
     }
 
+    /// CPU-only text system for headless layout tests: same font loading,
+    /// glyph metrics, measurement and quad emission as the renderer, but no
+    /// wgpu device. Positions come out in pixels (scale 1.0).
+    #[cfg(test)]
+    pub fn headless() -> Self {
+        let fonts = Fonts::load();
+        let atlas = GlyphAtlas::headless();
+        let mut icons = [None; crate::icons::ALL_ICONS.len()];
+        for (k, &_icon) in crate::icons::ALL_ICONS.iter().enumerate() {
+            // CPU-only "atlas" rects: every icon gets its own slot so the
+            // tests can tell icons apart in the quad stream.
+            let slot = if k % 8 == 0 { 0.0 } else { k as f32 * 0.1 };
+            icons[k] = Some([slot, 0.0, slot + 0.001, 0.001]);
+        }
+        Self {
+            fonts,
+            atlas,
+            icons,
+            quads: Vec::with_capacity(512),
+        }
+    }
+
     pub fn has_cjk(&self) -> bool {
         self.fonts.has_cjk()
     }
 
     pub fn atlas_view(&self) -> &wgpu::TextureView {
-        &self.atlas.view
+        self.atlas
+            .view
+            .as_ref()
+            .expect("GPU text system has an atlas view")
     }
 
     pub fn sampler(&self) -> &wgpu::Sampler {
-        &self.atlas.sampler
+        self.atlas
+            .sampler
+            .as_ref()
+            .expect("GPU text system has an atlas sampler")
     }
 
     pub fn begin_frame(&mut self) {

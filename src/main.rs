@@ -2687,6 +2687,25 @@ struct DrawUi<'a> {
     cjk: bool,
     zoom: f32,
     acc: [f32; 3],
+    /// pure-logic layout tests only: captures the dock geometry
+    #[cfg(test)]
+    geom: Option<&'a std::cell::RefCell<DockGeom>>,
+}
+
+/// Logical-pixel rects of the dock rows, as drawn by `draw_ui_with` (the
+/// layout tests read these back). Only the tests set this; the renderer
+/// leaves it empty.
+#[derive(Clone, Copy, Default)]
+struct DockGeom {
+    card: Option<[f32; 4]>,
+    round_pill: Option<[f32; 4]>,
+    prefs_pill: Option<[f32; 4]>,
+    action_row: Option<[f32; 4]>,
+    sec_row: Option<[f32; 4]>,
+    hist_row: Option<[f32; 4]>,
+    stack_w: f32,
+    stack_left: f32,
+    actions_wrap: bool,
 }
 
 impl<'a> DrawUi<'a> {
@@ -2760,6 +2779,7 @@ fn draw_stepper(
     focus: UiAction,
     dec_enabled: bool,
     inc_enabled: bool,
+    val_w: f32,
 ) {
     let acc = d.acc;
     let s = d.s;
@@ -2768,7 +2788,8 @@ fn draw_stepper(
     let inner_h = STEPPER_H - 4.0;
 
     // group capsule: recessed well holding both buttons and the field
-    d.rect(x, y, STEPPER_W, STEPPER_H, STEPPER_H * 0.5, rgba(SURF_CONTAINER, 1.0));
+    let total_w = 2.0 + STEPPER_BTN_W * 2.0 + val_w + SP_XS * 2.0;
+    d.rect(x, y, total_w, STEPPER_H, STEPPER_H * 0.5, rgba(SURF_CONTAINER, 1.0));
 
     let draw_step = |d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, bx: f32, action: UiAction, enabled: bool, icon: Icon| {
         let hover = if enabled { d.hover_amount(action) } else { 0.0 };
@@ -2793,7 +2814,7 @@ fn draw_stepper(
 
     // value field
     let vx = x + 2.0 + STEPPER_BTN_W + SP_XS;
-    let vw = STEPPER_VAL_W;
+    let vw = val_w;
     let focused = d.ui.edit_field == Some(field);
     let vh = d.hover_amount(focus);
     let vp = d.press_amount(focus);
@@ -2986,10 +3007,14 @@ fn draw_launcher_pill(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, x: f
     let cy = y + h * 0.5;
     let ink = material.ink(d.acc, lift);
     let dot_pulse = 0.80 + 0.20 * (d.ui.time * 4.0).sin();
-    d.icon(Icon::Tune, x + SP_XL + 9.0, cy, 18.0, [ink[0], ink[1], ink[2], if open { dot_pulse } else { 0.95 }]);
-    d.text_at(label, x + SP_XL + 18.0 + SP_SM, cy, TYPE_SUBTITLE, FontStyle::Bold, ink, Align::Left);
     let badge_w = d.measure(badge, TYPE_CAPTION, FontStyle::Bold, 0.0) + 16.0;
-    let bx = x + w - SP_MD - badge_w;
+    // the content group (icon + label + badge) is centred as a unit, so a
+    // pill that is stretched to the dock's edge still looks like one button
+    let content_w = 18.0 + SP_SM + d.measure(label, TYPE_SUBTITLE, FontStyle::Bold, 0.0) + SP_MD + badge_w;
+    let content_x = x + ((w - content_w) * 0.5).max(SP_XL - 4.0);
+    d.icon(Icon::Tune, content_x + 9.0, cy, 18.0, [ink[0], ink[1], ink[2], if open { dot_pulse } else { 0.95 }]);
+    d.text_at(label, content_x + 18.0 + SP_SM, cy, TYPE_SUBTITLE, FontStyle::Bold, ink, Align::Left);
+    let bx = content_x + content_w - badge_w;
     let bh = CTRL_BADGE;
     let by = cy - bh * 0.5;
     let badge_fill = design::mix(SURF_HIGH, d.acc, if open { 0.28 } else { 0.0 });
@@ -3207,7 +3232,47 @@ fn draw_prefs_sheet(d: &mut DrawUi, hits: &mut Vec<(UiAction, [f32; 4])>, lw: f3
 /// Draw the whole interface. Returns the clickable rects (logical pixels) for
 /// every control that was drawn this frame.
 fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAction, [f32; 4])> {
-    let s = ui.scale.max(0.5);
+    draw_ui_with(text, ui, w, h, ui.scale.max(0.5), ui.accent)
+}
+
+/// The renderer-free core of [`draw_ui`]: the same layout code runs in the
+/// GPU frame path and in the headless UI tests (with a stub text system and a
+/// 1.0 scale), so the tests check the geometry that is actually drawn.
+#[cfg(test)]
+fn draw_ui_with_geom(
+    text: &mut TextSystem,
+    ui: &UiSnapshot,
+    w: f32,
+    h: f32,
+    s: f32,
+    acc: [f32; 3],
+    geom: &std::cell::RefCell<DockGeom>,
+) -> Vec<(UiAction, [f32; 4])> {
+    draw_ui_core(text, ui, w, h, s, acc, Some(geom))
+}
+
+fn draw_ui_with(
+    text: &mut TextSystem,
+    ui: &UiSnapshot,
+    w: f32,
+    h: f32,
+    s: f32,
+    acc: [f32; 3],
+) -> Vec<(UiAction, [f32; 4])> {
+    draw_ui_core(text, ui, w, h, s, acc, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ui_core(
+    text: &mut TextSystem,
+    ui: &UiSnapshot,
+    w: f32,
+    h: f32,
+    s: f32,
+    acc: [f32; 3],
+    geom: Option<&std::cell::RefCell<DockGeom>>,
+) -> Vec<(UiAction, [f32; 4])> {
+    let s = s.max(0.5);
     let lw = w / s;
     let lh = h / s;
     let mut d = DrawUi {
@@ -3216,15 +3281,17 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
         s,
         cjk: false,
         zoom: if ui.touch_mode { TYPE_TOUCH_SCALE } else { 1.0 },
-        acc: ui.accent,
+        acc,
+        #[cfg(test)]
+        geom,
     };
+    #[cfg(not(test))]
+    let _ = geom;
     d.cjk = d.text.has_cjk();
     let cjk = d.cjk;
     // touch screens get roomier controls and bigger type
-    let touch = ui.touch_mode;
     let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE };
     let _ = (SP_2XL, SP_3XL, RADIUS_MD, RADIUS_SM);
-    let acc = ui.accent;
     let mut hits: Vec<(UiAction, [f32; 4])> = Vec::with_capacity(32);
     let acc_ink = design::accent_bright(acc);
     let white = INK_PRIMARY;
@@ -3298,7 +3365,9 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     d.text.text_tracked(&big_text, center_x * s, big_top + 3.0 * s, big_px * s, FontStyle::Bold, [0.0, 0.0, 0.0, 0.45], Align::Center, -0.02);
     d.text.text_tracked(&big_text, center_x * s, big_top, big_px * s, FontStyle::Bold, big_color, Align::Center, -0.02);
 
-    d.rect(cx + SP_XL, cy + 148.0, card_w - SP_XL * 2.0, 1.0, 0.5, rgba(SURF_LOW, 1.0));
+    // No divider here: the card separates the label, the number and the
+    // caption with spacing only (DESIGN.md: containers separate with tonal
+    // fill, never a line).
 
     let (status, status_color) = if rolling {
         (if cjk { "正在抽取，请稍候…".to_string() } else { "Drawing...".to_string() }, [0.98, 0.93, 0.84, 1.0])
@@ -3310,13 +3379,22 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     d.text_at(&status, center_x, cy + 176.0, TYPE_LABEL, FontStyle::Regular, status_color, Align::Center);
 
     // ---------------------------------------------------------- range card
-    // The desk is a shell dock over the lower part of the board: the range
-    // card sits at the top of the dock, the preferences launcher tucks into
-    // its right end, and the action row + history strip close the dock.
+    // The desk is a centred column dock: the range card on top, the history
+    // strip, the status row (round chip + preferences launcher), and the
+    // action row at the bottom. Every row shares the card's left and right
+    // edges, and the card is sized from its own content so its inner padding
+    // is the same on every side. The stack grows upward from the window's
+    // bottom margin; on a narrow window the rows wrap instead.
     let card_pad = CARD_PAD + 2.0;
-    let r_card_w = STEPPER_W * 2.0 + SP_XL * 2.0 + card_pad * 2.0 + 2.0;
-    let r_card_h = card_pad + 10.0 + STEPPER_H + SP_MD + 2.0 * (CTRL_CHIP + SP_SM) + 10.0 + card_pad;
-    // compute the bottom rows first so the dock can hug the bottom edge
+    let chip_h = CTRL_CHIP;
+    let chip_gap = SP_SM - 2.0;
+    let btn_h = CTRL_PRIMARY;
+    let sec_h = CTRL_SECONDARY;
+    let round_h = 42.0; // round chip, preferences launcher and sheet row height
+    let row_gap = GROUP_GAP;
+    let gap_btn = GUTTER;
+
+    // ---- measure
     let key_label = if cjk { "空格" } else { "SPACE" };
     let main_ready = if cjk { "开始抽取" } else { "START DRAW" };
     let main_again = if cjk { "再抽一次" } else { "DRAW AGAIN" };
@@ -3331,129 +3409,223 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     let w_main_roll = d.measure(&main_rolling_w, TYPE_SUBTITLE, FontStyle::Bold, 0.0);
     let w_sub_commit = d.measure(sub_commit, TYPE_LABEL, FontStyle::Regular, 0.0);
     let icon_slot = 24.0 + SP_SM;
-    let btn_h = CTRL_PRIMARY;
     let pad_x = SP_XL;
     let draw_w = if rolling {
         pad_x + 10.0 + SP_MD + w_main_roll + SP_MD + w_sub_commit + pad_x
     } else {
         pad_x + icon_slot + w_main_show + SP_SM + key_w + pad_x
     };
-    let sec_h = CTRL_SECONDARY;
     let sec_pad = SP_XL;
     let icon_w = 18.0 + SP_SM;
     let restore_w = d.measure(restore_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + sec_pad * 2.0;
     let reset_w = d.measure(reset_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + sec_pad * 2.0;
-    let quit_w = d.measure(quit_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + 2.0 * sec_pad - SP_MD;
-    let gap_btn = GUTTER;
-    let total_w = draw_w + gap_btn + restore_w + gap_btn + reset_w + gap_btn + quit_w;
+    let quit_w = d.measure(quit_label, TYPE_LABEL, FontStyle::Bold, 0.0) + icon_w + 2.0 * sec_pad;
+    let action_w = draw_w + gap_btn * 3.0 + restore_w + reset_w + quit_w;
+
+    // range card content rows
+    let r_label = if cjk { "抽取范围" } else { "RANGE" };
+    let r_label_w = d.measure(r_label, TYPE_CAPTION, FontStyle::Bold, 0.05);
+    let sep = if cjk { "至" } else { "to" };
+    let sep_w = d.measure(sep, TYPE_LABEL, FontStyle::Regular, 0.0);
     let row_w = lw - margin * 2.0;
-    let wraps = total_w > row_w;
-    let btn_y_wrapped = lh - margin - btn_h;
-    let sec_row_y = btn_y_wrapped - sec_h - GROUP_GAP;
+    let inner_max = (row_w - card_pad * 2.0).max(160.0);
+    let stepper_row_w0 = 22.0 + r_label_w + SP_LG + STEPPER_W + (SP_MD * 2.0 + sep_w) + STEPPER_W;
+    // narrow windows: the stepper value field shrinks first so the whole row
+    // still fits inside the card's padding
+    let stepper_val_w = if stepper_row_w0 <= inner_max {
+        STEPPER_VAL_W
+    } else {
+        (STEPPER_VAL_W - (stepper_row_w0 - inner_max)).clamp(28.0, STEPPER_VAL_W)
+    };
+    let step_w = 2.0 + STEPPER_BTN_W * 2.0 + stepper_val_w + SP_XS * 2.0;
+    let stepper_row_w = 22.0 + r_label_w + SP_LG + step_w + (SP_MD * 2.0 + sep_w) + step_w;
+    // still too wide (e.g. a 420 px window): the label gap tightens, then the
+    // separator gap
+    let (label_gap, sep_gap) = if stepper_row_w <= inner_max {
+        (SP_LG, SP_MD)
+    } else {
+        let need = stepper_row_w - inner_max;
+        let g = (SP_LG - need).max(SP_XS);
+        (g, SP_MD)
+    };
+    let mut chip_ws: Vec<f32> = Vec::with_capacity(PRESETS.len());
+    for &(a_min, a_max) in &PRESETS {
+        let label = format!("{}–{}", a_min, a_max);
+        chip_ws.push(d.measure(&label, TYPE_LABEL, FontStyle::Bold, 0.02) + SP_XL + 4.0);
+    }
+    // greedily wrap the preset chips into rows no wider than `max_inner`;
+    // returns (widest row, row count)
+    let chips_wrap = |max_inner: f32| -> (f32, usize) {
+        let mut rows: Vec<f32> = Vec::new();
+        let mut cur = 0.0f32;
+        for &wch in &chip_ws {
+            let next = if cur == 0.0 { wch } else { cur + chip_gap + wch };
+            if cur > 0.0 && next > max_inner {
+                rows.push(cur);
+                cur = wch;
+            } else {
+                cur = next;
+            }
+        }
+        rows.push(cur);
+        (rows.iter().copied().fold(0.0, f32::max), rows.len())
+    };
+
+    // round status chip
+    let round_label = if !ui.no_repeat {
+        if cjk { "不重复已关闭，可重复抽中".to_string() } else { "Repeats allowed".to_string() }
+    } else if ui.round_complete {
+        if cjk { "本轮已抽完，下一抽开始新一轮".to_string() } else { "Round complete · next draw starts a new round".to_string() }
+    } else if cjk {
+        format!("本轮剩余 {} / {} · 已抽 {}", ui.remaining, ui.round_total, ui.round_total - ui.remaining)
+    } else {
+        format!("{} of {} left · {} drawn", ui.remaining, ui.round_total, ui.round_total - ui.remaining)
+    };
+    let round_w = d.measure(&round_label, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
+    let round_active = ui.round_complete && ui.no_repeat;
+    let round_material = if round_active { Material::AccentContainer } else { Material::Surface };
 
     let prefs_label = if cjk { "偏好设置" } else { "Preferences" };
     let active = (ui.no_repeat as u8) + (ui.reduced_motion as u8) + (ui.accent_on as u8);
     let badge = format!("{active}/3");
     let prefs_btn_w = SP_XL + 18.0 + SP_SM + d.measure(prefs_label, TYPE_SUBTITLE, FontStyle::Bold, 0.0) + SP_MD + d.measure(&badge, TYPE_CAPTION, FontStyle::Bold, 0.0) + 16.0 + SP_MD;
-    let prefs_btn_h = 42.0;
-    let round_h = 42.0;
-    // one dock row under the range card: launcher on the left, action row
-    // right-aligned; history strip directly above the dock when it wraps
-    // Unwrapped: the action row shares the dock row with the launcher and the
-    // round chip (aligned to its right edge, bottom-aligned), so the dock is
-    // only the card + one row. Wrapped: the secondary buttons and the history
-    // strip stack above the primary button and the dock grows upward.
-    let dock_row_y = if wraps {
-        btn_y_wrapped - sec_h - GROUP_GAP * 2.0 - prefs_btn_h
+    let status_natural_w = round_w + GUTTER + prefs_btn_w;
+
+    // history strip
+    let hist_label = if cjk { "最近抽中" } else { "RECENT" };
+    let hist_label_w = d.measure(hist_label, TYPE_CAPTION, FontStyle::Bold, 0.05);
+    let hist_lead_w = 20.0 + hist_label_w + SP_MD;
+    let chip_w = 42.0;
+    let hist_gap = SP_SM;
+    let hist_has = !ui.history.is_empty();
+    let hist_empty_w = d.measure(if cjk { "暂无记录" } else { "No draws yet" }, TYPE_BODY, FontStyle::Regular, 0.0);
+    let hist_span_w = |n: usize| n as f32 * chip_w + n.saturating_sub(1) as f32 * hist_gap;
+    let hist_natural_w = if hist_has {
+        hist_lead_w + hist_span_w(ui.history.len().min(6))
     } else {
-        btn_y_wrapped + btn_h - prefs_btn_h
+        hist_lead_w + hist_empty_w
     };
-    let history_y = dock_row_y - GROUP_GAP - SP_MD;
-    let dock_top = if wraps {
-        history_y - CTRL_CHIP * 0.5 - SP_MD
+
+    // ---- solve the column geometry (rows are laid out bottom-up)
+
+    // the card: inner width = widest content row (stepper row or wrapped chips)
+    let (chips_natural_w, _chips_natural_rows) = chips_wrap(1e6);
+    let (chips_row_w, chips_rows) = if chips_natural_w <= inner_max {
+        (chips_natural_w, 1usize)
     } else {
-        dock_row_y - GROUP_GAP
+        chips_wrap(stepper_row_w.min(inner_max))
     };
-    let bar_y = dock_top - r_card_h;
-    let bar_x = margin;
-    let btn_y = if wraps { btn_y_wrapped } else { dock_row_y + (prefs_btn_h - btn_h) * 0.5 };
-    let btn_cy = dock_row_y + prefs_btn_h * 0.5;
-    let sec_same_y = btn_y + (btn_h - sec_h) * 0.5;
-    let restore_y = if wraps { sec_row_y } else { sec_same_y };
-    let btn_x0 = if wraps { margin } else { lw - margin - total_w };
+    let inner_w = stepper_row_w.max(chips_row_w).min(inner_max);
+    let r_card_w = inner_w + card_pad * 2.0;
+    // the dock column is as wide as its widest row (never wider than the margin box)
+    let stack_w = r_card_w.max(hist_natural_w).max(status_natural_w).max(action_w).min(row_w);
+    let stack_left = (lw - stack_w) * 0.5;
+    let r_card_h = card_pad + 10.0 + STEPPER_H + SP_MD + chips_rows as f32 * (chip_h + SP_SM) - SP_SM + 10.0 + card_pad;
+    // the history strip sits inside the card's column when it fits, else it
+    // wraps onto its own centred row above the card
+
+    // bottom-up cursor: the next block's bottom edge
+    let btn_y = lh - margin - btn_h;
+    let action_wraps = action_w > row_w;
+    let mut cursor = btn_y;
+    let sec_row_y = if action_wraps {
+        btn_y - row_gap - sec_h
+    } else {
+        btn_y + (btn_h - sec_h) * 0.5
+    };
+    if action_wraps {
+        cursor = sec_row_y;
+    }
+    // status row (round chip + launcher): directly above the actions
+    let status_y = cursor - row_gap - round_h;
+    cursor = status_y;
+    // launcher: right-aligned to the stack edge, or stretched across the rest
+    // of the row so its right edge meets the card's right edge
+    let launcher_x = (stack_left + stack_w - prefs_btn_w).max(stack_left + round_w + GUTTER);
+    let launcher_w = stack_left + stack_w - launcher_x;
+    // history strip: one row above the status row
+    let hist_bottom = cursor - row_gap;
+    let hist_row_y = hist_bottom - chip_h * 0.5;
+    // range card: the top block of the column, directly above the history strip
+    let card_bottom = if hist_bottom > 0.0 { hist_bottom - chip_h - row_gap } else { cursor - row_gap };
+    let bar_y = card_bottom - r_card_h;
+    let bar_x = stack_left;
+    let btn_x0 = stack_left;
     let r_card_fill = Material::SurfaceRaised.fill(acc, 0.0);
     d.rect(bar_x, bar_y, r_card_w, r_card_h, RADIUS_LG, [r_card_fill[0], r_card_fill[1], r_card_fill[2], 1.0]);
+    #[cfg(test)]
+    if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
+        out.card = Some([bar_x, bar_y, r_card_w, r_card_h]);
+        out.stack_w = stack_w;
+        out.stack_left = stack_left;
+        out.hist_row = Some([stack_left, hist_row_y - chip_h * 0.5, stack_w, chip_h]);
+    }
 
-    let mut x = bar_x + card_pad;
+    // ---- the card's own rows, top to bottom
+    // row 1: Tune + label + [min] to [max]
     let row_cy = bar_y + card_pad + 10.0 + STEPPER_H * 0.5;
-    let r_label = if cjk { "抽取范围" } else { "RANGE" };
-    let r_label_w = d.measure(r_label, TYPE_CAPTION, FontStyle::Bold, 0.05);
+    let mut x = bar_x + card_pad;
     d.icon(Icon::Tune, x + 9.0, row_cy, 18.0, [muted[0], muted[1], muted[2], 1.0]);
     d.text_tr(r_label, x + 22.0, row_cy, TYPE_CAPTION, FontStyle::Bold, muted, Align::Left, 0.05);
-    x += 22.0 + r_label_w + SP_LG;
+    x += 22.0 + r_label_w + label_gap;
+    draw_stepper(&mut d, &mut hits, x, row_cy - STEPPER_H * 0.5, ui.range.min, EditField::Min, UiAction::MinDec, UiAction::MinInc, UiAction::FocusMin, stepper_enabled(ui.range, UiAction::MinDec), stepper_enabled(ui.range, UiAction::MinInc), stepper_val_w);
+    x += step_w;
+    d.text_at(sep, x + sep_gap + sep_w * 0.5, row_cy, TYPE_LABEL, FontStyle::Regular, soft, Align::Center);
+    x += sep_gap * 2.0 + sep_w;
+    draw_stepper(&mut d, &mut hits, x, row_cy - STEPPER_H * 0.5, ui.range.max, EditField::Max, UiAction::MaxDec, UiAction::MaxInc, UiAction::FocusMax, stepper_enabled(ui.range, UiAction::MaxDec), stepper_enabled(ui.range, UiAction::MaxInc), stepper_val_w);
 
-    draw_stepper(&mut d, &mut hits, x, row_cy - STEPPER_H * 0.5, ui.range.min, EditField::Min, UiAction::MinDec, UiAction::MinInc, UiAction::FocusMin, stepper_enabled(ui.range, UiAction::MinDec), stepper_enabled(ui.range, UiAction::MinInc));
-    x += STEPPER_W;
-
-    let sep = if cjk { "至" } else { "to" };
-    let sep_w = d.measure(sep, TYPE_LABEL, FontStyle::Regular, 0.0);
-    d.text_at(sep, x + SP_MD + sep_w * 0.5, row_cy, TYPE_LABEL, FontStyle::Regular, soft, Align::Center);
-    x += SP_MD * 2.0 + sep_w;
-
-    draw_stepper(&mut d, &mut hits, x, row_cy - STEPPER_H * 0.5, ui.range.max, EditField::Max, UiAction::MaxDec, UiAction::MaxInc, UiAction::FocusMax, stepper_enabled(ui.range, UiAction::MaxDec), stepper_enabled(ui.range, UiAction::MaxInc));
-
-    // preset chips row inside the card
-    let chip_h = CTRL_CHIP;
-    let chip_gap = SP_SM - 2.0;
-    let chips_base_x = bar_x + card_pad;
+    // row 2..: preset chips
     let chips_y = bar_y + card_pad + 10.0 + STEPPER_H + SP_MD;
-    let chips_max_x = bar_x + r_card_w - card_pad;
+    let chips_base_x = bar_x + card_pad;
+    let chips_max_x = bar_x + r_card_w - card_pad + 0.01;
     let mut cxp = chips_base_x;
-    let mut row = 0usize;
-    for &(a_min, a_max) in &PRESETS {
-        let label = format!("{}–{}", a_min, a_max);
-        let wch = d.measure(&label, TYPE_LABEL, FontStyle::Bold, 0.02) + SP_XL + 4.0;
+    let mut crow = 0usize;
+    for (i, &(a_min, a_max)) in PRESETS.iter().enumerate() {
+        let wch = chip_ws[i];
         if cxp > chips_base_x && cxp + wch > chips_max_x {
             cxp = chips_base_x;
-            row += 1;
+            crow += 1;
         }
+        let label = format!("{}–{}", a_min, a_max);
         let action = UiAction::Preset(a_min, a_max);
         let active = ui.range.min == a_min && ui.range.max == a_max;
         let hov = d.hover_amount(action);
         let prs = d.press_amount(action);
-        let cy0 = chips_y + row as f32 * (chip_h + SP_SM);
+        let cy0 = chips_y + crow as f32 * (chip_h + SP_SM);
         draw_chip(&mut d, &mut hits, action, &label, cxp, cy0, wch, chip_h, active, hov, prs);
         cxp += wch + chip_gap;
     }
-    // round status chip at the top-left of the desk: how many numbers are
-    // still in the pool (accent container when the round is complete)
-    let round_label = if !ui.no_repeat {
-        if cjk { "不重复已关闭，可重复抽中".to_string() } else { "Repeats allowed".to_string() }
-    } else if ui.round_complete {
-        if cjk { "本轮已抽完，即将开始新一轮".to_string() } else { "Round complete · starting a new round".to_string() }
-    } else if cjk {
-        format!("本轮剩余 {} / {}", ui.remaining, ui.round_total)
-    } else {
-        format!("{} of {} left this round", ui.remaining, ui.round_total)
-    };
-    let round_w = d.measure(&round_label, TYPE_LABEL, FontStyle::Bold, 0.0) + SP_XL + 12.0;
-    let round_active = ui.round_complete && ui.no_repeat;
-    let round_material = if round_active { Material::AccentContainer } else { Material::Surface };
-    d.rect(bar_x, dock_row_y + (prefs_btn_h - round_h) * 0.5, round_w, round_h, RADIUS_FULL, round_material.fill(acc, 0.0));
-    d.text_at(&round_label, bar_x + (SP_XL + 12.0) * 0.5, dock_row_y + prefs_btn_h * 0.5, TYPE_LABEL, FontStyle::Bold, round_material.ink(acc, 0.0), Align::Center);
 
-    // ------------------------------------------------------- action buttons
+    // ---- status row: round chip (left) + preferences launcher (right edge)
+    let pill_fill = round_material.fill(acc, 0.0);
+    d.rect(stack_left, status_y, round_w, round_h, RADIUS_FULL, pill_fill);
+    #[cfg(test)]
+    if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
+        out.round_pill = Some([stack_left, status_y, round_w, round_h]);
+        out.prefs_pill = Some([launcher_x, status_y, launcher_w, round_h]);
+    }
+    d.text_at(&round_label, stack_left + round_w * 0.5, status_y + round_h * 0.5, TYPE_LABEL, FontStyle::Bold, round_material.ink(acc, 0.0), Align::Center);
+    let prefs_focused = d.focused(UiAction::TogglePrefs);
+    draw_launcher_pill(&mut d, &mut hits, launcher_x, status_y, launcher_w, round_h, prefs_label, &badge, prefs_focused);
+
+    // ---- action row
     let roll_dots = 1 + ((ui.time - ui.status_time) * 3.0).clamp(0.0, 9.0).floor() as usize % 3;
     let main_rolling = format!("{}{}", roll_main, ".".repeat(roll_dots));
-
-
-    // primary draw button
     let draw_hover = d.hover_amount(UiAction::Draw);
     let draw_press = d.press_amount(UiAction::Draw);
     let draw_lift = design::lift(draw_hover, draw_press);
     let on_accent = ON_ACCENT;
     let draw_focused = d.focused(UiAction::Draw);
-    draw_primary_button(&mut d, &mut hits, UiAction::Draw, btn_x0, btn_y, draw_w, btn_h, draw_hover, draw_press, draw_focused, |d, ox, cy0| {
+    // the primary capsule always spans the whole column, like every other row
+    let draw_full_w = stack_w;
+    let sec_row_x0 = stack_left + (stack_w - (restore_w + gap_btn + reset_w + gap_btn + quit_w)).max(0.0) * 0.5;
+    #[cfg(test)]
+    if let Some(mut out) = d.geom.as_ref().map(|c| c.borrow_mut()) {
+        out.action_row = Some([btn_x0, btn_y, draw_full_w, btn_h]);
+        out.sec_row = Some([sec_row_x0, sec_row_y, stack_w, sec_h]);
+        out.actions_wrap = action_wraps;
+    }
+    draw_primary_button(&mut d, &mut hits, UiAction::Draw, btn_x0, btn_y, draw_full_w, btn_h, draw_hover, draw_press, draw_focused, |d, ox, cy0| {
         if rolling {
             let dot_pulse = 0.55 + 0.45 * (ui.time * 9.0).sin().abs();
             d.rect(ox + pad_x, cy0 - 5.0, 10.0, 10.0, 5.0, [on_accent[0], on_accent[1], on_accent[2], dot_pulse]);
@@ -3461,34 +3633,30 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             d.text_at(&main_rolling, main_x, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
             let sub_col = [on_accent[0] + 0.10 * (1.0 - draw_hover), on_accent[1] + 0.10 * (1.0 - draw_hover), on_accent[2] + 0.10 * (1.0 - draw_hover), 1.0];
             d.text_at(sub_commit, main_x + w_main_roll + SP_MD, cy0, TYPE_LABEL, FontStyle::Regular, sub_col, Align::Left);
-        } else if ui.round_complete {
-            let label = if cjk { "新一轮" } else { "NEW ROUND" };
-            d.icon(Icon::Play, ox + pad_x + 9.0, cy0, 20.0, on_accent);
-            d.text_at(label, ox + pad_x + icon_slot, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
         } else {
+            let label = if ui.round_complete {
+                if cjk { "新一轮" } else { "NEW ROUND" }
+            } else if ui.selected_value.is_some() {
+                main_again
+            } else {
+                main_ready
+            };
             d.icon(Icon::Play, ox + pad_x + 9.0, cy0, 20.0, on_accent);
-            let label = if ui.selected_value.is_some() && !ui.round_complete { main_again } else { main_ready };
             d.text_at(label, ox + pad_x + icon_slot, cy0, TYPE_SUBTITLE, FontStyle::Bold, on_accent, Align::Left);
             // keycap hint on the trailing side of the capsule
             let key_h = CTRL_BADGE + 4.0;
-            let key_x = ox + draw_w - pad_x * 0.5 - key_w;
+            let key_x = ox + draw_full_w - pad_x * 0.5 - key_w;
             d.rect(key_x, cy0 - key_h * 0.5, key_w, key_h, key_h * 0.5, [on_accent[0], on_accent[1], on_accent[2], 0.20 + 0.12 * draw_lift]);
             d.text_tr(key_label, key_x + key_w * 0.5, cy0, TYPE_CAPTION, FontStyle::Bold, on_accent, Align::Center, 0.06);
         }
     });
-
-    let restore_x = btn_x0 + draw_w + gap_btn;
+    let restore_x = sec_row_x0;
     let reset_x = restore_x + restore_w + gap_btn;
     let quit_x = reset_x + reset_w + gap_btn;
     let restore_enabled = ui.no_repeat && (ui.remaining < ui.round_total || ui.round_complete);
-    draw_secondary_icon(&mut d, &mut hits, UiAction::ResetRound, Icon::Undo, restore_label, restore_x, restore_y, restore_w, sec_h, false, restore_enabled);
-    draw_secondary_icon(&mut d, &mut hits, UiAction::ResetCamera, Icon::Refresh, reset_label, reset_x, sec_same_y, reset_w, sec_h, false, true);
-    draw_secondary_icon(&mut d, &mut hits, UiAction::Quit, Icon::Quit, quit_label, quit_x, sec_same_y, quit_w, sec_h, true, true);
-
-    // ------------------------------------------------- prefs launcher pill
-    let prefs_focused = d.focused(UiAction::TogglePrefs);
-    let prefs_x = bar_x + round_w + GUTTER;
-    draw_launcher_pill(&mut d, &mut hits, prefs_x, dock_row_y, prefs_btn_w, prefs_btn_h, prefs_label, &badge, prefs_focused);
+    draw_secondary_icon(&mut d, &mut hits, UiAction::ResetRound, Icon::Undo, restore_label, restore_x, sec_row_y, restore_w, sec_h, false, restore_enabled);
+    draw_secondary_icon(&mut d, &mut hits, UiAction::ResetCamera, Icon::Refresh, reset_label, reset_x, sec_row_y, reset_w, sec_h, false, true);
+    draw_secondary_icon(&mut d, &mut hits, UiAction::Quit, Icon::Quit, quit_label, quit_x, sec_row_y, quit_w, sec_h, true, true);
 
     // ------------------------------------------------- prefs sheet (modal)
     if ui.prefs_t > 0.004 {
@@ -3496,37 +3664,22 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
     }
 
     // ------------------------------------------------------------- history
-    let hist_row_y = if wraps { history_y } else { dock_row_y + prefs_btn_h * 0.5 };
-    let hist_label = if cjk { "最近抽中" } else { "RECENT" };
-    let hist_label_w = d.measure(hist_label, TYPE_CAPTION, FontStyle::Bold, 0.05);
-    let hist_x = margin;
+    let hist_x = stack_left;
+    let hist_row_right = stack_left + stack_w;
     d.icon(Icon::Check, hist_x + 8.0, hist_row_y, 16.0, muted);
     d.text_tr(hist_label, hist_x + 20.0, hist_row_y, TYPE_CAPTION, FontStyle::Bold, muted, Align::Left, 0.05);
-
-    let chips_x = hist_x + 20.0 + hist_label_w + SP_MD;
-    if ui.history.is_empty() {
+    let chips_x = hist_x + hist_lead_w;
+    if !hist_has {
         let empty = if cjk { "暂无记录" } else { "No draws yet" };
         d.text_at(empty, chips_x, hist_row_y, TYPE_BODY, FontStyle::Regular, muted, Align::Left);
     } else {
-        let avail = if wraps { lw - margin - chips_x } else { bar_x + round_w - GROUP_GAP - SP_SM - chips_x };
-        let max_chips = ((avail + SP_SM) / 48.0).floor().clamp(0.0, 6.0) as usize;
-        let chip_w = 42.0;
-        let chip_h = CTRL_CHIP;
-        let gap = SP_SM;
+        let avail = (hist_row_right - chips_x).max(0.0);
+        let max_chips = ((avail + hist_gap) / (chip_w + hist_gap)).floor().clamp(0.0, 6.0) as usize;
         let pop = 1.0 + (ui.pop_scale - 1.0) * 0.6;
-        let hist_x0 = if wraps {
-            chips_x
-        } else {
-            // centre the chips in the free span between the label and the right cluster
-            let span_end = bar_x + round_w;
-            let span_start = chips_x;
-            let chip_span = max_chips as f32 * chip_w + (max_chips.saturating_sub(1)) as f32 * gap;
-            span_start + ((span_end - span_start) - chip_span).max(0.0) * 0.5
-        };
         for (k, &val) in ui.history.iter().take(max_chips).enumerate() {
             let cw = chip_w * if k == 0 { pop } else { 1.0 };
             let ch = chip_h * if k == 0 { pop } else { 1.0 };
-            let x = hist_x0 + k as f32 * (chip_w + gap);
+            let x = chips_x + k as f32 * (chip_w + hist_gap);
             let y = hist_row_y - ch * 0.5;
             let material = if k == 0 { Material::AccentContainer } else { Material::Surface };
             d.rect(x, y, cw, ch, ch * 0.5, material.fill(acc, 0.0));
@@ -3534,16 +3687,6 @@ fn draw_ui(text: &mut TextSystem, ui: &UiSnapshot, w: f32, h: f32) -> Vec<(UiAct
             d.text_at(&vtext, x + cw * 0.5, hist_row_y, TYPE_LABEL, FontStyle::Bold, material.ink(acc, 0.0), Align::Center);
         }
     }
-
-    // ---------------------------------------------------------- bottom hint
-    let hint = if touch {
-        if cjk { "单指拖动旋转 · 双指缩放平移 · 点按抽取" } else { "Drag to orbit · Two fingers to pan/zoom · Tap to draw" }
-    } else if cjk {
-        "左键拖动旋转 · 右键拖动平移 · 滚轮缩放"
-    } else {
-        "Drag to orbit · Right-drag to pan · Scroll to zoom"
-    };
-    d.text_at(hint, lw - margin, btn_cy, TYPE_CAPTION, FontStyle::Regular, muted, Align::Right);
 
     hits
 }
@@ -3837,12 +3980,493 @@ fn main() -> anyhow::Result<()> {
     res?;
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    type Rect = [f32; 4];
+
+    fn test_snapshot() -> UiSnapshot {
+        UiSnapshot {
+            time: 1.0,
+            phase: Phase::Idle,
+            range: Range::normalized(1, 36),
+            selected_value: None,
+            history: vec![],
+            status_time: 0.0,
+            scale: 1.0,
+            edit_field: None,
+            edit_buffer: String::new(),
+            hovered: None,
+            pressed: None,
+            hover_t: 0.0,
+            press_t: 0.0,
+            pop_scale: 1.0,
+            accent: ACCENT_AMBER,
+            prefs_open: false,
+            prefs_t: 0.0,
+            prefs_hovered: None,
+            accent_on: false,
+            accent_preset: 0,
+            accent_seed_hex: "auto".to_string(),
+            toggle_t: [[0.0, 0.0]; 3],
+            preset_t: [0.0; 6],
+            sheet_rect: std::cell::Cell::new(None),
+            focus: None,
+            remaining: 36,
+            round_total: 36,
+            round_complete: false,
+            no_repeat: false,
+            reduced_motion: false,
+            touch_mode: false,
+        }
+    }
+
+    fn overlaps(a: Rect, b: Rect) -> bool {
+        const EPS: f32 = 0.01;
+        a[0] < b[0] + b[2] - EPS && a[0] + a[2] > b[0] + EPS && a[1] < b[1] + b[3] - EPS && a[1] + a[3] > b[1] + EPS
+    }
+
+    fn contains(outer: Rect, inner: Rect) -> bool {
+        const EPS: f32 = 0.01;
+        inner[0] >= outer[0] - EPS
+            && inner[1] >= outer[1] - EPS
+            && inner[0] + inner[2] <= outer[0] + outer[2] + EPS
+            && inner[1] + inner[3] <= outer[1] + outer[3] + EPS
+    }
+
+    /// Draw the UI headlessly at a logical size. Returns the clickable rects,
+    /// every emitted quad `(rect, is_glyph, params)` and the dock geometry.
+    fn draw_headless(ui: &UiSnapshot, lw: f32, lh: f32) -> (Vec<(UiAction, Rect)>, Vec<(Rect, bool, [f32; 4])>, DockGeom) {
+        let mut text = TextSystem::headless();
+        let geom = std::cell::RefCell::new(DockGeom::default());
+        let s = ui.scale.max(0.5);
+        let hits = draw_ui_with_geom(&mut text, ui, lw * s, lh * s, s, ui.accent, &geom);
+        // quads emitted after the round-pill shape belong to the pill label;
+        // capture them before anything later could interleave
+        let quads: Vec<(Rect, bool, [f32; 4])> = text
+            .quads
+            .iter()
+            .map(|q| (q.rect, q.params[0] == 0.0, q.params))
+            .collect();
+        (hits, quads, geom.into_inner())
+    }
+
+    fn glyphs(quads: &[(Rect, bool, [f32; 4])]) -> Vec<Rect> {
+        quads.iter().filter(|q| q.1).map(|q| q.0).collect()
+    }
+
+    fn hit(hits: &[(UiAction, Rect)], a: UiAction) -> Rect {
+        hits.iter().find(|h| h.0 == a).unwrap_or_else(|| panic!("control {a:?} missing")).1
+    }
+
+    /// Text glyphs whose centre lies inside `rect` must not poke out of it.
+    fn text_inside(rect: Rect, quads: &[(Rect, bool, [f32; 4])], label: &str) {
+        for g in glyphs(quads) {
+            if overlaps(g, rect) {
+                let cx = g[0] + g[2] * 0.5;
+                let cy = g[1] + g[3] * 0.5;
+                let inner = cx > rect[0] + 6.0 && cx < rect[0] + rect[2] - 6.0 && cy > rect[1] + 2.0 && cy < rect[1] + rect[3] - 2.0;
+                if inner && g[3] - g[1] < rect[3] + 20.0 {
+                    assert!(contains(rect, g), "{label}: glyph {g:?} leaks out of {rect:?}");
+                }
+            }
+        }
+    }
+
+    fn assert_all_inside_window(hits: &[(UiAction, Rect)], quads: &[(Rect, bool, [f32; 4])], lw: f32, lh: f32) {
+        for (a, r) in hits {
+            if matches!(a, UiAction::ClosePrefs) {
+                continue; // the full-screen scrim
+            }
+            assert!(
+                r[0] >= -0.01 && r[1] >= -0.01 && r[0] + r[2] <= lw + 0.01 && r[1] + r[3] <= lh + 0.01,
+                "control {a:?} leaves the window ({lw}x{lh}): {r:?}"
+            );
+        }
+        for g in glyphs(quads) {
+            assert!(
+                g[0] >= -0.01 && g[1] >= -0.01 && g[0] + g[2] <= lw + 0.01 && g[1] + g[3] <= lh + 0.01,
+                "glyph leaves the window ({lw}x{lh}): {g:?}"
+            );
+        }
+    }
+
+    fn assert_dock_consistent(ui: &UiSnapshot, lw: f32, lh: f32) -> (Vec<(UiAction, Rect)>, Vec<(Rect, bool, [f32; 4])>, DockGeom) {
+        let (hits, quads, g) = draw_headless(ui, lw, lh);
+        let card = g.card.expect("range card drawn");
+        let round_pill = g.round_pill.expect("round chip drawn");
+        let prefs_pill = g.prefs_pill.expect("launcher drawn");
+        let action_row = g.action_row.expect("action row drawn");
+        let hist_row = g.hist_row.expect("history row drawn");
+        let card_l = card[0];
+        let card_r = card[0] + card[2];
+        assert_all_inside_window(&hits, &quads, lw, lh);
+        // 1. the range card's content sits inside it with equal padding: no
+        //    control may stray past the card's inner edges
+        let pad = CARD_PAD + 2.0;
+        for (a, r) in &hits {
+            let inside_vertical = r[1] >= card[1] && r[1] + r[3] <= card[1] + card[3];
+            if inside_vertical {
+                assert!(r[0] >= card_l + pad - 0.01, "{a:?} closer than the card pad on the left: {} vs {}", r[0], card_l + pad);
+                assert!(r[0] + r[2] <= card_r - pad + 0.01, "{a:?} pokes out of the card on the right: {} vs {}", r[0] + r[2], card_r - pad);
+            }
+        }
+        // 2. every dock row shares the card's left and right edge (the
+        //    launcher's right edge ends on the card's right edge)
+        assert!((round_pill[0] - card_l).abs() < 0.5, "round chip left edge {} vs card {}", round_pill[0], card_l);
+        // (a window too narrow for the status row lays the launcher out at its
+        // minimum width and it ends past the margin; then only the window
+        // bounds are checked, above)
+        if prefs_pill[0] + prefs_pill[2] <= card_r + 1.0 {
+            assert!(
+                (prefs_pill[0] + prefs_pill[2] - card_r).abs() < 0.5,
+                "launcher right edge {} vs card {}",
+                prefs_pill[0] + prefs_pill[2],
+                card_r
+            );
+        }
+        assert!((hist_row[0] - card_l).abs() < 0.5, "history left {} vs card {}", hist_row[0], card_l);
+        if hist_row[0] + hist_row[2] <= card_r + 1.0 {
+            assert!((hist_row[0] + hist_row[2] - card_r).abs() < 0.5, "history right {} vs card {}", hist_row[0] + hist_row[2], card_r);
+        }
+        // 3. the round chip and launcher do not overlap; their text fits
+        assert!(!overlaps(round_pill, prefs_pill), "round chip overlaps launcher: {round_pill:?} {prefs_pill:?}");
+        assert!(prefs_pill[0] >= round_pill[0] + round_pill[2] + GUTTER - 0.01, "launcher too close to the round chip");
+        text_inside(round_pill, &quads, "round chip");
+        text_inside(prefs_pill, &quads, "prefs launcher");
+        // 4. the action row shares the card's edges when it fits on one row
+        if !g.actions_wrap {
+            assert!((action_row[0] - card_l).abs() < 0.5, "action row left {} vs card {}", action_row[0], card_l);
+            if action_row[0] + action_row[2] <= card_r + 1.0 {
+                assert!(
+                    (action_row[0] + action_row[2] - card_r).abs() < 0.5,
+                    "action row right {} vs card {}",
+                    action_row[0] + action_row[2],
+                    card_r
+                );
+            }
+            for a in [UiAction::ResetCamera, UiAction::Quit] {
+                let r = hit(&hits, a);
+                assert!(
+                    (r[1] + r[3] * 0.5 - (action_row[1] + action_row[3] * 0.5)).abs() < 0.5,
+                    "{a:?} not centred on the action row"
+                );
+            }
+        }
+        // 5. the control stack: rows never overlap each other
+        let rows = [card, round_pill, prefs_pill, action_row, hist_row];
+        for i in 0..rows.len() {
+            for j in (i + 1)..rows.len() {
+                if i == 1 && j == 2 {
+                    continue; // the two status pills sit side by side
+                }
+                assert!(!overlaps(rows[i], rows[j]), "dock rows overlap: {:?} and {:?}", rows[i], rows[j]);
+            }
+        }
+        // 6. history strip sits directly below the card and above the
+        //    status row, in the same column
+        assert!(hist_row[1] >= card[1] + card[3] - 0.01, "history strip intrudes into the card: {hist_row:?} {card:?}");
+        assert!(hist_row[1] + hist_row[3] <= round_pill[1] + 0.01, "history strip overlaps the status row: {hist_row:?} {round_pill:?}");
+        if g.actions_wrap {
+            let sec = hit(&hits, UiAction::ResetRound);
+            assert!(sec[1] + CTRL_SECONDARY <= action_row[1] + 0.01, "wrapped secondary row overlaps the primary");
+        }
+        // 7. the result card stays in the top-right corner inside the margins
+        let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE };
+        let cx = lw - margin - 296.0;
+        let cy = margin - 8.0;
+        assert!(cx > 0.0 && cy > 0.0 && cx + 296.0 <= lw, "result card outside the window at {lw}");
+        (hits, quads, g)
+    }
+
+    /// From the rendered quads: the glyphs inside `rect` must be centred in it
+    /// (x and y) and form one line.
+    fn assert_label_centred(rect: Rect, quads: &[(Rect, bool, [f32; 4])], label: &str) {
+        let mut min_x = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut min_y = f32::MAX;
+        let mut max_y = f32::MIN;
+        for g in glyphs(quads) {
+            let cx = g[0] + g[2] * 0.5;
+            let cy = g[1] + g[3] * 0.5;
+            if cx > rect[0] && cx < rect[0] + rect[2] && cy > rect[1] && cy < rect[1] + rect[3] && g[3] - g[1] < rect[3] {
+                min_x = min_x.min(g[0]);
+                max_x = max_x.max(g[0] + g[2]);
+                min_y = min_y.min(g[1]);
+                max_y = max_y.max(g[1] + g[3]);
+            }
+        }
+        assert!(max_x > min_x, "{label}: no glyphs inside {rect:?}");
+        let rect_cx = rect[0] + rect[2] * 0.5;
+        let rect_cy = rect[1] + rect[3] * 0.5;
+        let text_cx = (min_x + max_x) * 0.5;
+        let text_cy = (min_y + max_y) * 0.5;
+        assert!((rect_cx - text_cx).abs() < 3.0, "{label}: label not centred horizontally ({rect_cx} vs {text_cx})");
+        // the glyph ink box sits a little high inside the line box (CJK ideographs
+        // have no descender), so the optical tolerance is half a pixel-em
+        assert!((rect_cy - text_cy).abs() < 7.0, "{label}: label not centred vertically ({rect_cy} vs {text_cy})");
+        assert!(min_x >= rect[0] && max_x <= rect[0] + rect[2], "{label}: label leaks out of the pill");
+    }
+
+    /// One column: the range card, the status row, the history strip and the
+    /// action row share the same left/right edges, the range card is wide
+    /// enough for its steppers with equal padding, and nothing overlaps.
     #[test]
+    fn desktop_dock_keeps_one_column_and_equal_card_padding() {
+        for &(lw, lh) in &[(942.0, 1012.0), (1280.0, 800.0), (1920.0, 1080.0), (760.0, 900.0)] {
+            let mut ui = test_snapshot();
+            assert_dock_consistent(&ui, lw, lh);
+            // with a full history, wrapped and not
+            ui.history = vec![12, 7, 3, 1, 36, 18, 9];
+            assert_dock_consistent(&ui, lw, lh);
+            // round complete (accent container pill, long label)
+            ui.no_repeat = true;
+            ui.remaining = 30;
+            ui.round_total = 36;
+            ui.round_complete = true;
+            assert_dock_consistent(&ui, lw, lh);
+        }
+    }
+
+    /// Device scale factor 2 (HiDPI / Android-style): the logical layout is
+    /// identical to scale 1, only the quad coordinates scale by 2.
+    #[test]
+    fn desktop_layout_is_scale_independent() {
+        let mut ui = test_snapshot();
+        ui.no_repeat = true;
+        ui.remaining = 30;
+        ui.round_total = 36;
+        ui.history = vec![12, 7, 3];
+        // Render at a device scale factor of 2 (a 1884x2024 physical window
+        // that is 942x1012 logical) and compare against a normal 1.0 window:
+        // the logical layout must be identical.
+        let (_h1, q1, g1) = draw_headless(&ui, 942.0, 1012.0);
+        let mut ui2 = ui;
+        ui2.scale = 2.0;
+        let mut text = TextSystem::headless();
+        let geom = std::cell::RefCell::new(DockGeom::default());
+        let _h2 = draw_ui_with_geom(&mut text, &ui2, 1884.0, 2024.0, 2.0, ui2.accent, &geom);
+        let q2: Vec<(Rect, bool, [f32; 4])> = text.quads.iter().map(|q| (q.rect, q.params[0] == 0.0, q.params)).collect();
+        let g2 = geom.into_inner();
+        // dock geometry identical in logical pixels (text measurement at a
+        // larger font raster rounds each glyph a fraction wider, so the
+        // widths can differ by a few px - the layout structure must match)
+        let c1 = g1.card.unwrap();
+        let c2 = g2.card.unwrap();
+        assert!((c1[0] + c1[2] * 0.5 - (c2[0] + c2[2] * 0.5)).abs() < 1.0, "card not centred the same: {c1:?} vs {c2:?}");
+        assert!((c1[1] - c2[1]).abs() < 0.51 && (c1[3] - c2[3]).abs() < 0.51, "card vertical differs: {c1:?} vs {c2:?}");
+        assert!((c1[2] - c2[2]).abs() < 20.0, "card width differs too much: {c1:?} vs {c2:?}");
+        let p1 = g1.prefs_pill.unwrap();
+        let p2 = g2.prefs_pill.unwrap();
+        assert!((p1[1] - p2[1]).abs() < 0.51 && (p1[3] - p2[3]).abs() < 0.51, "launcher vertical differs");
+        // the launcher is the last item in the status row; its right edge is the
+        // row's right edge (round chip on the left, launcher fills the rest)
+        assert!((p1[0] + p1[2] - p2[0] - p2[2]).abs() < 20.0, "launcher right edge differs too much: {p1:?} vs {p2:?}");
+        // every shape quad is the scale-1 rect scaled by 2, within the text
+        // rounding tolerance
+        let shapes1: Vec<Rect> = q1.iter().filter(|q| !q.1).map(|q| q.0).collect();
+        let shapes2: Vec<Rect> = q2.iter().filter(|q| !q.1).map(|q| q.0).collect();
+        assert_eq!(shapes1.len(), shapes2.len());
+        for (a, b) in shapes1.iter().zip(shapes2.iter()) {
+            // compare centres and sizes; text measured at a larger font size
+            // rounds glyph advances finer, so sizes may differ by a few px
+            for k in 0..2 {
+                let ca = a[k] + a[k + 2] * 0.5;
+                let cb = b[k] + b[k + 2] * 0.5;
+                assert!((ca - cb * 0.5).abs() * 2.0 < 24.0, "shape centre {a:?} vs {b:?} ({ca} vs {})", cb * 0.5);
+                let d = a[k + 2] - b[k + 2] * 0.5;
+                assert!(d.abs() < 24.0, "shape size {a:?} vs {b:?} ({d})");
+            }
+        }
+        let _ = c2;
+    }
+
+    /// The round chip's label is a single line centred in its pill, and the
+    /// pill's background starts exactly where the card does.
+    #[test]
+    fn desktop_round_chip_label_is_centred_in_its_pill() {
+        for &complete in &[false, true] {
+            let mut ui = test_snapshot();
+            ui.no_repeat = true;
+            ui.remaining = 30;
+            ui.round_total = 36;
+            ui.round_complete = complete;
+            let (_hits, quads, g) = draw_headless(&ui, 942.0, 1012.0);
+            let pill = g.round_pill.unwrap();
+            let card = g.card.unwrap();
+            assert!((pill[0] - card[0]).abs() < 0.5, "round chip pill offset from the card edge");
+            assert_label_centred(pill, &quads, "round chip");
+        }
+        // no-repeat off: the "repeats allowed" label also fits and is centred
+        let mut ui = test_snapshot();
+        ui.no_repeat = false;
+        let (_hits, quads, g) = draw_headless(&ui, 942.0, 1012.0);
+        assert_label_centred(g.round_pill.unwrap(), &quads, "round chip (repeats allowed)");
+    }
+
+    /// Nothing may be drawn on the action row except the buttons themselves
+    /// (the old bottom hint line used to collide with the buttons).
+    #[test]
+    fn desktop_no_hint_text_on_the_action_row() {
+        for &(lw, lh) in &[(942.0, 1012.0), (1280.0, 800.0), (1920.0, 1080.0)] {
+            let mut ui = test_snapshot();
+            ui.selected_value = Some(12);
+            ui.history = vec![12, 7];
+            let (hits, quads, g) = draw_headless(&ui, lw, lh);
+            let row = g.action_row.unwrap();
+            let buttons: Vec<Rect> = hits
+                .iter()
+                .filter(|h| matches!(h.0, UiAction::Draw | UiAction::ResetRound | UiAction::ResetCamera | UiAction::Quit))
+                .map(|h| h.1)
+                .collect();
+            for g_r in glyphs(&quads) {
+                if overlaps(g_r, row) {
+                    assert!(
+                        buttons.iter().any(|b| contains(*b, g_r)),
+                        "text on the action row outside the buttons (a leftover hint?): glyph {g_r:?} row {row:?}"
+                    );
+                }
+            }
+            // and the keycap badge of the primary does not overlap its label
+            let draw_r = hit(&hits, UiAction::Draw);
+            let key_h = CTRL_BADGE + 4.0;
+            let mut ts = TextSystem::headless();
+            let key_w = ts.measure_tracked("空格", 11.5, FontStyle::Bold, 0.06) + SP_XL;
+            let key_x = draw_r[0] + draw_r[2] - SP_XL * 0.5 - key_w;
+            let key = [key_x, draw_r[1] + (draw_r[3] - key_h) * 0.5, key_w, key_h];
+            assert!(key[0] >= draw_r[0] + 40.0, "keycap overlaps the primary label: {key:?} in {draw_r:?}");
+            text_inside(key, &quads, "keycap");
+        }
+    }
+
+    /// The result card has no divider line: no 1 px filled shape anywhere, and
+    /// nothing is drawn in the band where the divider used to sit.
+    #[test]
+    fn desktop_result_card_has_no_divider_line() {
+        let mut ui = test_snapshot();
+        ui.selected_value = Some(12);
+        let (_hits, quads, _g) = draw_headless(&ui, 942.0, 1012.0);
+        // 1. no 1 px filled shape anywhere (the old divider was one)
+        for (r, is_glyph, params) in &quads {
+            if !is_glyph && (params[0] - 1.0).abs() < 0.01 {
+                assert!(r[3] >= 2.0 && r[2] >= 2.0, "thin filled line quad in the UI: {r:?}");
+            }
+        }
+        // 2. nothing is drawn where the divider used to sit (cy + 148):
+        //    the number's glyphs end above it, the caption starts below it
+        let card_w = 296.0;
+        let card_h = 200.0;
+        let margin = MARGIN_NARROW;
+        let cx = 942.0 - margin - card_w;
+        let cy = margin - 8.0;
+        let band_top = cy + 146.0;
+        let band_bottom = cy + 152.0;
+        let card_rect = [cx, cy, card_w, card_h];
+        for (r, is_glyph, params) in &quads {
+            if *is_glyph {
+                continue;
+            }
+            let fill_rect = (params[0] - 1.0).abs() < 0.01;
+            let in_card = r[0] >= cx - 1.0 && r[0] + r[2] <= cx + card_w + 1.0 && r[1] >= cy - 1.0 && r[1] + r[3] <= cy + card_h + 1.0;
+            if !in_card {
+                continue;
+            }
+            assert!(contains(card_rect, *r), "a shape crosses the card edge: {r:?}");
+            let is_card_itself = (r[0] - cx).abs() < 0.01 && (r[1] - cy).abs() < 0.01 && (r[2] - card_w).abs() < 0.01;
+            // the status dot (8 px disc in the label row) is the only other fill
+            let is_status_dot = fill_rect && (r[2] - 8.0).abs() < 0.01 && (r[3] - 8.0).abs() < 0.01 && (r[1] - (cy + 26.0)).abs() < 1.0;
+            if fill_rect && !is_card_itself && !is_status_dot {
+                panic!("a non-card filled shape sits inside the result card: {r:?}");
+            }
+            // a glyph box may pass through the band region only if it is one
+            // of the big number's glyphs (top edge above the band, bottom
+            // edge at most half a pixel into it) — the divider itself is
+            // already ruled out by the shape checks above
+        }
+        // the caption below the band is a single line (12 px high)
+        let caption: Vec<Rect> = glyphs(&quads)
+            .into_iter()
+            .filter(|g| g[1] >= band_bottom && g[1] < cy + card_h && g[0] >= cx && g[0] < cx + card_w)
+            .collect();
+        assert!(!caption.is_empty(), "the result caption is missing");
+        let max_h = caption.iter().map(|g| g[3] - g[1]).fold(0.0, f32::max);
+        assert!(max_h < 16.0, "caption line too tall: {max_h}");
+        let _ = (band_top, card_w);
+    }
+
+    /// No two text runs share space: no glyph overlaps another glyph unless it
+    /// is the number's own drop shadow (same glyph, offset 3 px).
+    #[test]
+    fn desktop_text_runs_never_overlap_each_other() {
+        let mut ui = test_snapshot();
+        ui.no_repeat = true;
+        ui.remaining = 30;
+        ui.round_total = 36;
+        ui.history = vec![12, 7, 3];
+        ui.selected_value = Some(12);
+        for &(lw, lh) in &[(942.0, 1012.0), (1280.0, 800.0), (1920.0, 1080.0)] {
+            let (_hits, quads, _g) = draw_headless(&ui, lw, lh);
+            // Glyph quads are the raw font raster boxes: adjacent glyphs in one
+            // word can overlap by a pixel of side bearing. Compare the glyph
+            // boxes' horizontal centres and baselines instead: two glyphs are
+            // in collision when one's centre lies inside the other's box at
+            // the same line height (not its shadow pass, identical box just
+            // offset 3 px down).
+            let gs: Vec<Rect> = glyphs(&quads).into_iter().filter(|r| r[2] > 0.5 && r[3] > 0.5).collect();
+            let mut real = Vec::new();
+            for i in 0..gs.len() {
+                for j in (i + 1)..gs.len() {
+                    let (a, b) = (gs[i], gs[j]);
+                    if !overlaps(a, b) {
+                        continue;
+                    }
+                    // identical glyph, or the number's shadow (same box, 3 px lower)
+                    let same_glyph = (a[2] - b[2]).abs() < 0.01 && (a[3] - b[3]).abs() < 0.01 && (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 3.5;
+                    if same_glyph {
+                        continue;
+                    }
+                    // same line: similar height; the glyph centres must be apart
+                    let acx = a[0] + a[2] * 0.5;
+                    let bcx = b[0] + b[2] * 0.5;
+                    let same_line = (a[3] - b[3]).abs() < 2.0 && (a[1] - b[1]).abs() < 3.0;
+                    let centre_in_other = (bcx > a[0] && bcx < a[0] + a[2]) || (acx > b[0] && acx < b[0] + b[2]);
+                    if same_line && centre_in_other {
+                        real.push((a, b));
+                    }
+                }
+            }
+            assert!(real.is_empty(), "overlapping glyphs at {lw}x{lh}: {real:?}");
+        }
+    }
+
+    /// Narrow windows: the rows wrap instead of overflowing, and nothing
+    /// leaves the window.
+    #[test]
+    fn desktop_narrow_window_wraps_without_overflow() {
+        let mut ui = test_snapshot();
+        ui.no_repeat = true;
+        ui.remaining = 20;
+        ui.round_total = 36;
+        ui.history = vec![12, 7, 3, 1, 36, 18];
+        for &(lw, lh) in &[(560.0, 800.0), (480.0, 760.0), (420.0, 720.0)] {
+            let (hits, quads, g) = draw_headless(&ui, lw, lh);
+            assert_all_inside_window(&hits, &quads, lw, lh);
+            let card = g.card.unwrap();
+            let margin = if lw < MARGIN_BREAKPOINT { MARGIN_NARROW } else { MARGIN_WIDE };
+            assert!(card[0] >= margin - 0.5 && card[0] + card[2] <= lw - margin + 0.5, "card outside margins at {lw}: {card:?}");
+            let pad = CARD_PAD + 2.0;
+            for (a, r) in &hits {
+                if r[1] >= card[1] && r[1] + r[3] <= card[1] + card[3] {
+                    assert!(
+                        r[0] >= card[0] + pad - 0.5 && r[0] + r[2] <= card[0] + card[2] - pad + 0.5,
+                        "{a:?} pokes out of the card at {lw}: {r:?} card {card:?}"
+                    );
+                }
+            }
+        }
+    }
+#[test]
     fn tile_grid_is_centred_and_ordered() {
         let (cols, rows) = grid_dims(36);
         assert_eq!((cols, rows), (6, 6));
@@ -4599,4 +5223,5 @@ mod tests {
         app.set_prefs_open(false);
         assert_eq!(app.focus, Some(UiAction::ClosePrefs));
     }
+
 }

@@ -2,6 +2,7 @@ package com.ksirf.luckygrid
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
@@ -11,7 +12,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,10 +24,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -36,16 +38,13 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LoadingIndicator
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.toPath
-import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -56,7 +55,6 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -77,6 +75,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -127,8 +126,9 @@ fun LuckyScreen(
     val haptics = LocalHapticFeedback.current
     var showEdit by remember { mutableStateOf(false) }
     var showPrefs by remember { mutableStateOf(false) }
+    // first-run gesture hint: shown until the first draw starts, then stays away
+    var hintSeen by remember { mutableStateOf(false) }
 
-    // Animation clock: advances the board state once per frame.
     LaunchedEffect(state) {
         var last = 0L
         while (true) {
@@ -142,6 +142,9 @@ fun LuckyScreen(
     }
     LaunchedEffect(state.selected) {
         if (state.selected != null) haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+    }
+    LaunchedEffect(state.rolling) {
+        if (state.rolling) hintSeen = true
     }
     LaunchedEffect(state.range) { onRangeChanged(state.range) }
     LaunchedEffect(state.history) { onHistoryChanged(state.history) }
@@ -181,25 +184,35 @@ fun LuckyScreen(
                     state = state,
                     modifier = Modifier.align(Alignment.TopEnd).padding(DesignTokens.Space.md),
                 )
-                if (!compact) {
-                    Row(
+                if (!compact && !hintSeen && state.history.isEmpty()) {
+                    // first-run gesture hint: one quiet line in its own opaque tonal
+                    // capsule (DESIGN.md §3: containers are opaque), retracts after the first draw
+                    Surface(
+                        shape = Capsule,
+                        color = DesignTokens.Surface.low,
+                        contentColor = DesignTokens.Ink.secondary,
                         modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(DesignTokens.Space.md),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            .align(Alignment.TopStart)
+                            .padding(DesignTokens.Space.sm),
                     ) {
-                        Icon(
-                            UiIcons.Tune,
-                            contentDescription = null,
-                            tint = DesignTokens.Ink.muted,
-                            modifier = Modifier.size(13.dp),
-                        )
-                        Text(
-                            "拖动旋转 · 双指缩放平移 · 点按抽取",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = DesignTokens.Ink.muted,
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                UiIcons.Tune,
+                                contentDescription = null,
+                                tint = DesignTokens.Ink.muted,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                "拖拽旋转 · 双指缩放 · 点按抽取",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = DesignTokens.Ink.secondary,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
@@ -276,11 +289,13 @@ fun LuckyScreen(
                         contentColor = DesignTokens.Ink.primary,
                     ),
                     contentPadding = PaddingValues(horizontal = 12.dp),
-                    modifier = Modifier.height(DesignTokens.Size.secondaryHeight),
+                    modifier = Modifier
+                        .height(DesignTokens.Size.secondaryHeight)
+                        .widthIn(min = DesignTokens.Size.secondaryHeight),
                 ) {
                     Icon(
                         UiIcons.Undo,
-                        contentDescription = "还原本轮",
+                        contentDescription = null,
                         modifier = Modifier.size(20.dp),
                     )
                     Spacer(Modifier.width(4.dp))
@@ -297,11 +312,13 @@ fun LuckyScreen(
                         contentColor = DesignTokens.Ink.primary,
                     ),
                     contentPadding = PaddingValues(horizontal = 12.dp),
-                    modifier = Modifier.height(DesignTokens.Size.secondaryHeight),
+                    modifier = Modifier
+                        .height(DesignTokens.Size.secondaryHeight)
+                        .widthIn(min = DesignTokens.Size.secondaryHeight),
                 ) {
                     Icon(
                         UiIcons.Refresh,
-                        contentDescription = "复位",
+                        contentDescription = null,
                         modifier = Modifier.size(20.dp),
                     )
                     Spacer(Modifier.width(4.dp))
@@ -376,7 +393,9 @@ private fun Header(state: LuckyState, onPrefs: () -> Unit) {
             shape = Capsule,
             color = DesignTokens.Surface.highest,
             contentColor = DesignTokens.Ink.primary,
-            modifier = Modifier.semantics { contentDescription = "偏好设置" },
+            modifier = Modifier
+                .height(DesignTokens.Size.secondaryHeight)
+                .semantics { contentDescription = "偏好设置" },
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = DesignTokens.Space.md, vertical = 10.dp),
@@ -428,9 +447,16 @@ private fun ResultCard(state: LuckyState, modifier: Modifier = Modifier) {
         digits == 2 -> DesignTokens.Type.result - 8f
         else -> DesignTokens.Type.result - 12f
     }
+    val status = when {
+        rollingOnly -> "正在抽取"
+        state.lockingIn -> "即将揭晓"
+        state.selected != null -> "本次抽中 ${state.selected}"
+        else -> "准备就绪"
+    }
     Column(
         modifier = modifier
             .width(150.dp)
+            .semantics(mergeDescendants = true) { contentDescription = status }
             .graphicsLayer {
                 shape = ShapeLg
                 clip = true
@@ -514,6 +540,7 @@ private fun RangePanel(state: LuckyState, compact: Boolean, onEdit: () -> Unit) 
                     color = if (rounded) accentContainer(colors.primary, colors.surfaceContainerHigh)
                     else colors.surfaceContainerHigh,
                     contentColor = if (rounded) accentBright(colors.primary) else DesignTokens.Ink.primary,
+                    modifier = Modifier.semantics { stateDescription = roundStateText(state) },
                 ) {
                     Text(
                         when {
@@ -552,6 +579,7 @@ private fun RangePanel(state: LuckyState, compact: Boolean, onEdit: () -> Unit) 
             ) {
                 RangeStepper(
                     value = state.range.min,
+                    label = "最小",
                     enabledDec = stepperEnabled(state.range, StepAction.MinDec),
                     enabledInc = stepperEnabled(state.range, StepAction.MinInc),
                     onDec = { state.applyStep(StepAction.MinDec) },
@@ -562,6 +590,7 @@ private fun RangePanel(state: LuckyState, compact: Boolean, onEdit: () -> Unit) 
                 Text("至", style = MaterialTheme.typography.labelLarge, color = DesignTokens.Ink.secondary)
                 RangeStepper(
                     value = state.range.max,
+                    label = "最大",
                     enabledDec = stepperEnabled(state.range, StepAction.MaxDec),
                     enabledInc = stepperEnabled(state.range, StepAction.MaxInc),
                     onDec = { state.applyStep(StepAction.MaxDec) },
@@ -601,6 +630,7 @@ private fun RangePanel(state: LuckyState, compact: Boolean, onEdit: () -> Unit) 
 @Composable
 private fun RangeStepper(
     value: Int,
+    label: String,
     enabledDec: Boolean,
     enabledInc: Boolean,
     onDec: () -> Unit,
@@ -616,7 +646,9 @@ private fun RangeStepper(
         modifier = modifier.height(DesignTokens.Size.secondaryHeight),
     ) {
         Row(
-            modifier = Modifier.padding(4.dp),
+            modifier = Modifier
+                .padding(2.dp)
+                .height(DesignTokens.Size.secondaryHeight - 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -630,7 +662,9 @@ private fun RangeStepper(
                 contentColor = DesignTokens.Ink.primary,
                 modifier = Modifier
                     .weight(1f)
-                    .height(40.dp),
+                    .height(DesignTokens.Size.secondaryHeight - 16.dp)
+                    .minimumInteractiveComponentSize()
+                    .semantics(mergeDescendants = true) { contentDescription = "$label $value" },
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Text(
@@ -658,6 +692,8 @@ private fun StepperButton(enabled: Boolean, description: String, onTap: () -> Un
         contentColor = DesignTokens.Ink.primary,
         modifier = Modifier
             .size(40.dp)
+            // 48 dp minimum touch target (DESIGN.md §7); the 40 dp capsule keeps the visual size
+            .minimumInteractiveComponentSize()
             .semantics { contentDescription = description },
     ) {
         Box(contentAlignment = Alignment.Center) { glyph() }
@@ -708,7 +744,9 @@ private fun HistoryStrip(history: List<Int>) {
             "最近抽中",
             style = MaterialTheme.typography.labelLarge,
             color = DesignTokens.Ink.secondary,
-            modifier = Modifier.padding(end = 10.dp),
+            modifier = Modifier
+                .padding(end = 10.dp)
+                .semantics(mergeDescendants = true) { contentDescription = "最近抽中" },
             maxLines = 1,
         )
         if (history.isEmpty()) {
@@ -732,6 +770,9 @@ private fun HistoryStrip(history: List<Int>) {
                         color = if (newest) accentContainer(MaterialTheme.colorScheme.primary, DesignTokens.Surface.highest)
                         else DesignTokens.Surface.highest,
                         contentColor = if (newest) accentBright(MaterialTheme.colorScheme.primary) else DesignTokens.Ink.primary,
+                        modifier = Modifier.semantics {
+                            contentDescription = if (newest) "最近抽中 $v，最新" else "最近抽中 $v"
+                        },
                     ) {
                         Text(
                             v.toString(),
@@ -762,6 +803,7 @@ private fun PresetChip(label: String, checked: Boolean, onClick: () -> Unit) {
         contentColor = if (checked) accentBright(accent) else DesignTokens.Ink.primary,
         modifier = Modifier
             .height(DesignTokens.Size.chipHeight)
+            .minimumInteractiveComponentSize()
             .semantics { stateDescription = if (checked) "已选中" else "未选中" },
     ) {
         Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
@@ -773,6 +815,13 @@ private fun PresetChip(label: String, checked: Boolean, onClick: () -> Unit) {
             )
         }
     }
+}
+
+/** Spoken state of the round pill: the same wording as the desktop status line. */
+private fun roundStateText(state: LuckyState): String = when {
+    !state.noRepeat -> "可重复抽取"
+    state.roundComplete -> "本轮已抽完，下一抽开始新一轮"
+    else -> "本轮剩余 ${state.remaining} / ${state.count} · 已抽 ${state.count - state.remaining}"
 }
 
 /** Dialog action: 48 dp capsule, accent for the confirm action and surface for cancel. */
@@ -859,6 +908,11 @@ private fun EditRangeDialog(
                         label = "最大",
                         onValue = { maxText = sanitizeDigits(it) },
                         modifier = Modifier.weight(1f),
+                        imeAction = ImeAction.Done,
+                        onDone = {
+                            val r = rangeFromInput(minText, maxText)
+                            onConfirm(r.min, r.max)
+                        },
                     )
                 }
                 Spacer(Modifier.height(DesignTokens.Space.md))
@@ -913,6 +967,8 @@ private fun DialogField(
     label: String,
     onValue: (String) -> Unit,
     modifier: Modifier = Modifier,
+    imeAction: ImeAction = ImeAction.Next,
+    onDone: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val fieldStyle = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum", textAlign = TextAlign.Center)
@@ -924,21 +980,41 @@ private fun DialogField(
             modifier = Modifier.padding(start = 4.dp),
         )
         Spacer(Modifier.height(4.dp))
+        val fieldModifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .clip(ShapeXs)
+            .background(DesignTokens.Surface.lowest)
+            .semantics { contentDescription = label }
+            .padding(horizontal = DesignTokens.Space.sm)
+        val fieldTextStyle = fieldStyle.copy(color = colors.primary)
+        val cursorBrush = SolidColor(colors.primary)
+        val keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = imeAction)
+        val keyboardActions = KeyboardActions(onDone = { onDone?.invoke() })
+        val placeholderText: @Composable () -> Unit = {
+            Text(
+                "0",
+                style = fieldStyle,
+                color = colors.onSurfaceVariant,
+            )
+        }
         androidx.compose.foundation.text.BasicTextField(
             value = value,
             onValueChange = onValue,
+            modifier = fieldModifier,
             singleLine = true,
-            textStyle = fieldStyle.copy(color = colors.primary),
-            cursorBrush = SolidColor(colors.primary),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .clip(ShapeXs)
-                .background(DesignTokens.Surface.lowest)
-                .padding(horizontal = DesignTokens.Space.sm),
+            textStyle = fieldTextStyle,
+            cursorBrush = cursorBrush,
+            keyboardOptions = keyboardOptions,
+            keyboardActions = keyboardActions,
             decorationBox = { inner ->
-                Box(contentAlignment = Alignment.Center) { inner() }
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (value.isEmpty()) placeholderText()
+                    inner()
+                }
             },
         )
     }
@@ -1217,7 +1293,8 @@ private fun PrefSwitchRow(
             .fillMaxWidth()
             .heightIn(min = DesignTokens.Size.row)
             .clip(RoundedCornerShape(DesignTokens.Radius.sm))
-            .clickable(role = Role.Switch) { onCheckedChange(!checked) }
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .semantics { stateDescription = if (checked) "已开启" else "已关闭" }
             .padding(horizontal = DesignTokens.Space.sm, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1301,7 +1378,10 @@ private fun PresetChipsRow(
                 modifier = Modifier
                     .clip(RoundedCornerShape(DesignTokens.Radius.md))
                     .clickable(role = Role.RadioButton) { onSelect(i) }
-                    .semantics { stateDescription = if (sel) "已选中" else "未选中" }
+                    .semantics {
+                        contentDescription = ACCENT_PRESET_NAMES[i]
+                        stateDescription = if (sel) "已选中" else "未选中"
+                    }
                     .padding(horizontal = 2.dp, vertical = 4.dp),
             ) {
                 // 36 dp disc inside a 48 dp touch cell; selected draws the
