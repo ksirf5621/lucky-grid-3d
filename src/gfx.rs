@@ -659,6 +659,7 @@ impl Renderer {
     /// and returns the RGBA8 pixels (top-down rows). The scene is cleared to
     /// the board's dark backdrop colour so the dump mirrors the windowed look
     /// of the screen-space UI layer.
+    #[allow(dead_code)]
     pub fn dump_png(width: u32, height: u32, draw: impl FnOnce(&mut TextSystem)) -> Result<Vec<u8>> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
@@ -698,6 +699,7 @@ impl Renderer {
     }
 
     /// Dump the UI quads to an offscreen sRGB texture and read back RGBA8.
+    #[allow(dead_code)]
     fn dump_frame(&mut self, frame: &FrameData) -> Result<Vec<u8>> {
         let (width, height) = self.size;
         self.text.upload(&self.queue);

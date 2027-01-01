@@ -48,7 +48,9 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::keyboard::ModifiersState;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::ActiveEventLoop;
+#[cfg(not(test))]
+use winit::event_loop::{ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
@@ -701,6 +703,7 @@ struct CameraState {
 
 impl CameraState {
     fn new() -> Self {
+
         let (zoom_min, zoom_max) = zoom_limits_for(6, 6);
         Self {
             yaw: DEFAULT_YAW,
@@ -1288,7 +1291,32 @@ struct UiSnapshot {
     wheel_view: Option<WheelView>,
 }
 
+/// How the shared event dispatch asks the event loop to stop. The real
+/// window loop exits through `ActiveEventLoop::exit`; event-level tests record
+/// the request without touching a windowing system.
+trait ExitLoop {
+    fn exit_loop(&self, event_loop: &ActiveEventLoop);
+}
+
+impl ExitLoop for ActiveEventLoop {
+    fn exit_loop(&self, event_loop: &ActiveEventLoop) {
+        event_loop.exit();
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct RecordingExit(std::sync::atomic::AtomicBool);
+
+#[cfg(test)]
+impl ExitLoop for RecordingExit {
+    fn exit_loop(&self, _event_loop: &ActiveEventLoop) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 struct App {
+
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     last_frame: Instant,
@@ -1766,6 +1794,7 @@ impl App {
         }
     }
 
+    #[allow(dead_code)]
     fn flush_prefs(&mut self) {
         if self.prefs_dirty {
             self.save_prefs();
@@ -2431,7 +2460,7 @@ impl App {
 
     /// Keyboard handler for the non-edit path. Returns true if the key was
     /// consumed (so the caller does not run its global shortcuts).
-    fn handle_key(&mut self, key: &Key, event_loop: &ActiveEventLoop) -> bool {
+    fn handle_key_with(&mut self, key: &Key, event_loop: &ActiveEventLoop, exit_loop: &dyn ExitLoop) -> bool {
         self.key_nav = true;
         // text box of the wheel option editor: typing edits the draft
         if self.mode == Mode::Wheel && self.wheel_edit_row == usize::MAX && self.wheel_draft_focus {
@@ -2471,7 +2500,7 @@ impl App {
         if let (Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space), Some(f)) =
             (key, self.focus)
         {
-            self.handle_focus_key(f, event_loop);
+            self.handle_focus_key_with(f, event_loop, exit_loop);
             return true;
         }
         match key {
@@ -2500,14 +2529,14 @@ impl App {
                 } else if self.focus.is_some() {
                     self.focus = None;
                 } else {
-                    event_loop.exit();
+                    exit_loop.exit_loop(event_loop);
                 }
                 true
             }
             Key::Character(ch) => {
                 let c = ch.to_lowercase().chars().next().unwrap_or('\0');
                 if (self.key_mods.control_key() || self.key_mods.super_key()) && c == 'q' {
-                    event_loop.exit();
+                    exit_loop.exit_loop(event_loop);
                     return true;
                 }
                 if c == 'x' && self.key_mods.control_key() {
@@ -2561,7 +2590,7 @@ impl App {
     }
 
     /// Activate the focused control without a pointer (Enter / Space on it).
-    fn handle_focus_key(&mut self, mut f: UiAction, event_loop: &ActiveEventLoop) {
+    fn handle_focus_key_with(&mut self, mut f: UiAction, event_loop: &ActiveEventLoop, exit_loop: &dyn ExitLoop) {
         match f {
             UiAction::MinDec | UiAction::MinInc | UiAction::MaxDec | UiAction::MaxInc
             | UiAction::FocusMin | UiAction::FocusMax => {
@@ -2571,7 +2600,7 @@ impl App {
                     UiAction::MaxDec | UiAction::FocusMax => UiAction::MaxInc,
                     a => a,
                 };
-                self.activate(step, event_loop);
+                self.activate_with(step, event_loop, exit_loop);
                 // keep the keyboard focus on the same field
                 f = match step {
                     UiAction::MinInc | UiAction::MinDec => UiAction::MinDec,
@@ -2581,7 +2610,7 @@ impl App {
                 self.focus = Some(f);
             }
             other => {
-                self.activate(other, event_loop);
+                self.activate_with(other, event_loop, exit_loop);
                 if !self.prefs_open && !matches!(other, UiAction::Draw | UiAction::ResetRound | UiAction::ResetCamera) {
                     // leaving the sheet: the ring does not follow onto the desk
                     self.focus = None;
@@ -2619,7 +2648,7 @@ impl App {
         hit
     }
 
-    fn activate(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
+    fn activate_with(&mut self, action: UiAction, event_loop: &ActiveEventLoop, exit_loop: &dyn ExitLoop) {
         // the preferences sheet is modal: only its own controls respond
         if self.prefs_open
             && !matches!(
@@ -2736,7 +2765,7 @@ impl App {
             UiAction::ToggleAccent => self.set_accent_on(!self.accent_on),
             UiAction::AccentPreset(i) => self.set_accent_preset(i),
             UiAction::ResetCamera => self.camera.reset(),
-            UiAction::Quit => event_loop.exit(),
+            UiAction::Quit => exit_loop.exit_loop(event_loop),
             UiAction::MinDec | UiAction::MinInc | UiAction::MaxDec | UiAction::MaxInc => {
                 self.apply_step(action)
             }
@@ -2939,7 +2968,7 @@ impl App {
         self.touch.last_event = self.time;
     }
 
-    fn touch_ended(&mut self, id: u64, event_loop: &ActiveEventLoop) {
+    fn touch_ended_with(&mut self, id: u64, event_loop: &ActiveEventLoop, exit_loop: &dyn ExitLoop) {
         self.last_touch_time = self.time;
         let Some(idx) = self.touch.touches.iter().position(|t| t.id == id) else {
             return;
@@ -2968,7 +2997,7 @@ impl App {
                 if !a.is_stepper() {
                     let p = self.touch_logical(self.cursor_pos);
                     if self.action_at(p.x, p.y) == Some(a) {
-                        self.activate(a, event_loop);
+                        self.activate_with(a, event_loop, exit_loop);
                     }
                 }
             } else if self.touch.gesture_origin.is_some() || had_multi {
@@ -3037,6 +3066,15 @@ impl App {
 
     /// One window event, shared by the real event loop and the tests.
     fn handle_window_event(&mut self, event: WindowEvent, event_loop: &ActiveEventLoop) {
+        self.handle_window_event_with(event, event_loop, event_loop)
+    }
+
+    /// The event dispatch shared by the real window loop and the event-level
+    /// tests. `exit_loop` is how a Quit / Esc request leaves the loop: the
+    /// window pass calls `ActiveEventLoop::exit` on the real loop, the tests
+    /// record the request on a plain `EventLoopProxy` instead (an
+    /// `ActiveEventLoop` cannot be built without a windowing system).
+    fn handle_window_event_with(&mut self, event: WindowEvent, event_loop: &ActiveEventLoop, exit_loop: &dyn ExitLoop) {
         match event {
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
@@ -3082,7 +3120,7 @@ impl App {
                         }
                         _ => {}
                     }
-                } else if self.handle_key(&event.logical_key, event_loop) {
+                } else if self.handle_key_with(&event.logical_key, event_loop, exit_loop) {
                     // handled by keyboard focus navigation
                 } else {
                     match &event.logical_key {
@@ -3090,12 +3128,12 @@ impl App {
                             // no focus: Space / Enter starts a draw as before
                             self.request_draw();
                         }
-                        Key::Named(NamedKey::Escape) => event_loop.exit(),
+                        Key::Named(NamedKey::Escape) => exit_loop.exit_loop(event_loop),
                         Key::Character(ch) => {
                             if ch.eq_ignore_ascii_case("r") {
                                 self.camera.reset();
                             } else if ch.eq_ignore_ascii_case("q") {
-                                event_loop.exit();
+                                exit_loop.exit_loop(event_loop);
                             }
                         }
                         _ => {}
@@ -3197,7 +3235,7 @@ impl App {
                         if !a.is_stepper() {
                             let (lx, ly) = self.cursor_logical();
                             if self.action_at(lx, ly) == Some(a) {
-                                self.activate(a, event_loop);
+                                self.activate_with(a, event_loop, exit_loop);
                             }
                         }
                     } else if self.camera.end_pan() {
@@ -3275,7 +3313,7 @@ impl App {
                 match touch.phase {
                     TouchPhase::Started => self.touch_started(touch.id, pos),
                     TouchPhase::Moved => self.touch_moved(touch.id, pos),
-                    TouchPhase::Ended => self.touch_ended(touch.id, event_loop),
+                    TouchPhase::Ended => self.touch_ended_with(touch.id, event_loop, exit_loop),
                     TouchPhase::Cancelled => self.touch_cancelled(),
                 }
             }
@@ -6609,6 +6647,7 @@ impl ApplicationHandler for App {
 }
 
 
+#[cfg(not(test))]
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     // Headless UI frame dump for visual QA: LUCKY_DUMP_FRAME=/tmp/ui.rgba
@@ -8071,14 +8110,15 @@ mod tests {
         app
     }
 
-    /// A stand-in event loop for events that never ask it to exit.
+    /// A non-null stand-in `ActiveEventLoop` for the event-level tests: they
+    /// never call a method on it (`ExitLoop` is implemented by
+    /// `RecordingExit`, so neither `exit()` nor `create_window()` can reach
+    /// the zeroed bytes). `NonNull::dangling` is a valid, aligned, non-null
+    /// reference, so this stays inside Rust's validity rules on every target.
     fn fake_event_loop() -> &'static ActiveEventLoop {
-        struct SendLoop(*const ActiveEventLoop);
-        unsafe impl Send for SendLoop {}
-        unsafe impl Sync for SendLoop {}
-        static LOOP: std::sync::OnceLock<SendLoop> = std::sync::OnceLock::new();
-        let l = LOOP.get_or_init(|| SendLoop(Box::leak(Box::new(unsafe { std::mem::zeroed::<ActiveEventLoop>() })) as *const _));
-        unsafe { &*l.0 }
+        let p = std::ptr::NonNull::<ActiveEventLoop>::dangling().as_ptr();
+        // SAFETY: never dereferenced - see the doc comment above.
+        unsafe { &*p }
     }
 
     fn wheel_settle(app: &mut App) {
@@ -8147,11 +8187,11 @@ mod tests {
             let p0 = at(0.0);
             let mk_pos = |p: Vec2| winit::dpi::PhysicalPosition::new(p.x as f64, p.y as f64);
             if touch {
-                app.handle_window_event(WindowEvent::Touch(winit::event::Touch { device_id: winit::event::DeviceId::dummy(), phase: TouchPhase::Started, location: mk_pos(p0), force: None, id: 1 }), loop_);
+                app.handle_window_event_with(WindowEvent::Touch(winit::event::Touch { device_id: winit::event::DeviceId::dummy(), phase: TouchPhase::Started, location: mk_pos(p0), force: None, id: 1 }), loop_, &RecordingExit::default());
             } else {
-                app.handle_window_event(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p0) }, loop_);
+                app.handle_window_event_with(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p0) }, loop_, &RecordingExit::default());
                 app.cursor_pos = p0;
-                app.handle_window_event(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Left }, loop_);
+                app.handle_window_event_with(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Left }, loop_, &RecordingExit::default());
             }
             assert!(app.wheel_touch_claimed, "touch={touch}: the press on the disc claims the gesture (p0 {p0:?} view {view:?} mode {:?} edit_t {} prefs {} num {} touches {} turn {:?})", app.mode, app.wheel_edit_t, app.prefs_open, app.num_edit_t, app.touch.touches.len(), app.wheel_turn.is_some());
             let steps = 8;
@@ -8159,9 +8199,9 @@ mod tests {
                 app.time += 0.016;
                 let p = at(-std::f32::consts::FRAC_PI_2 * k as f32 / steps as f32);
                 if touch {
-                    app.handle_window_event(WindowEvent::Touch(winit::event::Touch { device_id: winit::event::DeviceId::dummy(), phase: TouchPhase::Moved, location: mk_pos(p), force: None, id: 1 }), loop_);
+                    app.handle_window_event_with(WindowEvent::Touch(winit::event::Touch { device_id: winit::event::DeviceId::dummy(), phase: TouchPhase::Moved, location: mk_pos(p), force: None, id: 1 }), loop_, &RecordingExit::default());
                 } else {
-                    app.handle_window_event(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p) }, loop_);
+                    app.handle_window_event_with(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p) }, loop_, &RecordingExit::default());
                 }
             }
             let turned = app.wheel_rot - rot0;
@@ -8170,9 +8210,9 @@ mod tests {
             assert_eq!(app.wheel_physics, WheelPhysics::Idle, "the wheel follows the finger without spinning yet");
             app.time += 0.01;
             if touch {
-                app.handle_window_event(WindowEvent::Touch(winit::event::Touch { device_id: winit::event::DeviceId::dummy(), phase: TouchPhase::Ended, location: mk_pos(at(-std::f32::consts::FRAC_PI_2)), force: None, id: 1 }), loop_);
+                app.handle_window_event_with(WindowEvent::Touch(winit::event::Touch { device_id: winit::event::DeviceId::dummy(), phase: TouchPhase::Ended, location: mk_pos(at(-std::f32::consts::FRAC_PI_2)), force: None, id: 1 }), loop_, &RecordingExit::default());
             } else {
-                app.handle_window_event(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Released, button: MouseButton::Left }, loop_);
+                app.handle_window_event_with(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Released, button: MouseButton::Left }, loop_, &RecordingExit::default());
             }
             match app.wheel_physics {
                 WheelPhysics::Spinning { start_rot, end_rot, .. } => {
@@ -8193,14 +8233,14 @@ mod tests {
         let rot0 = app.wheel_rot;
         let r = view.r_px;
         let p0 = Vec2::new(view.cx + r * 0.8, view.cy);
-        app.handle_window_event(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p0) }, loop_);
+        app.handle_window_event_with(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p0) }, loop_, &RecordingExit::default());
         app.cursor_pos = p0;
-        app.handle_window_event(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Left }, loop_);
+        app.handle_window_event_with(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Left }, loop_, &RecordingExit::default());
         let a = 0.7f32;
         let p1 = Vec2::new(view.cx + r * 0.8 * a.cos(), view.cy + r * 0.8 * a.sin());
-        app.handle_window_event(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p1) }, loop_);
+        app.handle_window_event_with(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: mk_pos(p1) }, loop_, &RecordingExit::default());
         app.time += 0.5; // the finger rests before lifting
-        app.handle_window_event(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Released, button: MouseButton::Left }, loop_);
+        app.handle_window_event_with(WindowEvent::MouseInput { device_id: winit::event::DeviceId::dummy(), state: ElementState::Released, button: MouseButton::Left }, loop_, &RecordingExit::default());
         assert_eq!(app.wheel_physics, WheelPhysics::Idle, "a still release does not spin");
         assert!((app.wheel_rot - rot0 - a).abs() < 0.01, "the wheel stays where the finger left it");
     }
